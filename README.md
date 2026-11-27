@@ -6,7 +6,8 @@ so you can stop playing on one Linux PC and continue on another.
 
 - **Saves**: downloaded before the game starts, uploaded when it closes.
 - **Achievements**: merged between PCs (nothing is ever removed; the earliest unlock time wins).
-- **Playtime**: the "PLAY TIME" shown in the Steam library follows you to the other PC.
+- **Playtime**: the "PLAY TIME" shown in the Steam library follows you to the other PC
+  (uploaded when the game closes, and again when Steam closes).
 - **Safe**: a lock stops two PCs from overwriting each other, every upload keeps a backup
   in the cloud, and every local change keeps a backup on your PC.
 
@@ -18,7 +19,8 @@ One Python file, no dependencies besides Python 3.9+ and rclone.
    PC 1                              Cloud (rclone)                 PC 2
    ─────                             ──────────────                 ─────
    Start Steam ── gamesync steam ──► playtime, achievements ──────► restored before Steam opens
-   Play game   ── gamesync run   ──► saves (+ lock while playing) ► downloaded before the game starts
+   Play game   ── gamesync run   ──► saves, achievements, playtime ► saves downloaded before the game starts
+                                     (+ lock while playing)
    Close Steam ──────────────────►   playtime, achievements uploaded
 ```
 
@@ -26,7 +28,7 @@ Two small wrappers do the work:
 
 | Wrapper | Where you put it | What it does |
 |---|---|---|
-| `gamesync run %command%` | the game's **Launch Options** in Steam | locks the game, downloads newer saves, runs the game, uploads saves + achievements, unlocks |
+| `gamesync run %command%` | the game's **Launch Options** in Steam | locks the game, downloads newer saves, runs the game, uploads saves + achievements + playtime, unlocks |
 | `gamesync steam` | how you **start Steam** (installer adds a "Steam (gamesync)" launcher) | while Steam is closed: restores playtime + achievements; after Steam closes: uploads them |
 
 Why two? Steam keeps playtime and achievements in memory and rewrites their files when it
@@ -42,7 +44,7 @@ What is stored in the cloud, per game:
   playtime.json    {"minutes": ..., "last_played": ...}
   meta.json        save revision, which PC uploaded it, when
   lock.json        only while the game is running somewhere
-  backups/<date>/  previous saves (last 5 kept by default)
+  backups/<date>-rev<N>/  previous saves (last 5 kept by default)
 ```
 
 ## Install
@@ -123,6 +125,11 @@ $ gamesync status
   lock        : free
 ```
 
+After you close a game, Steam still shows it as running for a few seconds (about 5–10 s
+on Google Drive) while gamesync uploads. That is normal: the game counts as running until
+the upload is done. To keep this short, gamesync makes independent rclone calls at the
+same time, and backs up the previous cloud saves while you play instead of after.
+
 Games run without a terminal, so problems are shown as **desktop notifications**
 (`notify-send`) and written to `~/.local/state/gamesync/gamesync.log`.
 
@@ -175,6 +182,9 @@ CloudRedirect stores its data somewhere else.
   Games that only save inside their Proton prefix or install folder aren't covered yet.
 - Achievements restored while Steam is already open appear after the next Steam restart.
 - If you play on two PCs at the same time while offline, playtime keeps the higher value.
+- Steam adds a session to its playtime only after the game (and so gamesync) has exited.
+  So when the game closes, gamesync uploads its own count (playtime at start + minutes played).
+  When Steam closes, `gamesync steam` uploads Steam's number if it is higher.
 - Linux only.
 
 ## Development

@@ -32,9 +32,10 @@ import sys
 import tempfile
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -95,6 +96,18 @@ def notify(title: str, body: str, urgent: bool = False) -> None:
         if urgent:
             cmd[1:1] = ["-u", "critical"]
         subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def parallel(*fns):
+    """Run independent steps at the same time and return their results in order.
+
+    Each rclone call costs ~2-3 s (mostly start-up and Drive lookups), so doing the
+    independent ones together is what keeps the wait around the game short.
+    An exception in any step is raised after all of them finish.
+    """
+    with ThreadPoolExecutor(max_workers=len(fns)) as ex:
+        futures = [ex.submit(f) for f in fns]
+    return [f.result() for f in futures]
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -695,22 +708,19 @@ def read_lock(game: Game) -> dict | None:
     return game.remote.read_json(*game.r("lock.json"))
 
 
-def take_lock(game: Game, force: bool = False) -> bool:
-    lock = read_lock(game)
-    me = socket.gethostname()
-    if lock and lock.get("host") != me and not force:
+def lock_is_free(game: Game, lock: dict | None) -> bool:
+    """True if there is no lock, or it is this PC's own. Otherwise tell the user."""
+    if lock and lock.get("host") != socket.gethostname():
         notify(f"{game.name}: open on another PC",
                f"Locked by {lock.get('host')} since {human_time(lock.get('time'))}. "
                f"Close the game there, or run: gamesync unlock {game.app}", urgent=True)
         return False
-    game.remote.write_json({"host": me, "pid": os.getpid(), "time": now()}, *game.r("lock.json"))
     return True
 
 
-def release_lock(game: Game) -> None:
-    lock = read_lock(game)
-    if lock and lock.get("host") == socket.gethostname():
-        game.remote.delete(*game.r("lock.json"))
+def write_lock(game: Game) -> None:
+    game.remote.write_json({"host": socket.gethostname(), "pid": os.getpid(), "time": now()},
+                           *game.r("lock.json"))
 
 
 # --------------------------------------------------------------------------- sync steps
@@ -731,8 +741,8 @@ def saves_digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-def pull_saves(game: Game, force: bool = False) -> bool:
-    meta = cloud_meta(game)
+def pull_saves(game: Game, force: bool = False, meta: dict | None = None) -> bool:
+    meta = cloud_meta(game) if meta is None else meta
     rev = int(meta.get("rev", 0))
     seen = int(game.state().get("rev", -1))
     if rev == 0:
@@ -748,11 +758,14 @@ def pull_saves(game: Game, force: bool = False) -> bool:
     return True
 
 
-def push_saves(game: Game, force: bool = False) -> bool:
+def push_saves(game: Game, force: bool = False, meta: dict | None = None,
+               backed_up: bool = False) -> bool:
+    """Upload saves. `meta`: cloud meta.json read earlier (valid while we hold the lock).
+    `backed_up`: the current cloud saves were already copied to backups/."""
     if not game.saves.is_dir() or not any(game.saves.rglob("*")):
         log(f"{game.name}: no local saves in {game.saves}")
         return False
-    meta = cloud_meta(game)
+    meta = cloud_meta(game) if meta is None else meta
     rev = int(meta.get("rev", 0))
     seen = int(game.state().get("rev", 0))
     digest = saves_digest(game.saves)
@@ -766,10 +779,8 @@ def push_saves(game: Game, force: bool = False) -> bool:
                f"Not uploading. Run 'gamesync pull {game.app}' or 'gamesync push --force {game.app}'.",
                urgent=True)
         return False
-    if rev:
-        ts = stamp()
-        game.remote.server_copy(game.r("saves"), game.r("backups", ts, "saves"))
-        prune_backups(game)
+    if rev and not backed_up:
+        backup_cloud_saves(game, rev)
     game.remote.sync_up(game.saves, *game.r("saves"))
     new = {"rev": rev + 1, "host": socket.gethostname(), "time": now(), "name": game.name,
            "digest": digest}
@@ -779,9 +790,15 @@ def push_saves(game: Game, force: bool = False) -> bool:
     return True
 
 
-def prune_backups(game: Game) -> None:
+def backup_cloud_saves(game: Game, rev: int) -> None:
+    """Copy the cloud saves (revision `rev`) to backups/<date>-rev<rev>/, once per revision."""
+    dirs = game.remote.list_dirs(*game.r("backups"))
+    if any(d.endswith(f"-rev{rev}") for d in dirs):
+        return
+    name = f"{stamp()}-rev{rev}"
+    game.remote.server_copy(game.r("saves"), game.r("backups", name, "saves"))
     keep = int(game.cfg.get("keep_backups", 5))
-    dirs = sorted(game.remote.list_dirs(*game.r("backups")))
+    dirs = sorted(dirs + [name])
     for old in dirs[:-keep] if keep > 0 else dirs:
         game.remote.purge(*game.r("backups", old))
 
@@ -807,9 +824,12 @@ def local_stats(game: Game) -> dict:
         return {}
 
 
-def push_stats(game: Game) -> None:
-    """Upload local ∪ cloud achievements. Safe while Steam runs (only reads local)."""
-    loc, cld = local_stats(game), cloud_stats(game)
+def push_stats(game: Game, cld: dict | None = None) -> None:
+    """Upload local ∪ cloud achievements. Safe while Steam runs (only reads local).
+    `cld`: cloud achievements read earlier, to save a download."""
+    loc = local_stats(game)
+    if cld is None:
+        cld = cloud_stats(game)
     if not loc and not cld:
         return
     merged = merge_stats(cld, loc)
@@ -833,7 +853,7 @@ def restore_stats(game: Game) -> None:
 
 def push_playtime(game: Game) -> None:
     loc = read_playtime(game.localconfig, game.app)
-    cld = game.remote.read_json(*game.r("playtime.json")) or {}
+    cld = cloud_playtime(game)
     if loc["minutes"] > int(cld.get("minutes", 0)) or loc["last_played"] > int(cld.get("last_played", 0)):
         new = {"minutes": max(loc["minutes"], int(cld.get("minutes", 0))),
                "last_played": max(loc["last_played"], int(cld.get("last_played", 0))),
@@ -842,9 +862,30 @@ def push_playtime(game: Game) -> None:
         log(f"{game.name}: uploaded playtime ({new['minutes']} min)")
 
 
+def cloud_playtime(game: Game) -> dict:
+    return game.remote.read_json(*game.r("playtime.json")) or {}
+
+
+def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict) -> None:
+    """Upload playtime right after the game closes.
+
+    Steam adds the session to its own counter only after this wrapper exits, so we
+    can't read it yet. Instead: total = playtime when the game started (the higher
+    of this PC and the cloud) + minutes we measured. Later uploads take the higher
+    value, so Steam's own number replaces ours if it is bigger; nothing is counted twice.
+    """
+    minutes = base + (end - start) // 60
+    if minutes <= int(cld.get("minutes", 0)):
+        return
+    new = {"minutes": minutes, "last_played": max(start, int(cld.get("last_played", 0))),
+           "host": socket.gethostname(), "time": now()}
+    game.remote.write_json(new, *game.r("playtime.json"))
+    log(f"{game.name}: uploaded playtime ({minutes} min)")
+
+
 def restore_playtime(game: Game) -> None:
     """Write cloud playtime into Steam's localconfig.vdf. Steam must be closed."""
-    cld = game.remote.read_json(*game.r("playtime.json"))
+    cld = cloud_playtime(game)
     if not cld or not game.localconfig.exists():
         return
     loc = read_playtime(game.localconfig, game.app)
@@ -883,14 +924,35 @@ def cmd_run(args, cfg) -> int:
 
     game = Game(app, cfg)
     synced = False
+    meta, cld_stats, cld_play, base_play = {}, None, {}, 0
+    bg = ThreadPoolExecutor(max_workers=1)   # cloud backup while the game runs
+    backup = None
+    lock_checked = False
     try:
-        if take_lock(game):
-            synced = True
-            pull_saves(game)
-        else:
+        # 1. read everything we need at once
+        lock, meta, cld_stats, cld_play = parallel(
+            lambda: read_lock(game), lambda: cloud_meta(game),
+            lambda: cloud_stats(game), lambda: cloud_playtime(game))
+        if not lock_is_free(game, lock):
             return 1
+        lock_checked = True
+        # 2. lock the game and download newer saves at the same time
+        parallel(lambda: write_lock(game), lambda: pull_saves(game, meta=meta))
+        synced = True
+        local = read_playtime(game.localconfig, app) if game.localconfig.exists() else {"minutes": 0}
+        base_play = max(local["minutes"], int(cld_play.get("minutes", 0)))
+        # 3. back up the cloud saves now, so it isn't done after the game.
+        #    Safe: nobody else can change them while we hold the lock.
+        rev = int(meta.get("rev", 0))
+        if rev:
+            backup = bg.submit(backup_cloud_saves, game, rev)
     except GameSyncError as exc:
         notify(f"{game.name}: cloud sync failed", f"Playing without sync. {exc}", urgent=True)
+        if lock_checked:   # don't leave our lock behind when we won't sync
+            try:
+                game.remote.delete(*game.r("lock.json"))
+            except GameSyncError:
+                pass
 
     start = now()
     proc = subprocess.Popen(argv)
@@ -903,15 +965,28 @@ def cmd_run(args, cfg) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, forward)
     code = proc.wait()
-    log(f"{game.name}: game exited (code {code}) after {(now() - start) // 60} min", echo=False)
+    end = now()
+    log(f"{game.name}: game exited (code {code}) after {(end - start) // 60} min", echo=False)
 
     if synced:
         try:
-            push_saves(game)
-            push_stats(game)
-            release_lock(game)
+            backed_up = False
+            if backup is not None:
+                try:
+                    backup.result()
+                    backed_up = True
+                except GameSyncError as exc:
+                    log(f"{game.name}: backup during play failed, retrying: {exc}")
+            # 4. upload saves, achievements and playtime at the same time
+            parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
+                     lambda: push_stats(game, cld=cld_stats),
+                     lambda: push_session_playtime(game, base_play, start, end, cld_play))
+            # 5. unlock last, so the other PC never sees the lock gone before the new saves
+            game.remote.delete(*game.r("lock.json"))
+            log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
         except GameSyncError as exc:
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
+    bg.shutdown(wait=False)
     return code
 
 
