@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""gamesync - sync Steam game saves, achievements and playtime between PCs.
+
+Uses rclone (any remote: Google Drive, OneDrive, S3, ...) as the cloud store.
+
+  gamesync run %command%     Steam launch option: pull saves, play, push saves
+  gamesync steam [args]      Start Steam: restore playtime/achievements first,
+                             upload them after Steam closes
+  gamesync status [APPID]    Show what is local vs. in the cloud
+  gamesync push APPID        Upload now          gamesync pull APPID   Download now
+  gamesync unlock APPID      Remove a stuck lock gamesync doctor       Check setup
+
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import copy
+import datetime as _dt
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+VERSION = "0.1.0"
+STEAMID64_BASE = 76561197960265728
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "gamesync"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_FILE = STATE_DIR / "gamesync.log"
+
+DEFAULT_CONFIG = {
+    "remote": "gdrive:GameSync",
+    "steam_command": ["steam"],
+    "keep_backups": 5,
+    "cloudredirect": "auto",
+    "games": {},
+}
+
+DRY_RUN = False
+
+
+class GameSyncError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- utils
+
+def now() -> int:
+    return int(time.time())
+
+
+def stamp(ts: int | None = None) -> str:
+    return _dt.datetime.fromtimestamp(ts or now()).strftime("%Y%m%d-%H%M%S")
+
+
+def human_time(ts: int | None) -> str:
+    if not ts:
+        return "never"
+    return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def log(msg: str, *, echo: bool = True) -> None:
+    if DRY_RUN and not msg.startswith("(dry-run)"):
+        msg = "(dry-run) " + msg
+    line =f"[{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    if echo:
+        print(msg, file=sys.stderr)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def notify(title: str, body: str, urgent: bool = False) -> None:
+    """Desktop notification (games run without a terminal, so this is how we talk)."""
+    log(f"{title}: {body}", echo=True)
+    if shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "gamesync", title, body]
+        if urgent:
+            cmd[1:1] = ["-u", "critical"]
+        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    if DRY_RUN:
+        log(f"(dry-run) would write {path} ({len(data)} bytes)", echo=False)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def backup_local(path: Path, label: str) -> None:
+    """Keep a local copy of a file/dir before we change it."""
+    if DRY_RUN or not path.exists():
+        return
+    dest = STATE_DIR / "backups" / label / stamp()
+    dest.mkdir(parents=True, exist_ok=True)
+    if path.is_dir():
+        shutil.copytree(path, dest / path.name, dirs_exist_ok=True)
+    else:
+        shutil.copy2(path, dest / path.name)
+    # keep the 10 newest local backups per label
+    olds = sorted((STATE_DIR / "backups" / label).iterdir())[:-10]
+    for old in olds:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+        except json.JSONDecodeError as exc:
+            raise GameSyncError(f"{CONFIG_FILE} is not valid JSON: {exc}") from exc
+    return cfg
+
+
+# --------------------------------------------------------------------------- rclone
+
+class Remote:
+    def __init__(self, base: str):
+        self.base = base.rstrip("/")
+
+    def path(self, *parts: str) -> str:
+        return "/".join([self.base, *parts])
+
+    def _run(self, args: list[str], *, data: bytes | None = None, write: bool = False) -> bytes:
+        cmd = ["rclone", *args]
+        if write and DRY_RUN:
+            log("(dry-run) " + shlex.join(cmd), echo=False)
+            return b""
+        res = subprocess.run(cmd, input=data, capture_output=True)
+        if res.returncode != 0:
+            err = res.stderr.decode(errors="replace").strip().splitlines()
+            err = [e for e in err if "client_id" not in e]  # rclone's shared client_id notice
+            raise GameSyncError(f"rclone {args[0]} failed: {' | '.join(err[-3:])}")
+        return res.stdout
+
+    def cat(self, *parts: str) -> bytes | None:
+        try:
+            return self._run(["cat", self.path(*parts)])
+        except GameSyncError:
+            return None
+
+    def read_json(self, *parts: str) -> dict | None:
+        raw = self.cat(*parts)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    def write_bytes(self, data: bytes, *parts: str) -> None:
+        self._run(["rcat", self.path(*parts)], data=data, write=True)
+
+    def write_json(self, obj: dict, *parts: str) -> None:
+        self.write_bytes(json.dumps(obj, indent=2).encode() + b"\n", *parts)
+
+    def delete(self, *parts: str) -> None:
+        self._run(["deletefile", self.path(*parts)], write=True)
+
+    def list_dirs(self, *parts: str) -> list[str]:
+        try:
+            out = self._run(["lsf", "--dirs-only", self.path(*parts)])
+        except GameSyncError:
+            return []
+        return [ln.rstrip("/") for ln in out.decode().splitlines() if ln.strip()]
+
+    def sync_up(self, local: Path, *parts: str) -> None:
+        self._run(["sync", str(local), self.path(*parts)], write=True)
+
+    def sync_down(self, local: Path, *parts: str) -> None:
+        if DRY_RUN:
+            log(f"(dry-run) rclone sync {self.path(*parts)} {local}", echo=False)
+            return
+        local.mkdir(parents=True, exist_ok=True)
+        self._run(["sync", self.path(*parts), str(local)])
+
+    def server_copy(self, src: list[str], dst: list[str]) -> None:
+        self._run(["copy", self.path(*src), self.path(*dst)], write=True)
+
+    def purge(self, *parts: str) -> None:
+        self._run(["purge", self.path(*parts)], write=True)
+
+
+# --------------------------------------------------------------------------- Steam paths
+
+def find_steam_root() -> Path:
+    env = os.environ.get("GAMESYNC_STEAM_ROOT")
+    candidates = [Path(env)] if env else []
+    candidates += [
+        Path.home() / ".local/share/Steam",
+        Path.home() / ".steam/steam",
+        Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ]
+    for c in candidates:
+        if (c / "userdata").is_dir():
+            return c.resolve()
+    raise GameSyncError("Steam folder not found (set GAMESYNC_STEAM_ROOT)")
+
+
+def find_account_id(root: Path, cfg: dict) -> str:
+    forced = os.environ.get("GAMESYNC_ACCOUNT_ID") or cfg.get("account_id")
+    if forced:
+        return str(forced)
+    users: list[tuple[str, bool]] = []
+    loginusers = root / "config/loginusers.vdf"
+    if loginusers.exists():
+        try:
+            tree = vdf_to_dict(loginusers.read_text(encoding="utf-8", errors="replace"))
+            for sid, info in (tree.get("users") or {}).items():
+                if sid.isdigit() and isinstance(info, dict):
+                    acct = str(int(sid) - STEAMID64_BASE) if int(sid) > STEAMID64_BASE else sid
+                    users.append((acct, str(info.get("MostRecent", "0")) == "1"))
+        except (ValueError, GameSyncError):
+            pass
+    existing = [u for u in users if (root / "userdata" / u[0]).is_dir()]
+    for acct, recent in existing:
+        if recent:
+            return acct
+    if len(existing) == 1:
+        return existing[0][0]
+    dirs = [d.name for d in (root / "userdata").iterdir() if d.is_dir() and d.name.isdigit() and d.name != "0"]
+    if len(dirs) == 1:
+        return dirs[0]
+    raise GameSyncError(
+        "Could not tell which Steam account to use; set \"account_id\" in " + str(CONFIG_FILE))
+
+
+def steam_running() -> bool:
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            comm = (proc / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in ("steam", "steamwebhelper"):
+            return True
+    return False
+
+
+def game_name(root: Path, app: str) -> str:
+    libs = [root]
+    lf = root / "steamapps/libraryfolders.vdf"
+    if lf.exists():
+        libs += [Path(p) for p in re.findall(r'"path"\s+"([^"]+)"', lf.read_text(errors="replace"))]
+    for lib in libs:
+        acf = lib / "steamapps" / f"appmanifest_{app}.acf"
+        if acf.exists():
+            m = re.search(r'"name"\s+"([^"]+)"', acf.read_text(errors="replace"))
+            if m:
+                return m.group(1)
+    return f"App {app}"
+
+
+class Game:
+    def __init__(self, app: str, cfg: dict):
+        self.app = str(app)
+        self.cfg = cfg
+        self.root = find_steam_root()
+        self.account = find_account_id(self.root, cfg)
+        self.userdata = self.root / "userdata" / self.account
+        self.saves = self.userdata / self.app / "remote"
+        self.stats_bin = self.root / "appcache/stats" / f"UserGameStats_{self.account}_{self.app}.bin"
+        self.localconfig = self.userdata / "config/localconfig.vdf"
+        self.remote = Remote(cfg["remote"])
+        self.name = game_name(self.root, self.app)
+        self.state_file = STATE_DIR / "apps" / f"{self.app}.json"
+
+    # local bookkeeping: which cloud revision this PC last saw
+    def state(self) -> dict:
+        try:
+            return json.loads(self.state_file.read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_state(self, **kw) -> None:
+        st = self.state()
+        st.update(kw)
+        write_atomic(self.state_file, json.dumps(st, indent=2).encode())
+
+    def r(self, *parts: str) -> list[str]:
+        return [self.app, *parts]
+
+
+# --------------------------------------------------------------------------- text VDF
+
+_TOKEN = re.compile(r'\s+|//[^\n]*|"((?:\\.|[^"\\])*)"|\{|\}|[^\s{}"]+')
+
+
+class VNode:
+    """A key in a text VDF file, with character offsets so we can edit in place."""
+
+    def __init__(self, key: str, start: int):
+        self.key = key
+        self.start = start            # offset of the key token
+        self.value: str | None = None
+        self.vspan: tuple[int, int] | None = None   # span of the quoted value token
+        self.children: list[VNode] = []
+        self.close: int | None = None  # offset of the closing brace for blocks
+
+    def child(self, key: str) -> "VNode | None":
+        for c in self.children:
+            if c.key.lower() == key.lower():
+                return c
+        return None
+
+
+def vdf_parse(text: str) -> VNode:
+    root = VNode("", 0)
+    stack = [root]
+    pending: tuple[str, int] | None = None
+    pos = 0
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        if not m:
+            raise GameSyncError(f"cannot parse VDF at offset {pos}")
+        tok = m.group(0)
+        if tok[0].isspace() or tok.startswith("//"):
+            pos = m.end()
+            continue
+        if tok == "{":
+            if pending is None:
+                raise GameSyncError(f"unexpected '{{' at offset {pos}")
+            node = VNode(pending[0], pending[1])
+            stack[-1].children.append(node)
+            stack.append(node)
+            pending = None
+        elif tok == "}":
+            if len(stack) == 1:
+                raise GameSyncError(f"unexpected '}}' at offset {pos}")
+            stack[-1].close = pos
+            stack.pop()
+        else:
+            s = m.group(1) if m.group(1) is not None else tok
+            s = s.replace('\\"', '"').replace("\\\\", "\\")
+            if pending is None:
+                pending = (s, pos)
+            else:
+                node = VNode(pending[0], pending[1])
+                node.value = s
+                node.vspan = (m.start(), m.end())
+                stack[-1].children.append(node)
+                pending = None
+        pos = m.end()
+    root.close = len(text)
+    return root
+
+
+def vdf_to_dict(text: str) -> dict:
+    def conv(node: VNode):
+        if node.value is not None:
+            return node.value
+        return {c.key: conv(c) for c in node.children}
+    top = vdf_parse(text)
+    return conv(top.children[0]) if top.children else {}
+
+
+def vdf_find(root: VNode, path: list[str]) -> VNode | None:
+    node = root
+    for key in path:
+        node = node.child(key) if node else None
+    return node
+
+
+def _vdf_quote(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _line_indent(text: str, pos: int) -> tuple[int, str]:
+    line_start = text.rfind("\n", 0, pos) + 1
+    return line_start, text[line_start:pos]
+
+
+def vdf_set(text: str, block_path: list[str], key: str, value: str) -> str:
+    """Set block_path/key = value, creating the key (and a missing last block) if needed."""
+    root = vdf_parse(text)
+    block = vdf_find(root, block_path)
+    if block is None:
+        parent = vdf_find(root, block_path[:-1])
+        if parent is None or parent.close is None or parent.value is not None:
+            raise GameSyncError("VDF section not found: " + "/".join(block_path[:-1]))
+        line_start, indent = _line_indent(text, parent.close)
+        ins = f"{indent}\t{_vdf_quote(block_path[-1])}\n{indent}\t{{\n{indent}\t}}\n"
+        text = text[:line_start] + ins + text[line_start:]
+        root = vdf_parse(text)
+        block = vdf_find(root, block_path)
+    assert block is not None and block.close is not None
+    existing = block.child(key)
+    if existing is not None and existing.vspan is not None:
+        a, b = existing.vspan
+        return text[:a] + _vdf_quote(value) + text[b:]
+    line_start, indent = _line_indent(text, block.close)
+    ins = f"{indent}\t{_vdf_quote(key)}\t\t{_vdf_quote(value)}\n"
+    return text[:line_start] + ins + text[line_start:]
+
+
+APPS_PATH = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]
+
+
+def read_playtime(localconfig: Path, app: str) -> dict:
+    if not localconfig.exists():
+        return {"minutes": 0, "last_played": 0}
+    node = vdf_find(vdf_parse(localconfig.read_text(encoding="utf-8")), APPS_PATH + [app])
+
+    def num(key: str) -> int:
+        c = node.child(key) if node else None
+        try:
+            return int(c.value) if c and c.value else 0
+        except ValueError:
+            return 0
+    return {"minutes": num("Playtime"), "last_played": num("LastPlayed")}
+
+
+def write_playtime(localconfig: Path, app: str, minutes: int, last_played: int) -> None:
+    text = localconfig.read_text(encoding="utf-8")
+    text = vdf_set(text, APPS_PATH + [app], "Playtime", str(minutes))
+    if last_played:
+        text = vdf_set(text, APPS_PATH + [app], "LastPlayed", str(last_played))
+    write_atomic(localconfig, text.encode("utf-8"))
+
+
+# --------------------------------------------------------------------------- binary KV (achievements)
+
+KV_NONE, KV_STRING, KV_INT, KV_FLOAT, KV_UINT64, KV_END = 0, 1, 2, 3, 7, 8
+
+
+def kv_load(data: bytes) -> list:
+    """Parse Valve binary KeyValues into [(key, type, value)], value is a list for subtrees."""
+    def parse(i: int) -> tuple[list, int]:
+        out = []
+        while i < len(data):
+            t = data[i]
+            i += 1
+            if t == KV_END:
+                return out, i
+            j = data.index(0, i)
+            key = data[i:j].decode("utf-8", "replace")
+            i = j + 1
+            if t == KV_NONE:
+                sub, i = parse(i)
+                out.append((key, t, sub))
+            elif t == KV_STRING:
+                j = data.index(0, i)
+                out.append((key, t, data[i:j].decode("utf-8", "replace")))
+                i = j + 1
+            elif t == KV_INT:
+                out.append((key, t, struct.unpack_from("<i", data, i)[0]))
+                i += 4
+            elif t == KV_FLOAT:
+                out.append((key, t, struct.unpack_from("<f", data, i)[0]))
+                i += 4
+            elif t == KV_UINT64:
+                out.append((key, t, struct.unpack_from("<Q", data, i)[0]))
+                i += 8
+            else:
+                raise GameSyncError(f"unknown KeyValues type {t} at offset {i - 1}")
+        return out, i
+    tree, _ = parse(0)
+    return tree
+
+
+def kv_dump(tree: list) -> bytes:
+    out = bytearray()
+    for key, t, val in tree:
+        out.append(t)
+        out += key.encode() + b"\0"
+        if t == KV_NONE:
+            out += kv_dump(val)
+        elif t == KV_STRING:
+            out += val.encode() + b"\0"
+        elif t == KV_INT:
+            out += struct.pack("<i", val)
+        elif t == KV_FLOAT:
+            out += struct.pack("<f", val)
+        elif t == KV_UINT64:
+            out += struct.pack("<Q", val)
+    out.append(KV_END)
+    return bytes(out)
+
+
+def _get(tree: list, key: str):
+    for k, t, v in tree:
+        if k == key:
+            return t, v
+    return None, None
+
+
+def stats_from_bin(data: bytes) -> dict:
+    """{stat_id: {"type": t, "data": value, "times": {idx: unixtime}} | None-able}"""
+    tree = kv_load(data)
+    _, cache = _get(tree, "cache")
+    stats: dict[int, dict] = {}
+    for key, t, val in cache or []:
+        if t != KV_NONE or not key.isdigit():
+            continue
+        dt, dv = _get(val, "data")
+        _, times = _get(val, "AchievementTimes")
+        entry = {"type": dt if dt is not None else KV_INT, "data": dv if dv is not None else 0}
+        if times is not None:
+            entry["times"] = {int(k): int(v) for k, tt, v in times if k.isdigit() and tt == KV_INT}
+        stats[int(key)] = entry
+    return stats
+
+
+def _u32(entry: dict) -> int:
+    if entry["type"] == KV_FLOAT:
+        return struct.unpack("<I", struct.pack("<f", entry["data"]))[0]
+    return int(entry["data"]) & 0xFFFFFFFF
+
+
+def stats_crc(stats: dict) -> int:
+    """Same CRC Steam/CloudRedirect use for crc_stats (verified on real files)."""
+    buf = b""
+    for sid in sorted(stats):
+        buf += struct.pack("<II", sid, _u32(stats[sid]))
+    for sid in sorted(s for s in stats if "times" in stats[s]):
+        buf += struct.pack("<II", sid, _u32(stats[sid]))
+        for idx in sorted(stats[sid]["times"]):
+            if stats[sid]["times"][idx]:
+                buf += struct.pack("<II", idx, stats[sid]["times"][idx])
+    return zlib.crc32(buf)
+
+
+def stats_to_bin(stats: dict) -> bytes:
+    crc = stats_crc(stats)
+    cache = [("crc", KV_INT, struct.unpack("<i", struct.pack("<I", crc))[0]),
+             ("PendingChanges", KV_INT, 0)]
+    for sid in sorted(stats):
+        e = stats[sid]
+        block = [("data", e["type"], e["data"])]
+        if "times" in e:
+            block.append(("AchievementTimes", KV_NONE,
+                          [(str(i), KV_INT, e["times"][i]) for i in sorted(e["times"]) if e["times"][i]]))
+        cache.append((str(sid), KV_NONE, block))
+    return kv_dump([("cache", KV_NONE, cache)])
+
+
+def merge_stats(a: dict, b: dict) -> dict:
+    """Union of achievements (earliest unlock time wins); higher value wins for plain stats."""
+    out: dict[int, dict] = {}
+    for sid in sorted(set(a) | set(b)):
+        ea, eb = a.get(sid), b.get(sid)
+        if ea is None or eb is None:
+            out[sid] = copy.deepcopy(ea if ea is not None else eb)
+            continue
+        if "times" in ea or "times" in eb:
+            times: dict[int, int] = {}
+            for src in (ea.get("times", {}), eb.get("times", {})):
+                for idx, ts in src.items():
+                    if ts and (idx not in times or ts < times[idx]):
+                        times[idx] = ts
+            bits = (_u32(ea) | _u32(eb))
+            for idx in times:
+                bits |= 1 << idx
+            out[sid] = {"type": KV_INT, "data": struct.unpack("<i", struct.pack("<I", bits & 0xFFFFFFFF))[0],
+                        "times": times}
+        else:
+            out[sid] = copy.deepcopy(ea if ea["data"] >= eb["data"] else eb)
+    return out
+
+
+def count_unlocked(stats: dict) -> int:
+    return sum(len([t for t in e.get("times", {}).values() if t]) for e in stats.values())
+
+
+# --------------------------------------------------------------------------- CloudRedirect (optional)
+
+def cloudredirect_paths(game: Game) -> tuple[Path, str | None] | None:
+    """If CloudRedirect syncs stats for this account, return (local json, remote stats.json)."""
+    mode = game.cfg.get("cloudredirect", "auto")
+    if mode is False or mode == "off":
+        return None
+    cr_dir = Path.home() / ".config/CloudRedirect"
+    cr_cfg = cr_dir / "config.json"
+    if not cr_cfg.exists():
+        return None
+    try:
+        c = json.loads(cr_cfg.read_text())
+    except json.JSONDecodeError:
+        return None
+    if not (c.get("stats_sync_enabled") and c.get("sync_achievements")):
+        return None
+    local = cr_dir / "stats" / game.account / f"{game.app}.json"
+    remote = None
+    if isinstance(mode, str) and mode not in ("auto", "on"):
+        remote = f"{mode.rstrip('/')}/{game.account}/0/stats.json"
+    elif ":" in game.cfg["remote"]:
+        remote = game.cfg["remote"].split(":", 1)[0] + f":CloudRedirect/{game.account}/0/stats.json"
+    return local, remote
+
+
+def _cr_apply(d: dict, stats: dict) -> bool:
+    """Write merged stats into a CloudRedirect per-app dict. Returns True if changed."""
+    changed = False
+    for block in d.get("achievements", []):
+        e = stats.get(int(block.get("stat_id", -1)))
+        if not e or "times" not in e:
+            continue
+        times = block.setdefault("unlock_times", [0] * 32)
+        for idx, ts in e["times"].items():
+            if idx < len(times) and ts and (not times[idx] or ts < times[idx]):
+                times[idx] = ts
+                changed = True
+        bits = block.get("bits", 0) | _u32(e)
+        for idx, ts in enumerate(times):
+            if ts:
+                bits |= 1 << idx
+        if bits != block.get("bits"):
+            block["bits"] = bits
+            changed = True
+    ach_ids = {int(b.get("stat_id", -1)): b.get("bits", 0) for b in d.get("achievements", [])}
+    for s in d.get("stats", []):
+        sid = int(s.get("id", -1))
+        if sid in ach_ids:
+            if s.get("value") != ach_ids[sid]:
+                s["value"] = ach_ids[sid]
+                changed = True
+        elif sid in stats and _u32(stats[sid]) > (s.get("value", 0) & 0xFFFFFFFF):
+            s["value"] = _u32(stats[sid])
+            changed = True
+    if changed:
+        d["crc_stats"] = cr_crc(d)
+    return changed
+
+
+def cr_crc(d: dict) -> int:
+    buf = b""
+    for s in sorted(d.get("stats", []), key=lambda s: s["id"]):
+        buf += struct.pack("<II", s["id"], s["value"] & 0xFFFFFFFF)
+    for a in sorted(d.get("achievements", []), key=lambda a: a["stat_id"]):
+        buf += struct.pack("<II", a["stat_id"], a["bits"] & 0xFFFFFFFF)
+        for idx, t in enumerate(a.get("unlock_times", [])):
+            if t:
+                buf += struct.pack("<II", idx, t)
+    return zlib.crc32(buf)
+
+
+def cloudredirect_update(game: Game, stats: dict) -> None:
+    """Keep CloudRedirect's copy in step, or it overwrites Steam's file on next start."""
+    paths = cloudredirect_paths(game)
+    if not paths:
+        return
+    local, remote = paths
+    if local.exists():
+        d = json.loads(local.read_text(encoding="utf-8"))
+        if _cr_apply(d, stats):
+            backup_local(local, f"{game.app}-cloudredirect")
+            write_atomic(local, json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
+            log(f"{game.name}: updated CloudRedirect local stats")
+    if remote:
+        rm = Remote(remote.rsplit("/", 1)[0])
+        raw = rm.cat(remote.rsplit("/", 1)[1])
+        if raw:
+            wrapped = json.loads(raw)
+            if game.app in wrapped and _cr_apply(wrapped[game.app], stats):
+                rm.write_bytes(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":")).encode(),
+                               remote.rsplit("/", 1)[1])
+                log(f"{game.name}: updated CloudRedirect cloud stats")
+
+
+# --------------------------------------------------------------------------- lock
+
+def read_lock(game: Game) -> dict | None:
+    return game.remote.read_json(*game.r("lock.json"))
+
+
+def take_lock(game: Game, force: bool = False) -> bool:
+    lock = read_lock(game)
+    me = socket.gethostname()
+    if lock and lock.get("host") != me and not force:
+        notify(f"{game.name}: open on another PC",
+               f"Locked by {lock.get('host')} since {human_time(lock.get('time'))}. "
+               f"Close the game there, or run: gamesync unlock {game.app}", urgent=True)
+        return False
+    game.remote.write_json({"host": me, "pid": os.getpid(), "time": now()}, *game.r("lock.json"))
+    return True
+
+
+def release_lock(game: Game) -> None:
+    lock = read_lock(game)
+    if lock and lock.get("host") == socket.gethostname():
+        game.remote.delete(*game.r("lock.json"))
+
+
+# --------------------------------------------------------------------------- sync steps
+
+def cloud_meta(game: Game) -> dict:
+    meta = game.remote.read_json(*game.r("meta.json")) or {}
+    if meta.get("name") and game.name.startswith("App "):
+        game.name = meta["name"]   # game not installed here yet: use the name from the cloud
+    return meta
+
+
+def saves_digest(folder: Path) -> str:
+    """Fingerprint of every save file (path + content), to skip uploads when nothing changed."""
+    h = hashlib.sha1()
+    for f in sorted(p for p in folder.rglob("*") if p.is_file()):
+        h.update(f.relative_to(folder).as_posix().encode() + b"\0")
+        h.update(hashlib.sha1(f.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def pull_saves(game: Game, force: bool = False) -> bool:
+    meta = cloud_meta(game)
+    rev = int(meta.get("rev", 0))
+    seen = int(game.state().get("rev", -1))
+    if rev == 0:
+        log(f"{game.name}: no saves in the cloud yet")
+        return False
+    if rev <= seen and not force and game.saves.exists():
+        log(f"{game.name}: saves already up to date (rev {rev})")
+        return False
+    backup_local(game.saves, f"{game.app}-saves")
+    game.remote.sync_down(game.saves, *game.r("saves"))
+    game.save_state(rev=rev)
+    log(f"{game.name}: downloaded saves (rev {rev}, from {meta.get('host', '?')})")
+    return True
+
+
+def push_saves(game: Game, force: bool = False) -> bool:
+    if not game.saves.is_dir() or not any(game.saves.rglob("*")):
+        log(f"{game.name}: no local saves in {game.saves}")
+        return False
+    meta = cloud_meta(game)
+    rev = int(meta.get("rev", 0))
+    seen = int(game.state().get("rev", 0))
+    digest = saves_digest(game.saves)
+    if digest == meta.get("digest") and not force:
+        game.save_state(rev=max(rev, seen))
+        log(f"{game.name}: saves unchanged, nothing to upload")
+        return False
+    if rev > seen and not force:
+        notify(f"{game.name}: cloud has newer saves",
+               f"{meta.get('host', 'Another PC')} uploaded rev {rev} after this PC's last sync. "
+               f"Not uploading. Run 'gamesync pull {game.app}' or 'gamesync push --force {game.app}'.",
+               urgent=True)
+        return False
+    if rev:
+        ts = stamp()
+        game.remote.server_copy(game.r("saves"), game.r("backups", ts, "saves"))
+        prune_backups(game)
+    game.remote.sync_up(game.saves, *game.r("saves"))
+    new = {"rev": rev + 1, "host": socket.gethostname(), "time": now(), "name": game.name,
+           "digest": digest}
+    game.remote.write_json(new, *game.r("meta.json"))
+    game.save_state(rev=rev + 1)
+    log(f"{game.name}: uploaded saves (rev {rev + 1})")
+    return True
+
+
+def prune_backups(game: Game) -> None:
+    keep = int(game.cfg.get("keep_backups", 5))
+    dirs = sorted(game.remote.list_dirs(*game.r("backups")))
+    for old in dirs[:-keep] if keep > 0 else dirs:
+        game.remote.purge(*game.r("backups", old))
+
+
+def cloud_stats(game: Game) -> dict:
+    raw = game.remote.cat(*game.r("stats.bin"))
+    if not raw:
+        return {}
+    try:
+        return stats_from_bin(raw)
+    except (GameSyncError, ValueError, struct.error):
+        log(f"{game.name}: cloud stats.bin unreadable, ignoring")
+        return {}
+
+
+def local_stats(game: Game) -> dict:
+    if not game.stats_bin.exists():
+        return {}
+    try:
+        return stats_from_bin(game.stats_bin.read_bytes())
+    except (GameSyncError, ValueError, struct.error):
+        log(f"{game.name}: local stats file unreadable, ignoring")
+        return {}
+
+
+def push_stats(game: Game) -> None:
+    """Upload local ∪ cloud achievements. Safe while Steam runs (only reads local)."""
+    loc, cld = local_stats(game), cloud_stats(game)
+    if not loc and not cld:
+        return
+    merged = merge_stats(cld, loc)
+    if merged != cld:
+        game.remote.write_bytes(stats_to_bin(merged), *game.r("stats.bin"))
+        log(f"{game.name}: uploaded achievements ({count_unlocked(merged)} unlocked)")
+
+
+def restore_stats(game: Game) -> None:
+    """Write local ∪ cloud achievements into Steam's file. Steam must be closed."""
+    loc, cld = local_stats(game), cloud_stats(game)
+    if not cld and not loc:
+        return
+    merged = merge_stats(loc, cld)
+    if merged != loc:
+        backup_local(game.stats_bin, f"{game.app}-stats")
+        write_atomic(game.stats_bin, stats_to_bin(merged))
+        log(f"{game.name}: restored achievements ({count_unlocked(merged)} unlocked)")
+    cloudredirect_update(game, merged)
+
+
+def push_playtime(game: Game) -> None:
+    loc = read_playtime(game.localconfig, game.app)
+    cld = game.remote.read_json(*game.r("playtime.json")) or {}
+    if loc["minutes"] > int(cld.get("minutes", 0)) or loc["last_played"] > int(cld.get("last_played", 0)):
+        new = {"minutes": max(loc["minutes"], int(cld.get("minutes", 0))),
+               "last_played": max(loc["last_played"], int(cld.get("last_played", 0))),
+               "host": socket.gethostname(), "time": now()}
+        game.remote.write_json(new, *game.r("playtime.json"))
+        log(f"{game.name}: uploaded playtime ({new['minutes']} min)")
+
+
+def restore_playtime(game: Game) -> None:
+    """Write cloud playtime into Steam's localconfig.vdf. Steam must be closed."""
+    cld = game.remote.read_json(*game.r("playtime.json"))
+    if not cld or not game.localconfig.exists():
+        return
+    loc = read_playtime(game.localconfig, game.app)
+    minutes = max(loc["minutes"], int(cld.get("minutes", 0)))
+    last = max(loc["last_played"], int(cld.get("last_played", 0)))
+    if minutes != loc["minutes"] or last != loc["last_played"]:
+        backup_local(game.localconfig, "localconfig")
+        write_playtime(game.localconfig, game.app, minutes, last)
+        log(f"{game.name}: restored playtime ({loc['minutes']} -> {minutes} min)")
+
+
+# --------------------------------------------------------------------------- commands
+
+def detect_app(argv: list[str]) -> str | None:
+    for var in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"):
+        v = os.environ.get(var, "")
+        if v.isdigit() and v != "0":
+            return v
+    for a in argv:
+        m = re.fullmatch(r"AppId=(\d+)", a)
+        if m:
+            return m.group(1)
+    return None
+
+
+def cmd_run(args, cfg) -> int:
+    argv = args.command
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        raise GameSyncError("usage: gamesync run %command%")
+    app = args.app or detect_app(argv)
+    if not app:
+        log("could not detect the game's AppID; running without sync")
+        return subprocess.call(argv)
+
+    game = Game(app, cfg)
+    synced = False
+    try:
+        if take_lock(game):
+            synced = True
+            pull_saves(game)
+        else:
+            return 1
+    except GameSyncError as exc:
+        notify(f"{game.name}: cloud sync failed", f"Playing without sync. {exc}", urgent=True)
+
+    start = now()
+    proc = subprocess.Popen(argv)
+
+    def forward(sig, _frame):
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, forward)
+    code = proc.wait()
+    log(f"{game.name}: game exited (code {code}) after {(now() - start) // 60} min", echo=False)
+
+    if synced:
+        try:
+            push_saves(game)
+            push_stats(game)
+            release_lock(game)
+        except GameSyncError as exc:
+            notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
+    return code
+
+
+def tracked_apps(cfg: dict) -> list[str]:
+    remote = Remote(cfg["remote"])
+    return [d for d in remote.list_dirs() if d.isdigit()]
+
+
+def cmd_steam(args, cfg) -> int:
+    steam_cmd = list(cfg.get("steam_command") or ["steam"]) + list(args.steam_args)
+    if steam_running():
+        log("Steam is already running; starting it without sync")
+        return subprocess.call(steam_cmd)
+
+    apps = []
+    try:
+        apps = tracked_apps(cfg)
+        for app in apps:
+            game = Game(app, cfg)
+            restore_playtime(game)
+            restore_stats(game)
+    except GameSyncError as exc:
+        notify("gamesync: restore before Steam failed", str(exc), urgent=True)
+
+    code = subprocess.call(steam_cmd)
+    # the launcher can return before Steam is really gone; wait for it
+    quiet = 0
+    while quiet < 3:
+        time.sleep(2)
+        quiet = quiet + 1 if not steam_running() else 0
+
+    try:
+        for app in apps or tracked_apps(cfg):
+            game = Game(app, cfg)
+            push_playtime(game)
+            push_stats(game)
+            # Steam is closed now: bring CloudRedirect up to date so it doesn't
+            # overwrite the achievements next time Steam starts.
+            cloudredirect_update(game, local_stats(game))
+    except GameSyncError as exc:
+        notify("gamesync: upload after Steam failed", str(exc), urgent=True)
+    return code
+
+
+def cmd_push(args, cfg) -> int:
+    game = Game(args.app, cfg)
+    push_saves(game, force=args.force)
+    push_stats(game)
+    push_playtime(game)
+    if steam_running():
+        log("note: Steam is running, so playtime uploaded is from Steam's last save of it")
+    return 0
+
+
+def cmd_pull(args, cfg) -> int:
+    game = Game(args.app, cfg)
+    pull_saves(game, force=args.force)
+    if steam_running():
+        log("Steam is running: saves were downloaded, but playtime and achievements are only "
+            "restored while Steam is closed (use 'gamesync steam' to start Steam).")
+    else:
+        restore_playtime(game)
+        restore_stats(game)
+    return 0
+
+
+def cmd_unlock(args, cfg) -> int:
+    game = Game(args.app, cfg)
+    lock = read_lock(game)
+    if not lock:
+        print(f"{game.name}: not locked")
+        return 0
+    game.remote.delete(*game.r("lock.json"))
+    print(f"{game.name}: removed lock from {lock.get('host')} ({human_time(lock.get('time'))})")
+    return 0
+
+
+def cmd_status(args, cfg) -> int:
+    apps = [args.app] if args.app else tracked_apps(cfg)
+    if not apps:
+        print(f"No games in {cfg['remote']} yet. Play one with 'gamesync run %command%' "
+              f"or upload with 'gamesync push APPID'.")
+        return 0
+    for app in apps:
+        game = Game(app, cfg)
+        meta, lock = cloud_meta(game), read_lock(game)
+        cpt = game.remote.read_json(*game.r("playtime.json")) or {}
+        lpt = read_playtime(game.localconfig, app)
+        loc_n, cld_n = count_unlocked(local_stats(game)), count_unlocked(cloud_stats(game))
+        seen = game.state().get("rev")
+        nfiles = sum(1 for p in game.saves.rglob("*") if p.is_file()) if game.saves.is_dir() else 0
+        print(f"{game.name} ({app})")
+        print(f"  saves       : cloud rev {meta.get('rev', 0)} from {meta.get('host', '-')} "
+              f"at {human_time(meta.get('time'))}; this PC saw rev {seen if seen is not None else '-'}"
+              f"; {nfiles} local files")
+        print(f"  achievements: {loc_n} on this PC, {cld_n} in cloud")
+        print(f"  playtime    : {lpt['minutes'] / 60:.1f} h on this PC, "
+              f"{int(cpt.get('minutes', 0)) / 60:.1f} h in cloud")
+        print(f"  lock        : {'locked by ' + lock.get('host', '?') + ' since ' + human_time(lock.get('time')) if lock else 'free'}")
+    return 0
+
+
+def cmd_doctor(args, cfg) -> int:
+    ok = True
+
+    def check(label: str, good: bool, detail: str = "") -> None:
+        nonlocal ok
+        ok &= good
+        print(f"  [{'ok' if good else '!!'}] {label}" + (f": {detail}" if detail else ""))
+
+    print(f"gamesync {VERSION}")
+    check("config", True, str(CONFIG_FILE) + ("" if CONFIG_FILE.exists() else " (not created, using defaults)"))
+    check("rclone installed", bool(shutil.which("rclone")))
+    try:
+        Remote(cfg["remote"])._run(["lsf", "--max-depth", "1", cfg["remote"].split(":")[0] + ":"])
+        check("cloud reachable", True, cfg["remote"])
+    except GameSyncError as exc:
+        check("cloud reachable", False, str(exc))
+    try:
+        root = find_steam_root()
+        check("Steam folder", True, str(root))
+        acct = find_account_id(root, cfg)
+        check("Steam account", True, acct)
+        lc = root / "userdata" / acct / "config/localconfig.vdf"
+        check("playtime file", lc.exists(), str(lc))
+        if lc.exists():
+            vdf_parse(lc.read_text(encoding="utf-8"))
+            check("playtime file readable", True)
+    except GameSyncError as exc:
+        check("Steam", False, str(exc))
+    check("steam command", bool(shutil.which(cfg["steam_command"][0])), " ".join(cfg["steam_command"]))
+    check("Steam running", True, "yes" if steam_running() else "no")
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    global DRY_RUN
+    p = argparse.ArgumentParser(prog="gamesync", description="Sync Steam saves, achievements and playtime via rclone.")
+    p.add_argument("--version", action="version", version=f"gamesync {VERSION}")
+    p.add_argument("-n", "--dry-run", action="store_true", help="show what would change, change nothing")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="Steam launch option: gamesync run %%command%%")
+    r.add_argument("--app", help="AppID (normally detected automatically)")
+    r.add_argument("command", nargs=argparse.REMAINDER)
+    s = sub.add_parser("steam", help="start Steam with playtime/achievement sync")
+    s.add_argument("steam_args", nargs=argparse.REMAINDER)
+    for name, helptext in (("push", "upload a game now"), ("pull", "download a game now")):
+        x = sub.add_parser(name, help=helptext)
+        x.add_argument("app")
+        x.add_argument("--force", action="store_true", help="ignore revision checks")
+    u = sub.add_parser("unlock", help="remove a stuck lock")
+    u.add_argument("app")
+    st = sub.add_parser("status", help="show sync status")
+    st.add_argument("app", nargs="?")
+    sub.add_parser("doctor", help="check the setup")
+
+    args = p.parse_args(argv)
+    DRY_RUN = args.dry_run
+    cfg = load_config()
+    handler = {"run": cmd_run, "steam": cmd_steam, "push": cmd_push, "pull": cmd_pull,
+               "unlock": cmd_unlock, "status": cmd_status, "doctor": cmd_doctor}[args.cmd]
+    try:
+        return handler(args, cfg)
+    except GameSyncError as exc:
+        log(f"error: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,192 @@
+# gamesync
+
+Keep your Steam **game saves, achievements and playtime** in your own cloud
+(Google Drive, OneDrive, Dropbox, S3, … anything [rclone](https://rclone.org) supports),
+so you can stop playing on one Linux PC and continue on another.
+
+- **Saves**: downloaded before the game starts, uploaded when it closes.
+- **Achievements**: merged between PCs (nothing is ever removed; the earliest unlock time wins).
+- **Playtime**: the "PLAY TIME" shown in the Steam library follows you to the other PC.
+- **Safe**: a lock stops two PCs from overwriting each other, every upload keeps a backup
+  in the cloud, and every local change keeps a backup on your PC.
+
+One Python file, no dependencies besides Python 3.9+ and rclone.
+
+## How it works
+
+```
+   PC 1                              Cloud (rclone)                 PC 2
+   ─────                             ──────────────                 ─────
+   Start Steam ── gamesync steam ──► playtime, achievements ──────► restored before Steam opens
+   Play game   ── gamesync run   ──► saves (+ lock while playing) ► downloaded before the game starts
+   Close Steam ──────────────────►   playtime, achievements uploaded
+```
+
+Two small wrappers do the work:
+
+| Wrapper | Where you put it | What it does |
+|---|---|---|
+| `gamesync run %command%` | the game's **Launch Options** in Steam | locks the game, downloads newer saves, runs the game, uploads saves + achievements, unlocks |
+| `gamesync steam` | how you **start Steam** (installer adds a "Steam (gamesync)" launcher) | while Steam is closed: restores playtime + achievements; after Steam closes: uploads them |
+
+Why two? Steam keeps playtime and achievements in memory and rewrites their files when it
+exits, so those can only be changed safely while Steam is closed. Saves can be synced
+around the game itself.
+
+What is stored in the cloud, per game:
+
+```
+<remote>/<APPID>/
+  saves/           copy of Steam's cloud-save folder for the game (userdata/<account>/<APPID>/remote)
+  stats.bin        achievements (Steam's own format)
+  playtime.json    {"minutes": ..., "last_played": ...}
+  meta.json        save revision, which PC uploaded it, when
+  lock.json        only while the game is running somewhere
+  backups/<date>/  previous saves (last 5 kept by default)
+```
+
+## Install
+
+You need **Python 3.9+**, **rclone**, and Steam on Linux.
+
+### 1. Set up rclone (once per PC)
+
+```bash
+rclone config          # add a remote, e.g. named "gdrive" for Google Drive
+rclone lsd gdrive:     # check it works
+```
+
+> **Google Drive tip:** rclone's built-in Google client ID is shared by everyone, is slow
+> (rate-limited) and is being retired. Create your own (5 minutes, free):
+> <https://rclone.org/drive/#making-your-own-client-id>, then `rclone config` → edit the remote.
+
+### 2. Install gamesync
+
+```bash
+git clone https://github.com/marcelosub1993/gamesync.git
+cd gamesync
+./install.sh
+```
+
+The installer:
+- links `~/.local/bin/gamesync` to the repo (so `git pull` updates it; use `--copy` to copy instead),
+- asks which cloud folder to use (default `gdrive:GameSync`) and writes `~/.config/gamesync/config.json`,
+- adds **Steam (gamesync)** to your app launcher,
+- runs `gamesync doctor` to check everything.
+
+### 3. Set up a game
+
+1. In Steam: right-click the game → **Properties** → **Launch Options**:
+   ```
+   gamesync run %command%
+   ```
+   Keep what you already had around it, for example:
+   ```
+   PROTON_ENABLE_HDR=1 MANGOHUD=1 gamesync run %command% --some-flag
+   ```
+2. On the PC that has your progress, upload it the first time:
+   ```bash
+   gamesync push <APPID>        # APPID: the number in the game's store URL
+   ```
+3. From now on, start Steam with **Steam (gamesync)** (or `gamesync steam` in a terminal).
+
+### 4. On your other PC
+
+Install rclone (same remote name) and gamesync the same way, install the game, set the
+same Launch Options, and start Steam with **Steam (gamesync)**. Your playtime and
+achievements are restored before Steam opens, and your saves when you press Play.
+
+Already had Steam open? Run `gamesync pull <APPID>` with Steam closed, or just restart
+Steam through **Steam (gamesync)**.
+
+## Commands
+
+```
+gamesync run %command%     Launch Options wrapper (pull saves → play → push)
+gamesync steam [args]      Start Steam with playtime/achievement sync
+gamesync status [APPID]    What's on this PC vs. in the cloud
+gamesync push APPID        Upload now           (--force: ignore "cloud is newer")
+gamesync pull APPID        Download now         (--force: re-download even if up to date)
+gamesync unlock APPID      Remove a lock left by a PC that crashed
+gamesync doctor            Check rclone, Steam folder, account, config
+gamesync -n <command>      Dry run: show what would happen, change nothing
+```
+
+Example:
+
+```
+$ gamesync status
+007 First Light (3768760)
+  saves       : cloud rev 2 from desktop at 2026-11-27 14:55; this PC saw rev 2; 12 local files
+  achievements: 5 on this PC, 5 in cloud
+  playtime    : 2.8 h on this PC, 2.8 h in cloud
+  lock        : free
+```
+
+Games run without a terminal, so problems are shown as **desktop notifications**
+(`notify-send`) and written to `~/.local/state/gamesync/gamesync.log`.
+
+## Configuration
+
+`~/.config/gamesync/config.json`:
+
+```json
+{
+  "remote": "gdrive:GameSync",
+  "steam_command": ["steam"],
+  "keep_backups": 5,
+  "cloudredirect": "auto"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `remote` | rclone folder where everything is stored |
+| `steam_command` | how `gamesync steam` starts Steam |
+| `keep_backups` | cloud backups kept per game |
+| `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
+| `account_id` | (optional) Steam account number, if you have several accounts on one PC |
+
+Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`.
+
+## Safety
+
+- **Lock**: while a game runs on one PC, the other PC refuses to start it and tells you why.
+  If a PC crashed and left the lock behind: `gamesync unlock <APPID>`.
+- **Newer cloud saves are never overwritten**: if another PC uploaded after this PC last
+  synced, the upload is refused with a notification. Decide with `gamesync pull` or `gamesync push --force`.
+- **Backups**: the cloud keeps the last 5 save versions (`backups/`); before changing any
+  local file gamesync copies it to `~/.local/state/gamesync/backups/`.
+- Only the `Playtime` / `LastPlayed` lines of Steam's `localconfig.vdf` are edited; the rest
+  of the file is left exactly as Steam wrote it.
+
+## Using it with CloudRedirect
+
+If you also use CloudRedirect with stats sync on, it rewrites Steam's achievements file
+from its own copy every time Steam starts — and if its copy is out of date, achievements
+disappear. With `"cloudredirect": "auto"`, gamesync updates CloudRedirect's local copy
+(and its `stats.json` on the same rclone remote) whenever Steam is closed, so both agree.
+Set `"off"` to disable this, or set an rclone path like `"gdrive:CloudRedirect"` if
+CloudRedirect stores its data somewhere else.
+
+## Limitations
+
+- Saves are taken from Steam's cloud-save folder (`userdata/<account>/<APPID>/remote`).
+  Games that only save inside their Proton prefix or install folder aren't covered yet.
+- Achievements restored while Steam is already open appear after the next Steam restart.
+- If you play on two PCs at the same time while offline, playtime keeps the higher value.
+- Linux only.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The achievements file is Valve's binary KeyValues format; its `crc` is CRC32 over each
+stat (`u32 id, u32 value`), then each achievement block (`u32 id, u32 bits`) followed by
+`u32 index, u32 unlock_time` for every unlocked achievement.
+
+## License
+
+MIT
