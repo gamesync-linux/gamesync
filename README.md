@@ -10,8 +10,10 @@ so you can stop playing on one Linux PC and continue on another.
   (uploaded when the game closes, and again when Steam closes).
 - **Safe**: a lock stops two PCs from overwriting each other, every upload keeps a backup
   in the cloud, and every local change keeps a backup on your PC.
+- **Dashboard**: a local web page with your games, their status, backups you can restore,
+  achievements, and health checks for your setup.
 
-One Python file, no dependencies besides Python 3.9+ and rclone.
+One Python file plus the dashboard page, no dependencies besides Python 3.9+ and rclone.
 
 ## How it works
 
@@ -73,8 +75,12 @@ cd gamesync
 The installer:
 - links `~/.local/bin/gamesync` to the repo (so `git pull` updates it; use `--copy` to copy instead),
 - asks which cloud folder to use (default `gdrive:GameSync`) and writes `~/.config/gamesync/config.json`,
-- adds **Steam (gamesync)** to your app launcher,
+- adds **Steam (gamesync)** and the **gamesync** dashboard to your app launcher,
+- starts the background service (`gamesync.service`, systemd user unit) that runs the
+  dashboard and keeps rclone connected for fast syncing (`--no-service` to skip),
 - runs `gamesync doctor` to check everything.
+
+To update: `git pull`, then `./install.sh` again (it restarts the service).
 
 ### 3. Set up a game
 
@@ -101,6 +107,31 @@ achievements are restored before Steam opens, and your saves when you press Play
 Already had Steam open? Run `gamesync pull <APPID>` with Steam closed, or just restart
 Steam through **Steam (gamesync)**.
 
+## Dashboard
+
+Open **gamesync** from your app launcher, or run `gamesync ui`.
+
+- **Your games**: cover art, sync status ("In sync", "Newer saves in cloud", "Open on laptop",
+  "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
+  the right button for each case (Sync now, Download, Set up, Remove lock).
+- **Game details**: every cloud backup with a **Restore** button (your current saves are backed
+  up first), what gamesync did on this PC, and the full achievement list with unlock dates.
+  Locked hidden achievements stay hidden.
+- **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the
+  game's Launch Options (Steam must be closed) and uploads its saves.
+- **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
+  when CloudRedirect's achievement sync could overwrite your achievements.
+
+The page runs on `127.0.0.1` only. It opens through a one-time link that `gamesync ui`
+creates; other websites and other devices can't use it. No fonts, scripts or trackers are
+loaded from the internet. The only outside request is achievement icons, fetched once from
+Steam's image server and cached in `~/.cache/gamesync`.
+
+**Fast sync:** the service keeps one rclone process connected (`rclone rcd`, local only,
+random password). `gamesync run`, `push`, `pull` and `status` use it automatically when it's
+running: a cloud call takes about 0.2 s instead of 2.5 s. Without the service everything
+still works, just slower.
+
 ## Commands
 
 ```
@@ -111,6 +142,8 @@ gamesync push APPID        Upload now           (--force: ignore "cloud is newer
 gamesync pull APPID        Download now         (--force: re-download even if up to date)
 gamesync unlock APPID      Remove a lock left by a PC that crashed
 gamesync doctor            Check rclone, Steam folder, account, config
+gamesync ui                Open the dashboard  (--no-open: print the link)
+gamesync serve             Run the service (the installer runs it with systemd)
 gamesync -n <command>      Dry run: show what would happen, change nothing
 ```
 
@@ -153,8 +186,10 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `keep_backups` | cloud backups kept per game |
 | `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
 | `account_id` | (optional) Steam account number, if you have several accounts on one PC |
+| `ui_port` | (optional) dashboard port, default `47816` |
 
-Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`.
+Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`
+(don't use the service's fast engine).
 
 ## Safety
 

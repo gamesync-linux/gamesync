@@ -3,20 +3,25 @@
 #   ./install.sh            link ~/.local/bin/gamesync to this folder (git pull = update)
 #   ./install.sh --copy     copy the script instead of linking
 #   ./install.sh --remote gdrive:GameSync   set the cloud folder without asking
+#   ./install.sh --no-service    don't start the background service (dashboard + fast sync)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gamesync"
-APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS_DIR="$DATA_DIR/applications"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 MODE=link
 REMOTE=""
+SERVICE=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --copy) MODE=copy ;;
+        --no-service) SERVICE=0 ;;
         --remote) REMOTE="${2:?--remote needs a value, e.g. gdrive:GameSync}"; shift ;;
-        -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -35,6 +40,8 @@ mkdir -p "$BIN_DIR"
 chmod +x "$HERE/gamesync"
 if [ "$MODE" = copy ]; then
     install -m 755 "$HERE/gamesync" "$BIN_DIR/gamesync"
+    mkdir -p "$DATA_DIR/gamesync"
+    rm -rf "$DATA_DIR/gamesync/ui" && cp -r "$HERE/ui" "$DATA_DIR/gamesync/ui"
 else
     ln -sfn "$HERE/gamesync" "$BIN_DIR/gamesync"
 fi
@@ -77,6 +84,45 @@ Categories=Game;
 EOF
 echo "Created: $APPS_DIR/gamesync-steam.desktop"
 
+# 4. dashboard launcher + icon
+mkdir -p "$DATA_DIR/icons/hicolor/scalable/apps"
+cp "$HERE/ui/icon.svg" "$DATA_DIR/icons/hicolor/scalable/apps/gamesync.svg"
+cat > "$APPS_DIR/gamesync.desktop" <<DESKTOP
+[Desktop Entry]
+Name=gamesync
+Comment=See and manage your synced game saves, achievements and playtime
+Exec=$BIN_DIR/gamesync ui
+Icon=gamesync
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+DESKTOP
+echo "Created: $APPS_DIR/gamesync.desktop"
+
+# 5. background service: the dashboard, and fast sync (rclone stays connected)
+if [ "$SERVICE" = 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p "$UNIT_DIR"
+    cat > "$UNIT_DIR/gamesync.service" <<UNIT
+[Unit]
+Description=gamesync dashboard and fast cloud sync
+After=network-online.target
+
+[Service]
+ExecStart=$BIN_DIR/gamesync serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user enable gamesync.service >/dev/null 2>&1
+    systemctl --user restart gamesync.service   # also picks up a new version after 'git pull'
+    echo "Service: gamesync.service started (runs at login)"
+elif [ "$SERVICE" = 1 ]; then
+    echo "Note: no systemd user session; 'gamesync ui' starts the service when needed."
+fi
+
 echo
 "$BIN_DIR/gamesync" doctor || true
 cat <<'EOF'
@@ -87,4 +133,5 @@ Next steps:
      (keep anything you already had, e.g.  MANGOHUD=1 gamesync run %command% --flag)
   2. Start Steam from "Steam (gamesync)" in your app launcher.
   3. First time for a game on your main PC:  gamesync push <APPID>
+  Dashboard: open "gamesync" from your app launcher, or run:  gamesync ui
 EOF

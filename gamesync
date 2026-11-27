@@ -16,12 +16,17 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import hmac
+import http.cookies
+import http.server
 import copy
 import datetime as _dt
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -30,18 +35,23 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "gamesync"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_FILE = STATE_DIR / "gamesync.log"
+SERVICE_FILE = STATE_DIR / "service.json"
 
 DEFAULT_CONFIG = {
     "remote": "gdrive:GameSync",
@@ -74,9 +84,14 @@ def human_time(ts: int | None) -> str:
     return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
+_CAPTURE = threading.local()
+
+
 def log(msg: str, *, echo: bool = True) -> None:
     if DRY_RUN and not msg.startswith("(dry-run)"):
         msg = "(dry-run) " + msg
+    if getattr(_CAPTURE, "lines", None) is not None:
+        _CAPTURE.lines.append(msg)
     line =f"[{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     if echo:
         print(msg, file=sys.stderr)
@@ -91,6 +106,8 @@ def log(msg: str, *, echo: bool = True) -> None:
 def notify(title: str, body: str, urgent: bool = False) -> None:
     """Desktop notification (games run without a terminal, so this is how we talk)."""
     log(f"{title}: {body}", echo=True)
+    if getattr(_CAPTURE, "lines", None) is not None:
+        return   # running from the dashboard: the message is shown there
     if shutil.which("notify-send"):
         cmd = ["notify-send", "-a", "gamesync", title, body]
         if urgent:
@@ -158,17 +175,133 @@ def load_config() -> dict:
 
 # --------------------------------------------------------------------------- rclone
 
+class RcDown(Exception):
+    """The rclone server started by `gamesync serve` can't be reached."""
+
+
+class Rc:
+    """Client for the `rclone rcd` that `gamesync serve` keeps running.
+
+    rclone stays connected to the cloud, so a call takes ~0.2 s instead of the
+    ~2.5 s of starting a new rclone process.
+    """
+
+    def __init__(self, url: str, user: str, password: str):
+        self.url, self.user, self.password = url.rstrip("/"), user, password
+        self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+    def _open(self, path: str, data: bytes | None = None, ctype: str | None = None,
+              method: str = "POST", timeout: float = 900):
+        req = urllib.request.Request(self.url + path, data=data, method=method)
+        req.add_header("Authorization", self.auth)
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            raise RcDown(str(exc)) from None
+
+    @staticmethod
+    def _error(exc: urllib.error.HTTPError) -> str:
+        try:
+            return json.loads(exc.read()).get("error") or str(exc)
+        except (ValueError, OSError):
+            return str(exc)
+        finally:
+            exc.close()
+
+    def call(self, command: str, **params) -> dict:
+        try:
+            with self._open("/" + command, json.dumps(params).encode(), "application/json") as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            raise GameSyncError(f"rclone {command} failed: {self._error(exc)}") from None
+
+    def get(self, fs: str, remote: str) -> bytes | None:
+        path = "/" + urllib.parse.quote(f"[{fs}]") + "/" + urllib.parse.quote(remote)
+        try:
+            with self._open(path, method="GET", timeout=120) as r:
+                return r.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                exc.close()
+                return None
+            raise GameSyncError(f"rclone read failed: {self._error(exc)}") from None
+
+    def upload(self, fs: str, remote: str, data: bytes) -> None:
+        folder, _, name = remote.rpartition("/")
+        boundary = secrets.token_hex(16)
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file0"; filename="{name}"\r\n'
+                f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + \
+            f"\r\n--{boundary}--\r\n".encode()
+        query = urllib.parse.urlencode({"fs": fs, "remote": folder})
+        try:
+            with self._open(f"/operations/uploadfile?{query}", body,
+                            f"multipart/form-data; boundary={boundary}") as r:
+                r.read()
+        except urllib.error.HTTPError as exc:
+            raise GameSyncError(f"rclone upload failed: {self._error(exc)}") from None
+
+
+def service_info() -> dict | None:
+    """Connection details of a running `gamesync serve`, or None."""
+    try:
+        info = json.loads(SERVICE_FILE.read_text())
+        os.kill(int(info["pid"]), 0)
+        return info
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+_RC = {"client": None, "checked": False}
+
+
+def rc_client() -> Rc | None:
+    if not _RC["checked"]:
+        _RC["checked"] = True
+        info = service_info() if os.environ.get("GAMESYNC_NO_RC") != "1" else None
+        if info and info.get("rc_url"):
+            _RC["client"] = Rc(info["rc_url"], info["rc_user"], info["rc_pass"])
+    return _RC["client"]
+
+
+_NO_RC = object()
+
+
 class Remote:
+    """A folder on an rclone remote. Uses the fast rclone server when `gamesync serve`
+    runs, otherwise starts rclone for each call."""
+
     def __init__(self, base: str):
         self.base = base.rstrip("/")
 
     def path(self, *parts: str) -> str:
         return "/".join([self.base, *parts])
 
+    @staticmethod
+    def _rel(parts) -> str:
+        return "/".join(parts)
+
+    def _rc(self, fn):
+        rc = rc_client()
+        if rc is None:
+            return _NO_RC
+        try:
+            return fn(rc)
+        except RcDown:
+            _RC["client"] = None   # service went away: use plain rclone from now on
+            return _NO_RC
+
+    def _dry(self, what: str) -> bool:
+        if DRY_RUN:
+            log("(dry-run) rclone " + what, echo=False)
+        return DRY_RUN
+
     def _run(self, args: list[str], *, data: bytes | None = None, write: bool = False) -> bytes:
         cmd = ["rclone", *args]
-        if write and DRY_RUN:
-            log("(dry-run) " + shlex.join(cmd), echo=False)
+        if write and self._dry(shlex.join(args)):
             return b""
         res = subprocess.run(cmd, input=data, capture_output=True)
         if res.returncode != 0:
@@ -179,6 +312,9 @@ class Remote:
 
     def cat(self, *parts: str) -> bytes | None:
         try:
+            r = self._rc(lambda rc: rc.get(self.base, self._rel(parts)))
+            if r is not _NO_RC:
+                return r
             return self._run(["cat", self.path(*parts)])
         except GameSyncError:
             return None
@@ -193,36 +329,55 @@ class Remote:
             return None
 
     def write_bytes(self, data: bytes, *parts: str) -> None:
-        self._run(["rcat", self.path(*parts)], data=data, write=True)
+        if self._dry(f"rcat {self.path(*parts)}"):
+            return
+        if self._rc(lambda rc: rc.upload(self.base, self._rel(parts), data)) is _NO_RC:
+            self._run(["rcat", self.path(*parts)], data=data, write=True)
 
     def write_json(self, obj: dict, *parts: str) -> None:
         self.write_bytes(json.dumps(obj, indent=2).encode() + b"\n", *parts)
 
     def delete(self, *parts: str) -> None:
-        self._run(["deletefile", self.path(*parts)], write=True)
+        if self._dry(f"deletefile {self.path(*parts)}"):
+            return
+        if self._rc(lambda rc: rc.call("operations/deletefile", fs=self.base,
+                                       remote=self._rel(parts))) is _NO_RC:
+            self._run(["deletefile", self.path(*parts)], write=True)
 
     def list_dirs(self, *parts: str) -> list[str]:
         try:
+            r = self._rc(lambda rc: rc.call("operations/list", fs=self.base, remote=self._rel(parts),
+                                            opt={"dirsOnly": True}))
+            if r is not _NO_RC:
+                return sorted(e["Name"] for e in r.get("list") or [])
             out = self._run(["lsf", "--dirs-only", self.path(*parts)])
         except GameSyncError:
             return []
         return [ln.rstrip("/") for ln in out.decode().splitlines() if ln.strip()]
 
+    def _sync(self, kind: str, src: str, dst: str) -> None:
+        if self._dry(f"{kind} {src} {dst}"):
+            return
+        if self._rc(lambda rc: rc.call(f"sync/{kind}", srcFs=src, dstFs=dst)) is _NO_RC:
+            self._run([kind, src, dst])
+
     def sync_up(self, local: Path, *parts: str) -> None:
-        self._run(["sync", str(local), self.path(*parts)], write=True)
+        self._sync("sync", str(local), self.path(*parts))
 
     def sync_down(self, local: Path, *parts: str) -> None:
-        if DRY_RUN:
-            log(f"(dry-run) rclone sync {self.path(*parts)} {local}", echo=False)
-            return
-        local.mkdir(parents=True, exist_ok=True)
-        self._run(["sync", self.path(*parts), str(local)])
+        if not DRY_RUN:
+            local.mkdir(parents=True, exist_ok=True)
+        self._sync("sync", self.path(*parts), str(local))
 
     def server_copy(self, src: list[str], dst: list[str]) -> None:
-        self._run(["copy", self.path(*src), self.path(*dst)], write=True)
+        self._sync("copy", self.path(*src), self.path(*dst))
 
     def purge(self, *parts: str) -> None:
-        self._run(["purge", self.path(*parts)], write=True)
+        if self._dry(f"purge {self.path(*parts)}"):
+            return
+        if self._rc(lambda rc: rc.call("operations/purge", fs=self.base,
+                                       remote=self._rel(parts))) is _NO_RC:
+            self._run(["purge", self.path(*parts)], write=True)
 
 
 # --------------------------------------------------------------------------- Steam paths
@@ -1072,10 +1227,10 @@ def cmd_status(args, cfg) -> int:
         return 0
     for app in apps:
         game = Game(app, cfg)
-        meta, lock = cloud_meta(game), read_lock(game)
-        cpt = game.remote.read_json(*game.r("playtime.json")) or {}
+        snap = cloud_snapshot(game)   # all cloud reads at once
+        meta, lock, cpt = snap["meta"], snap["lock"], snap["playtime"]
         lpt = read_playtime(game.localconfig, app)
-        loc_n, cld_n = count_unlocked(local_stats(game)), count_unlocked(cloud_stats(game))
+        loc_n, cld_n = count_unlocked(local_stats(game)), count_unlocked(snap["stats"])
         seen = game.state().get("rev")
         nfiles = sum(1 for p in game.saves.rglob("*") if p.is_file()) if game.saves.is_dir() else 0
         print(f"{game.name} ({app})")
@@ -1122,6 +1277,789 @@ def cmd_doctor(args, cfg) -> int:
     return 0 if ok else 1
 
 
+# --------------------------------------------------------------------------- dashboard: data
+
+DEFAULT_PORT = 47816
+STEAM_TOOLS = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common Redistributables|SteamVR)\b")
+BACKUP_RE = re.compile(r"^(\d{8}-\d{6})(?:-rev(\d+))?$")
+LOG_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] (.*)$")
+ART_FILES = {"portrait": "library_600x900", "header": "library_header", "hero": "library_hero",
+             "logo": "logo"}
+LEGACY_ART = {"portrait": "library_600x900", "header": "header", "hero": "library_hero", "logo": "logo"}
+ICON_CDN = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app}/{name}"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "gamesync"
+DESKTOP_FILE = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "applications/gamesync-steam.desktop"
+
+
+def steam_libraries(root: Path) -> list[Path]:
+    libs = [root]
+    lf = root / "steamapps/libraryfolders.vdf"
+    if lf.exists():
+        for p in re.findall(r'"path"\s+"([^"]+)"', lf.read_text(errors="replace")):
+            if Path(p).resolve() != root.resolve():
+                libs.append(Path(p))
+    return libs
+
+
+def installed_games(root: Path) -> dict[str, str]:
+    """{appid: name} of installed games (Proton, runtimes and redistributables left out)."""
+    out = {}
+    for lib in steam_libraries(root):
+        for acf in sorted((lib / "steamapps").glob("appmanifest_*.acf")):
+            text = acf.read_text(errors="replace")
+            app, name = re.search(r'"appid"\s+"(\d+)"', text), re.search(r'"name"\s+"([^"]+)"', text)
+            if app and name and not STEAM_TOOLS.match(name.group(1)):
+                out[app.group(1)] = name.group(1)
+    return out
+
+
+def launch_options(localconfig: Path) -> dict[str, str]:
+    """{appid: Launch Options} from Steam's localconfig.vdf."""
+    try:
+        node = vdf_find(vdf_parse(localconfig.read_text(encoding="utf-8")), APPS_PATH)
+    except (OSError, ValueError, GameSyncError):
+        return {}
+    out = {}
+    for app in node.children if node else []:
+        lo = app.child("LaunchOptions")
+        if lo and lo.value:
+            out[app.key] = lo.value
+    return out
+
+
+def with_gamesync(opts: str) -> str:
+    """Launch Options with `gamesync run` added, keeping what was there."""
+    if "gamesync run" in opts:
+        return opts
+    if "%command%" in opts:
+        return opts.replace("%command%", "gamesync run %command%", 1)
+    return ("gamesync run %command% " + opts).strip()
+
+
+def set_launch_options(game: "Game", value: str) -> None:
+    text = game.localconfig.read_text(encoding="utf-8")
+    backup_local(game.localconfig, "localconfig")
+    write_atomic(game.localconfig, vdf_set(text, APPS_PATH + [game.app], "LaunchOptions", value).encode())
+
+
+def find_art(root: Path, app: str) -> dict[str, Path]:
+    """Steam's cached library art for a game: portrait, header, hero, logo."""
+    found = {}
+    base = root / "appcache/librarycache"
+    folder = base / app
+    for kind, stem in ART_FILES.items():
+        for ext in (".jpg", ".png"):
+            hits = sorted(folder.glob(f"*/{stem}{ext}")) + sorted(folder.glob(f"{stem}{ext}")) if folder.is_dir() else []
+            if hits:
+                found[kind] = hits[0]
+                break
+        if kind not in found:
+            for ext in (".jpg", ".png"):
+                legacy = base / f"{app}_{LEGACY_ART[kind]}{ext}"
+                if legacy.exists():
+                    found[kind] = legacy
+                    break
+    return found
+
+
+def screenshots(game: "Game") -> list[dict]:
+    folder = game.userdata / "760/remote" / game.app / "screenshots"
+    if not folder.is_dir():
+        return []
+    shots = [{"name": f.name, "time": int(f.stat().st_mtime)}
+             for f in folder.iterdir() if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png")]
+    return sorted(shots, key=lambda s: s["time"], reverse=True)
+
+
+def achievement_schema(game: "Game") -> list[dict]:
+    """Every achievement of the game from Steam's local schema file (names, icons)."""
+    path = game.root / "appcache/stats" / f"UserGameStatsSchema_{game.app}.bin"
+    if not path.exists():
+        return []
+    try:
+        tree = kv_load(path.read_bytes())
+    except (GameSyncError, ValueError, struct.error):
+        return []
+
+    def get(node, key):
+        return _get(node, key)[1] if isinstance(node, list) else None
+
+    def text(node, key):
+        v = get(node, key)
+        return (get(v, "english") or "") if isinstance(v, list) else (v or "")
+
+    out = []
+    stats = get(tree[0][2], "stats") if tree and isinstance(tree[0][2], list) else None
+    for _, _, stat in stats or []:
+        bits = get(stat, "bits") if isinstance(stat, list) else None
+        if not bits:
+            continue
+        sid = int(get(stat, "id") or 0)
+        for _, _, b in bits:
+            disp = get(b, "display") or []
+            out.append({"stat": sid, "bit": int(get(b, "bit") or 0), "name": text(disp, "name"),
+                        "desc": text(disp, "desc"), "hidden": str(get(disp, "hidden") or "0") == "1",
+                        "icon": get(disp, "icon") or "", "icon_gray": get(disp, "icon_gray") or ""})
+    return out
+
+
+def achievements_view(schema: list[dict], stats: dict) -> list[dict]:
+    out = []
+    for a in schema:
+        e = stats.get(a["stat"]) or {}
+        unlocked = bool((_u32(e) >> a["bit"]) & 1) if e else False
+        out.append({**a, "unlocked": unlocked, "time": int((e.get("times") or {}).get(a["bit"], 0))})
+    out.sort(key=lambda a: (not a["unlocked"], -a["time"] if a["unlocked"] else 0))
+    return out
+
+
+def parse_backup(name: str) -> dict | None:
+    m = BACKUP_RE.match(name)
+    if not m:
+        return None
+    ts = int(_dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").timestamp())
+    return {"name": name, "time": ts, "rev": int(m.group(2)) if m.group(2) else None}
+
+
+def log_events(name: str, limit: int = 40) -> list[dict]:
+    try:
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-3000:]
+    except OSError:
+        return []
+    prefix = f"{name}: "
+    out = []
+    for line in reversed(lines):
+        m = LOG_RE.match(line)
+        if not m or not m.group(2).startswith(prefix):
+            continue
+        ts = int(_dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp())
+        out.append({"time": ts, "text": m.group(2)[len(prefix):]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+class CloudCache:
+    """Short-lived cache of cloud reads so the dashboard stays snappy."""
+
+    def __init__(self, ttl: float = 20):
+        self.ttl, self.data, self.lock = ttl, {}, threading.Lock()
+
+    def get(self, key, fn):
+        with self.lock:
+            hit = self.data.get(key)
+            if hit and time.monotonic() - hit[0] < self.ttl:
+                return hit[1]
+        value = fn()
+        with self.lock:
+            self.data[key] = (time.monotonic(), value)
+        return value
+
+    def drop(self, key=None) -> None:
+        with self.lock:
+            if key is None:
+                self.data.clear()
+            else:
+                self.data.pop(key, None)
+
+
+def cloud_snapshot(game: "Game") -> dict:
+    meta, lock, stats, playtime, backups = parallel(
+        lambda: cloud_meta(game), lambda: read_lock(game), lambda: cloud_stats(game),
+        lambda: cloud_playtime(game), lambda: game.remote.list_dirs(*game.r("backups")))
+    return {"meta": meta, "lock": lock, "stats": stats, "playtime": playtime, "backups": backups}
+
+
+STATE_TEXT = {
+    "synced": "In sync", "playing": "Playing on this PC", "elsewhere": "Open on another PC",
+    "cloud-newer": "Newer saves in cloud", "changed": "Changes not uploaded",
+    "not-uploaded": "Not in cloud yet", "not-setup": "Launch Options not set",
+    "not-installed": "Not installed here", "error": "Cloud error",
+}
+
+
+def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: dict,
+                detail: bool = False) -> dict:
+    game = Game(app, cfg)
+    error = None
+    try:
+        c = cache.get(app, lambda: cloud_snapshot(game))
+    except GameSyncError as exc:
+        c, error = {"meta": {}, "lock": None, "stats": {}, "playtime": {}, "backups": []}, str(exc)
+    meta, lock = c["meta"], c["lock"]
+    me = socket.gethostname()
+    name = installed.get(app) or meta.get("name") or game.name
+    files = [f for f in game.saves.rglob("*") if f.is_file()] if game.saves.is_dir() else []
+    digest = saves_digest(game.saves) if files else None
+    rev, seen = int(meta.get("rev", 0)), game.state().get("rev")
+    in_sync = bool(files) and digest == meta.get("digest")
+    lpt = read_playtime(game.localconfig, app)
+    loc_stats = local_stats(game)
+    schema = achievement_schema(game)
+    opts = lopts.get(app, "")
+    configured = "gamesync run" in opts
+
+    if error:
+        state = "error"
+    elif lock and lock.get("host") != me:
+        state = "elsewhere"
+    elif lock:
+        state = "playing"
+    elif app not in installed:
+        state = "not-installed"
+    elif rev and not in_sync and (seen is None or rev > int(seen)):
+        state = "cloud-newer"
+    elif not configured:
+        state = "not-setup"
+    elif files and not rev:
+        state = "not-uploaded"
+    elif files and not in_sync:
+        state = "changed"
+    else:
+        state = "synced"
+
+    backups = sorted(filter(None, map(parse_backup, c["backups"])), key=lambda b: b["time"], reverse=True)
+    report = {
+        "app": app, "name": name, "installed": app in installed, "configured": configured,
+        "state": state, "state_text": STATE_TEXT[state] if state != "elsewhere"
+        else f"Open on {lock.get('host', 'another PC')}", "error": error,
+        "lock": lock,
+        "saves": {"files": len(files), "bytes": sum(f.stat().st_size for f in files),
+                  "cloud_rev": rev, "seen_rev": seen, "in_sync": in_sync,
+                  "cloud_host": meta.get("host"), "cloud_time": meta.get("time"),
+                  "folder": str(game.saves)},
+        "achievements": {"local": count_unlocked(loc_stats), "cloud": count_unlocked(c["stats"]),
+                         "total": len(schema)},
+        "playtime": {"local": lpt["minutes"], "cloud": int(c["playtime"].get("minutes", 0)),
+                     "last_played": max(lpt["last_played"], int(c["playtime"].get("last_played", 0)))},
+        "backups": len(backups),
+        "art": sorted(find_art(game.root, app)),
+    }
+    if detail:
+        shots = screenshots(game)
+
+        def shot_before(ts):
+            return next((s["name"] for s in shots if ts and s["time"] <= ts), None)
+        for b in backups:
+            b["shot"] = shot_before(b["time"])
+        report.update({
+            "launch_options": opts, "suggested_launch_options": with_gamesync(opts),
+            "backup_list": backups, "events": log_events(name),
+            "current_shot": shot_before(meta.get("time") or now()),
+            "shots": shots[:12],
+            "achievement_list": achievements_view(schema, merge_stats(loc_stats, c["stats"])),
+        })
+    return report
+
+
+def cloudredirect_stats_on() -> bool:
+    try:
+        c = json.loads((Path.home() / ".config/CloudRedirect/config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(c.get("stats_sync_enabled") and (c.get("sync_achievements") or c.get("sync_playtime")))
+
+
+def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
+    checks = []
+
+    def add(cid, level, title, detail="", fix=None):
+        checks.append({"id": cid, "level": level, "title": title, "detail": detail, "fix": fix})
+
+    remote_name = cfg["remote"].split(":", 1)[0] + ":" if ":" in cfg["remote"] else cfg["remote"]
+    try:
+        cache.get("ping", lambda: Remote(remote_name)._rc(
+            lambda rc: rc.call("operations/list", fs=remote_name, remote="", opt={"dirsOnly": True}))
+            if rc_client() else Remote(remote_name)._run(["lsf", "--max-depth", "1", remote_name]))
+        add("cloud", "ok", "Cloud connected", cfg["remote"])
+    except GameSyncError as exc:
+        add("cloud", "error", "Can't reach the cloud", str(exc))
+    add("engine", "ok" if rc_client() else "info",
+        "Fast sync engine" if rc_client() else "Fast sync engine off",
+        "rclone stays connected, so each step takes a fraction of a second" if rc_client()
+        else "Start the gamesync service for faster syncing")
+    try:
+        root = find_steam_root()
+        add("steam", "ok", "Steam found", f"{root} · account {find_account_id(root, cfg)}")
+    except GameSyncError as exc:
+        add("steam", "error", "Steam not found", str(exc))
+    if cloudredirect_stats_on():
+        add("cloudredirect", "warn", "CloudRedirect can overwrite your achievements",
+            "Its achievements/playtime sync is on. It rewrites Steam's achievements file every time "
+            "Steam starts, and its copy is often out of date. gamesync already syncs these.",
+            fix={"id": "cloudredirect-stats", "label": "Turn it off"})
+    which = shutil.which("gamesync") or (Path.home() / ".local/bin/gamesync").exists()
+    add("command", "ok" if which else "warn", "Steam can find gamesync" if which else "gamesync not in PATH",
+        "Launch Options can use 'gamesync run %command%'" if which
+        else "Install with ./install.sh so Steam finds the command")
+    add("launcher", "ok" if DESKTOP_FILE.exists() else "info",
+        "\"Steam (gamesync)\" launcher installed" if DESKTOP_FILE.exists() else "No \"Steam (gamesync)\" launcher",
+        "Brings playtime and achievements from your other PCs into Steam when it starts")
+    return checks
+
+
+def build_overview(cfg: dict, cache: CloudCache) -> dict:
+    root = find_steam_root()
+    acct = find_account_id(root, cfg)
+    installed = installed_games(root)
+    lopts = launch_options(root / "userdata" / acct / "config/localconfig.vdf")
+    try:
+        tracked = cache.get("apps", lambda: tracked_apps(cfg))
+    except GameSyncError:
+        tracked = []
+    apps = sorted(set(tracked) | {a for a in installed if "gamesync run" in lopts.get(a, "")})
+    checks, games = parallel(lambda: system_checks(cfg, cache),
+                             lambda: parallel(*[lambda a=a: game_report(a, cfg, cache, installed, lopts)
+                                                for a in apps]) if apps else [])
+    others = [{"app": a, "name": n, "art": sorted(find_art(root, a))}
+              for a, n in sorted(installed.items(), key=lambda x: x[1].lower()) if a not in apps]
+    return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
+            "steam_running": steam_running(), "fast": rc_client() is not None,
+            "checks": checks, "games": games, "others": others, "time": now()}
+
+
+# --------------------------------------------------------------------------- dashboard: actions
+
+_APP_LOCKS: dict[str, threading.Lock] = {}
+_APP_LOCKS_GUARD = threading.Lock()
+
+
+def app_lock(app: str) -> threading.Lock:
+    with _APP_LOCKS_GUARD:
+        return _APP_LOCKS.setdefault(app, threading.Lock())
+
+
+def captured(fn) -> list[str]:
+    """Run fn and return the log lines it wrote (shown in the dashboard)."""
+    _CAPTURE.lines = []
+    try:
+        fn()
+        return _CAPTURE.lines
+    finally:
+        _CAPTURE.lines = None
+
+
+def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
+    lock = app_lock(app)
+    if not lock.acquire(blocking=False):
+        raise GameSyncError("Already busy with this game, try again in a moment")
+    try:
+        game = Game(app, cfg)
+        force = bool(body.get("force"))
+
+        def push():
+            push_saves(game, force=force)
+            push_stats(game)
+            push_playtime(game)
+
+        def pull():
+            pull_saves(game, force=force)
+            if steam_running():
+                log(f"{game.name}: Steam is open, so playtime and achievements will be restored "
+                    "the next time Steam starts with \"Steam (gamesync)\"")
+            else:
+                restore_playtime(game)
+                restore_stats(game)
+
+        def unlock():
+            lk = read_lock(game)
+            if not lk:
+                log(f"{game.name}: was not locked")
+                return
+            game.remote.delete(*game.r("lock.json"))
+            log(f"{game.name}: removed lock from {lk.get('host')}")
+
+        def setup():
+            if steam_running():
+                raise GameSyncError("Close Steam first: Steam rewrites Launch Options when it exits")
+            opts = launch_options(game.localconfig).get(app, "")
+            new = with_gamesync(opts)
+            if new != opts:
+                set_launch_options(game, new)
+                log(f"{game.name}: Launch Options set to: {new}")
+            if not int(cloud_meta(game).get("rev", 0)) and game.saves.is_dir():
+                push()
+
+        def restore():
+            b = parse_backup(str(body.get("backup", "")))
+            if not b:
+                raise GameSyncError("Unknown backup")
+            lk = read_lock(game)
+            if lk:
+                raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
+            backup_local(game.saves, f"{game.app}-saves")
+            game.remote.sync_down(game.saves, *game.r("backups", b["name"], "saves"))
+            push_saves(game, force=True)
+            log(f"{game.name}: restored the saves from {human_time(b['time'])}")
+
+        steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore}
+        if action not in steps:
+            raise GameSyncError("Unknown action")
+        lines = captured(steps[action])
+        return "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln
+                         for ln in lines) or "Nothing to do"
+    finally:
+        lock.release()
+
+
+def do_fix(fix: str) -> str:
+    if fix == "cloudredirect-stats":
+        path = Path.home() / ".config/CloudRedirect/config.json"
+        c = json.loads(path.read_text())
+        backup_local(path, "cloudredirect-config")
+        for k in ("stats_sync_enabled", "sync_achievements", "sync_playtime"):
+            c[k] = False
+        write_atomic(path, json.dumps(c, indent=2).encode())
+        log("CloudRedirect achievements/playtime sync turned off (from the dashboard)")
+        return "CloudRedirect's achievements and playtime sync is off. Its save sync is unchanged."
+    raise GameSyncError("Unknown fix")
+
+
+def cached_icon(app: str, name: str) -> Path | None:
+    path = CACHE_DIR / "icons" / app / name
+    if path.exists():
+        return path
+    try:
+        with urllib.request.urlopen(ICON_CDN.format(app=app, name=name), timeout=10) as r:
+            data = r.read(2_000_000)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    if not data.startswith(b"\xff\xd8"):    # not a JPEG
+        return None
+    write_atomic(path, data)
+    return path
+
+
+# --------------------------------------------------------------------------- dashboard: web server
+
+UI_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+            "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            "/style.css": ("style.css", "text/css; charset=utf-8"),
+            "/icon.svg": ("icon.svg", "image/svg+xml")}
+CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+IMG_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+
+
+def ui_dir() -> Path:
+    here = Path(__file__).resolve().parent / "ui"
+    shared = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "gamesync/ui"
+    for d in (here, shared):
+        if (d / "index.html").exists():
+            return d
+    raise GameSyncError("dashboard files (ui/) not found; reinstall with ./install.sh")
+
+
+class DashboardServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, addr, cfg: dict, token: str):
+        super().__init__(addr, DashboardHandler)
+        self.cfg, self.token, self.cache = cfg, token, CloudCache()
+        self.codes: dict[str, float] = {}
+        port = self.server_address[1]
+        self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def new_code(self) -> str:
+        code = secrets.token_urlsafe(18)
+        t = time.monotonic()
+        self.codes = {c: exp for c, exp in self.codes.items() if exp > t}
+        self.codes[code] = t + 120
+        return code
+
+
+class DashboardHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "gamesync"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):   # keep the terminal and log quiet
+        pass
+
+    # -- helpers
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
+        self.send_response(code)
+        headers = {"Content-Type": ctype, "Content-Length": str(len(body)),
+                   "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                   "Content-Security-Policy": CSP, "Cache-Control": "no-store",
+                   "Cross-Origin-Resource-Policy": "same-origin"}
+        headers.update(extra or {})
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj) -> None:
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def _file(self, path: Path | None, ctype: str | None = None, cache: str = "private, max-age=3600"):
+        if not path or not path.is_file():
+            return self._json(404, {"error": "not found"})
+        self._send(200, path.read_bytes(), ctype or IMG_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+                   {"Cache-Control": cache})
+
+    def _authed(self) -> bool:
+        tok = self.headers.get("X-GameSync-Token", "")
+        if not tok:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(self.headers.get("Cookie", ""))
+            except http.cookies.CookieError:
+                return False
+            tok = jar["gs_session"].value if "gs_session" in jar else ""
+        return bool(tok) and hmac.compare_digest(tok.encode(), self.server.token.encode())
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_HEAD(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    # -- routing
+    def _handle(self, method: str) -> None:
+        if self.headers.get("Host", "") not in self.server.allowed_hosts:   # DNS-rebinding guard
+            return self._send(403, b"forbidden", "text/plain")
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        try:
+            if method == "GET" and path in UI_FILES:
+                name, ctype = UI_FILES[path]
+                return self._file(ui_dir() / name, ctype, "no-store")
+            if method == "GET" and path == "/login":
+                code = urllib.parse.parse_qs(url.query).get("code", [""])[0]
+                if self.server.codes.pop(code, 0) > time.monotonic():
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", f"gs_session={self.server.token}; HttpOnly; "
+                                                   "SameSite=Strict; Path=/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                return self._send(403, b"This link has expired. Run 'gamesync ui' again.", "text/plain")
+            if path == "/api/ping":
+                return self._json(200, {"ok": True, "app": "gamesync", "version": VERSION})
+            if not path.startswith("/api/"):
+                return self._json(404, {"error": "not found"})
+            if not self._authed():
+                return self._json(401, {"error": "Open the dashboard with: gamesync ui"})
+            body = {}
+            if method == "POST":
+                if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                    return self._json(415, {"error": "JSON expected"})
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 65536:
+                    return self._json(413, {"error": "too large"})
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            return self._route(method, path, body)
+        except GameSyncError as exc:
+            return self._json(409, {"error": str(exc)})
+        except Exception as exc:   # never kill the service over one request
+            log(f"dashboard error on {method} {path}: {type(exc).__name__}: {exc}", echo=False)
+            return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def _route(self, method: str, path: str, body: dict):
+        cfg, cache = self.server.cfg, self.server.cache
+        if method == "GET":
+            if path == "/api/overview":
+                return self._json(200, build_overview(cfg, cache))
+            m = re.fullmatch(r"/api/games/(\d+)", path)
+            if m:
+                root = find_steam_root()
+                acct = find_account_id(root, cfg)
+                return self._json(200, game_report(
+                    m.group(1), cfg, cache, installed_games(root),
+                    launch_options(root / "userdata" / acct / "config/localconfig.vdf"), detail=True))
+            m = re.fullmatch(r"/api/games/(\d+)/art/(portrait|header|hero|logo)", path)
+            if m:
+                return self._file(find_art(find_steam_root(), m.group(1)).get(m.group(2)))
+            m = re.fullmatch(r"/api/games/(\d+)/shot/([\w.-]+\.(?:jpg|jpeg|png))", path)
+            if m:
+                game = Game(m.group(1), cfg)
+                return self._file(game.userdata / "760/remote" / game.app / "screenshots" / m.group(2))
+            m = re.fullmatch(r"/api/games/(\d+)/icon/([0-9a-f]{40}\.jpg)", path)
+            if m:
+                return self._file(cached_icon(m.group(1), m.group(2)), cache="private, max-age=604800")
+        if method == "POST":
+            if path == "/api/login-code":
+                if not self.headers.get("X-GameSync-Token"):
+                    return self._json(403, {"error": "token header required"})
+                return self._json(200, {"code": self.server.new_code()})
+            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore)", path)
+            if m:
+                try:
+                    msg = do_action(m.group(1), m.group(2), body, cfg)
+                finally:
+                    cache.drop(m.group(1))
+                    cache.drop("apps")
+                return self._json(200, {"ok": True, "message": msg})
+            m = re.fullmatch(r"/api/fix/([\w-]+)", path)
+            if m:
+                return self._json(200, {"ok": True, "message": do_fix(m.group(1))})
+            if path == "/api/refresh":
+                cache.drop()
+                return self._json(200, {"ok": True})
+        return self._json(404, {"error": "not found"})
+
+
+# --------------------------------------------------------------------------- service commands
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def ping_service(port: int) -> bool:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/ping")
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return json.loads(r.read()).get("app") == "gamesync"
+    except (OSError, ValueError):
+        return False
+
+
+def _die_with_parent() -> None:
+    """Make rclone stop if the service is killed (Linux prctl PR_SET_PDEATHSIG)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+    except (OSError, AttributeError):
+        pass
+
+
+def start_rcd() -> tuple[subprocess.Popen, Rc]:
+    if not shutil.which("rclone"):
+        raise GameSyncError("rclone is not installed")
+    port, password = free_port(), secrets.token_urlsafe(24)
+    env = dict(os.environ, RCLONE_RC_USER="gamesync", RCLONE_RC_PASS=password)
+    proc = subprocess.Popen(["rclone", "rcd", "--rc-addr", f"127.0.0.1:{port}", "--rc-serve",
+                             "--fs-cache-expire-duration", "10m"],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            preexec_fn=_die_with_parent)
+    rc = Rc(f"http://127.0.0.1:{port}", "gamesync", password)
+    for _ in range(60):
+        try:
+            rc.call("rc/noop")
+            return proc, rc
+        except (RcDown, GameSyncError):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.25)
+    proc.kill()
+    raise GameSyncError("rclone server did not start")
+
+
+def write_service_file(info: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SERVICE_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(info, fh)
+    os.replace(tmp, SERVICE_FILE)
+
+
+def cmd_serve(args, cfg) -> int:
+    port = int(args.port or cfg.get("ui_port") or DEFAULT_PORT)
+    info = service_info()
+    if info and ping_service(int(info["port"])):
+        print(f"gamesync service already running on http://127.0.0.1:{info['port']}")
+        return 0
+    ui_dir()   # fail early if the dashboard files are missing
+    rcd, rc = start_rcd()
+    _RC.update(client=rc, checked=True)
+    try:
+        httpd = DashboardServer(("127.0.0.1", port), cfg, secrets.token_urlsafe(32))
+    except OSError as exc:
+        rcd.terminate()
+        raise GameSyncError(f"port {port} is in use ({exc.strerror}); set \"ui_port\" in {CONFIG_FILE}") from None
+    state = {"rcd": rcd}
+
+    def publish(r: Rc) -> None:
+        write_service_file({"pid": os.getpid(), "port": port, "url": f"http://127.0.0.1:{port}",
+                            "token": httpd.token, "rc_url": r.url, "rc_user": r.user,
+                            "rc_pass": r.password, "version": VERSION, "started": now()})
+
+    publish(rc)
+
+    def watchdog():   # restart rclone if it dies
+        while True:
+            time.sleep(10)
+            if state["rcd"].poll() is not None:
+                log("rclone server stopped; restarting it", echo=False)
+                try:
+                    proc, new_rc = start_rcd()
+                except GameSyncError as exc:
+                    log(f"rclone server restart failed: {exc}", echo=False)
+                    _RC["client"] = None
+                    continue
+                state["rcd"] = proc
+                _RC["client"] = new_rc
+                publish(new_rc)
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    def stop(*_):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    log(f"service started: dashboard on http://127.0.0.1:{port} (open it with: gamesync ui)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        state["rcd"].terminate()
+        try:
+            state["rcd"].wait(5)
+        except subprocess.TimeoutExpired:
+            state["rcd"].kill()
+        cur = service_info()
+        if cur is None or int(cur.get("pid", 0)) == os.getpid():
+            SERVICE_FILE.unlink(missing_ok=True)
+        log("service stopped", echo=False)
+    return 0
+
+
+def ensure_service(cfg) -> dict:
+    info = service_info()
+    if info and ping_service(int(info["port"])):
+        return info
+    unit = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user/gamesync.service"
+    if unit.exists() and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "start", "gamesync.service"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "serve"],
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(80):
+        time.sleep(0.25)
+        info = service_info()
+        if info and ping_service(int(info["port"])):
+            return info
+    raise GameSyncError(f"the gamesync service did not start; see {LOG_FILE}")
+
+
+def cmd_ui(args, cfg) -> int:
+    info = ensure_service(cfg)
+    req = urllib.request.Request(f"http://127.0.0.1:{info['port']}/api/login-code", data=b"{}",
+                                 method="POST", headers={"X-GameSync-Token": info["token"],
+                                                         "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        code = json.loads(r.read())["code"]
+    url = f"http://127.0.0.1:{info['port']}/login?code={code}"
+    if args.no_open or not shutil.which("xdg-open"):
+        print(f"Open this link within 2 minutes (it works once):\n  {url}")
+    else:
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        print(f"Dashboard: http://127.0.0.1:{info['port']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     global DRY_RUN
     p = argparse.ArgumentParser(prog="gamesync", description="Sync Steam saves, achievements and playtime via rclone.")
@@ -1143,12 +2081,17 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status", help="show sync status")
     st.add_argument("app", nargs="?")
     sub.add_parser("doctor", help="check the setup")
+    sv = sub.add_parser("serve", help="run the background service (dashboard + fast sync)")
+    sv.add_argument("--port", type=int, help=f"dashboard port (default {DEFAULT_PORT})")
+    ui = sub.add_parser("ui", help="open the dashboard in your browser")
+    ui.add_argument("--no-open", action="store_true", help="print the link instead of opening it")
 
     args = p.parse_args(argv)
     DRY_RUN = args.dry_run
     cfg = load_config()
     handler = {"run": cmd_run, "steam": cmd_steam, "push": cmd_push, "pull": cmd_pull,
-               "unlock": cmd_unlock, "status": cmd_status, "doctor": cmd_doctor}[args.cmd]
+               "unlock": cmd_unlock, "status": cmd_status, "doctor": cmd_doctor,
+               "serve": cmd_serve, "ui": cmd_ui}[args.cmd]
     try:
         return handler(args, cfg)
     except GameSyncError as exc:

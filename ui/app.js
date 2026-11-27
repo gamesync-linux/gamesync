@@ -1,0 +1,418 @@
+// gamesync dashboard. Plain JavaScript, no libraries. Talks only to the local service.
+"use strict";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+// h("div.card", {onclick}, child, "text") -> element. Text is always set with
+// textContent, never as HTML, so game names and log lines can't inject markup.
+function h(spec, attrs, ...kids) {
+  const [tag, ...classes] = spec.split(".");
+  const el = document.createElement(tag || "div");
+  if (classes.length) el.className = classes.join(" ");
+  if (attrs && (typeof attrs !== "object" || attrs instanceof Node || Array.isArray(attrs))) {
+    kids.unshift(attrs);
+    attrs = null;
+  }
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "dataset") Object.assign(el.dataset, v);
+    else if (k === "text") el.textContent = v;
+    else if (k === "style") el.style.cssText = v;   // CSSOM: allowed by the page's CSP
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+const ICONS = {
+  check: "M20 6 9 17l-5-5",
+  warn: "M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
+  info: "M12 16v-4m0-4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
+  x: "M18 6 6 18M6 6l12 12",
+  error: "M12 8v4m0 4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
+  up: "M12 19V5m-6 6 6-6 6 6",
+  down: "M12 5v14m6-6-6 6-6-6",
+  sync: "M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5",
+  lock: "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5z",
+  wrench: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z",
+  restore: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5",
+};
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", ICONS[name]);
+  svg.append(p);
+  return svg;
+}
+
+// ---------- formatting
+const fmtDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
+const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const fmtFull = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+function when(ts) {
+  if (!ts) return "never";
+  const d = new Date(ts * 1000), diff = (Date.now() - d) / 1000;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  if (d >= today) return `today ${fmtTime.format(d)}`;
+  if (d >= today - 86400000) return `yesterday ${fmtTime.format(d)}`;
+  return `${fmtDate.format(d)} ${fmtTime.format(d)}`;
+}
+const hours = (min) => (min >= 600 ? `${Math.round(min / 60)} h` : `${(min / 60).toFixed(1)} h`);
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+const TONE = {
+  synced: "ok", playing: "live", elsewhere: "warn", "cloud-newer": "info", changed: "warn",
+  "not-uploaded": "warn", "not-setup": "warn", "not-installed": "", error: "err",
+};
+
+// ---------- API
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  };
+  const res = await fetch(path, { credentials: "same-origin", ...opts });
+  if (res.status === 401) { showSignin(); throw new Error("Not signed in"); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function showSignin() { $("#signin").hidden = false; }
+
+function toast(message, error = false) {
+  const el = h("div.toast" + (error ? ".error" : ""), h("span.ico", icon(error ? "error" : "check")), h("span", message));
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), error ? 9000 : 5000);
+}
+
+function confirmBox(title, text, okLabel, danger = false) {
+  return new Promise((resolve) => {
+    const dlg = $("#confirm");
+    dlg.replaceChildren(
+      h("h3", title), h("p", text),
+      h("div.row",
+        h("button.btn", { type: "button", onclick: () => dlg.close("no") }, "Cancel"),
+        h("button.btn." + (danger ? "danger" : "primary"), { type: "button", onclick: () => dlg.close("yes") }, okLabel)));
+    dlg.onclose = () => resolve(dlg.returnValue === "yes");
+    dlg.returnValue = "";
+    dlg.showModal();
+  });
+}
+
+async function run(btn, fn) {
+  if (btn) { btn.classList.add("busy"); btn.disabled = true; }
+  try { return await fn(); }
+  catch (e) { toast(e.message, true); }
+  finally { if (btn) { btn.classList.remove("busy"); btn.disabled = false; } }
+}
+
+async function act(app, action, body = {}, btn = null) {
+  const r = await run(btn, () => api(`/api/games/${app}/${action}`, body));
+  if (r) toast(r.message.split("\n").map((l) => l.charAt(0).toUpperCase() + l.slice(1)).join("\n"));
+  await refresh();
+  if (openApp === app) await openDetail(app, true);
+}
+
+// ---------- state
+let overview = null, openApp = null, detailTab = "timeline", lastLoad = 0;
+
+function art(app, kind, list) {
+  return list.includes(kind) ? `/api/games/${app}/art/${kind}` : null;
+}
+
+function primaryAction(g, steamRunning) {
+  const map = {
+    synced: ["Sync now", "push", "sync"], changed: ["Upload", "push", "up"], "not-uploaded": ["Upload", "push", "up"],
+    "cloud-newer": ["Download", "pull", "down"], "not-setup": ["Set up", "setup", "wrench"],
+    elsewhere: ["Remove lock", "unlock", "lock"],
+  };
+  const a = map[g.state];
+  if (!a) return null;
+  const [label, action, ic] = a;
+  const btn = h("button.btn.small" + (action === "unlock" ? ".danger" : ".primary"), { type: "button" }, icon(ic), label);
+  if (action === "setup" && steamRunning) {
+    btn.disabled = true;
+    btn.title = "Close Steam first: Steam rewrites Launch Options when it exits";
+  }
+  btn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (action === "unlock" && !(await confirmBox("Remove the lock?",
+      `${g.name} is marked as open on ${g.lock?.host || "another PC"} since ${when(g.lock?.time)}.\n` +
+      "Only remove the lock if that PC crashed or is off. Otherwise its progress could be overwritten.", "Remove lock", true))) return;
+    act(g.app, action, {}, btn);
+  });
+  return btn;
+}
+
+// ---------- rendering: overview
+function renderChips(o) {
+  $("#chips").replaceChildren(
+    h("span.chip", h("span.dot"), o.host),
+    h("span.chip" + (o.steam_running ? ".ok" : ""), h("span.dot"), o.steam_running ? "Steam open" : "Steam closed"),
+    h("span.chip" + (o.fast ? ".ok" : ".info"), o.fast ? "⚡ Fast sync" : "Normal sync"),
+    h("span.chip", o.remote));
+}
+
+function renderAlerts(o) {
+  const items = o.checks.filter((c) => c.level === "warn" || c.level === "error");
+  $("#alerts").replaceChildren(...items.map((c) => {
+    const kids = [h("span.icon", icon(c.level === "error" ? "error" : "warn")),
+      h("div.text", h("strong", c.title), h("span", c.detail))];
+    if (c.fix) {
+      const b = h("button.btn.small.primary", { type: "button" }, c.fix.label);
+      b.addEventListener("click", async () => {
+        const r = await run(b, () => api(`/api/fix/${c.fix.id}`, {}));
+        if (r) { toast(r.message); refresh(true); }
+      });
+      kids.push(b);
+    }
+    return h("div.alert" + (c.level === "error" ? ".error" : ""), ...kids);
+  }));
+}
+
+function statTiles(g) {
+  const a = g.achievements, s = g.saves, p = g.playtime;
+  const achTotal = a.total || Math.max(a.local, a.cloud);
+  const achSub = a.cloud === a.local ? (a.total ? `of ${a.total}` : "unlocked") :
+    `${a.cloud} in cloud`;
+  const ptSub = p.cloud === p.local ? (p.last_played ? when(p.last_played) : "") :
+    `cloud ${hours(p.cloud)}`;
+  return h("div.stats",
+    h("div.stat", h("div.label", "Saves"),
+      h("div.value", s.cloud_rev ? `rev ${s.cloud_rev}` : "—"),
+      h("div.sub" + (s.files ? "" : ".warn"), s.files ? `${plural(s.files, "file")} · ${bytes(s.bytes)}` : "no local saves")),
+    h("div.stat", h("div.label", "Achievements"),
+      h("div.value", `${Math.max(a.local, a.cloud)}`),
+      h("div.sub" + (a.cloud !== a.local ? ".warn" : ""), achSub),
+      achTotal ? h("div.bar", h("i", { style: `width:${Math.round(100 * Math.max(a.local, a.cloud) / achTotal)}%` })) : null),
+    h("div.stat", h("div.label", "Playtime"),
+      h("div.value", hours(Math.max(p.local, p.cloud))),
+      h("div.sub" + (p.cloud !== p.local ? ".warn" : ""), ptSub)));
+}
+
+function stateBadge(g) {
+  return h("span.state", { dataset: { tone: TONE[g.state] || "" } }, h("span.dot"), g.state_text);
+}
+
+function artBox(g, kind = "header") {
+  const src = art(g.app, kind, g.art) || art(g.app, "header", g.art) || art(g.app, "hero", g.art);
+  return h("div.art",
+    src ? h("img", { src, alt: "", loading: "lazy" }) : h("div.placeholder", initials(g.name)));
+}
+const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+
+function renderGames(o) {
+  const grid = $("#grid");
+  $("#games-count").textContent = o.games.length ? plural(o.games.length, "game") : "";
+  if (!o.games.length) {
+    grid.replaceChildren(h("div.empty",
+      h("div", "No games synced yet. Pick one below and press Set up, or run:"),
+      h("code", "gamesync push <APPID>")));
+    return;
+  }
+  grid.replaceChildren(...o.games.map((g) => {
+    const s = g.saves;
+    const meta = g.state === "elsewhere" ? `Since ${when(g.lock?.time)}` :
+      s.cloud_time ? `Synced ${when(s.cloud_time)} · ${s.cloud_host}` : "Not synced yet";
+    const card = h("article.card", { tabindex: "0", "aria-label": `${g.name}, ${g.state_text}` },
+      h("div", { style: "position:relative" }, artBox(g), stateBadge(g)),
+      h("div.card-body",
+        h("h3.card-title", { title: g.name }, g.name),
+        statTiles(g),
+        h("div.card-foot", h("span.meta", { title: meta }, meta), primaryAction(g, o.steam_running))));
+    card.addEventListener("click", () => openDetail(g.app));
+    card.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === card) openDetail(g.app); });
+    return card;
+  }));
+}
+
+function renderOthers(o) {
+  $("#others-block").hidden = !o.others.length;
+  $("#others").replaceChildren(...o.others.map((g) => {
+    const src = art(g.app, "header", g.art);
+    const b = h("button.btn.small", { type: "button" }, icon("wrench"), "Set up");
+    if (o.steam_running) { b.disabled = true; b.title = "Close Steam first: Steam rewrites Launch Options when it exits"; }
+    b.addEventListener("click", () => act(g.app, "setup", {}, b));
+    return h("div.other",
+      h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
+      h("div.name", { title: g.name }, g.name), b);
+  }));
+}
+
+function renderChecks(o) {
+  const ok = o.checks.filter((c) => c.level === "ok").length;
+  $("#checks-summary").textContent = `${ok} of ${o.checks.length} OK`;
+  const ic = { ok: "check", warn: "warn", error: "error", info: "info" };
+  $("#checks").replaceChildren(...o.checks.map((c) =>
+    h("div.check", { dataset: { level: c.level } }, h("span.ico", icon(ic[c.level])),
+      h("div", h("div.t", c.title), h("div.d", c.detail)))));
+  $("#foot").replaceChildren(h("span", `gamesync ${o.version}`), h("span", `Cloud folder: ${o.remote}`),
+    h("span", "Log: ~/.local/state/gamesync/gamesync.log"));
+}
+
+async function refresh(force = false) {
+  try {
+    if (force) await api("/api/refresh", {});
+    overview = await api("/api/overview");
+    lastLoad = Date.now();
+    renderChips(overview); renderAlerts(overview); renderGames(overview); renderOthers(overview); renderChecks(overview);
+    tick();
+  } catch (e) {
+    if (e.message !== "Not signed in") $("#updated").textContent = "Offline — retrying";
+  }
+}
+function tick() {
+  if (!lastLoad) return;
+  const s = Math.round((Date.now() - lastLoad) / 1000);
+  $("#updated").textContent = s < 5 ? "Updated just now" : `Updated ${s < 60 ? s + " s" : Math.floor(s / 60) + " min"} ago`;
+}
+
+// ---------- rendering: detail
+async function openDetail(app, keepTab = false) {
+  const dlg = $("#detail");
+  openApp = app;
+  if (!keepTab) detailTab = "timeline";
+  if (!dlg.open) {
+    dlg.replaceChildren(h("div.hero"), h("div.detail-body", h("div.muted", "Loading…")));
+    dlg.showModal();
+  }
+  let g;
+  try { g = await api(`/api/games/${app}`); } catch (e) { toast(e.message, true); return; }
+  if (openApp !== app) return;
+  const heroSrc = art(app, "hero", g.art) || art(app, "header", g.art);
+  const logoSrc = art(app, "logo", g.art);
+  const close = h("button.btn.small.close", { type: "button", "aria-label": "Close" }, icon("x"));
+  close.addEventListener("click", () => dlg.close());
+  const hero = h("div.hero", heroSrc ? h("img.bg", { src: heroSrc, alt: "" }) : null,
+    logoSrc ? h("img.logo", { src: logoSrc, alt: g.name }) : h("div.title-fallback", g.name), close);
+
+  const steamOpen = overview?.steam_running;
+  const btn = (label, ic, action, opts = {}) => {
+    const b = h("button.btn" + (opts.cls || ""), { type: "button" }, icon(ic), label);
+    if (opts.disabled) { b.disabled = true; b.title = opts.disabled; }
+    b.addEventListener("click", async () => {
+      if (opts.confirm && !(await confirmBox(...opts.confirm))) return;
+      act(app, action, opts.body || {}, b);
+    });
+    return b;
+  };
+  const busyHere = g.state === "playing" ? "The game is running on this PC" : null;
+  const actions = h("div.actions",
+    btn("Upload", "up", "push", { cls: ".primary", disabled: busyHere }),
+    btn("Download", "down", "pull", {
+      disabled: busyHere,
+      confirm: g.state === "changed" ? ["Download from the cloud?",
+        "This PC has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.", "Download"] : null,
+      body: { force: true },
+    }),
+    g.configured ? null : btn("Set up Launch Options", "wrench", "setup", {
+      cls: ".wide", disabled: steamOpen ? "Close Steam first: Steam rewrites Launch Options when it exits" : null,
+    }),
+    g.lock ? btn("Remove lock", "lock", "unlock", {
+      cls: ".wide.danger",
+      confirm: ["Remove the lock?", `Locked by ${g.lock.host} since ${when(g.lock.time)}. Only do this if that PC crashed or is off.`, "Remove lock", true],
+    }) : null);
+
+  const s = g.saves;
+  const info = h("div.kv",
+    h("div", "Status: ", h("b", g.state_text)),
+    h("div", "Cloud: ", h("b", s.cloud_rev ? `rev ${s.cloud_rev}` : "nothing yet"),
+      s.cloud_time ? ` · ${when(s.cloud_time)} from ${s.cloud_host}` : ""),
+    h("div", "This PC last saw: ", h("b", s.seen_rev != null ? `rev ${s.seen_rev}` : "—")),
+    h("div", "Launch Options: ", g.launch_options ? h("code", g.launch_options) : h("b", "empty")),
+    g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
+    h("div", "Save folder: ", h("code", s.folder)));
+
+  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), actions, info);
+
+  const tabs = h("div.tabs", { role: "tablist" });
+  const panel = h("div.panel");
+  const tabDefs = [["timeline", `Saves & history`], ["achievements", `Achievements ${g.achievements.total ? `(${Math.max(g.achievements.local, g.achievements.cloud)}/${g.achievements.total})` : ""}`]];
+  for (const [id, label] of tabDefs) {
+    const t = h("button.tab", { type: "button", role: "tab", "aria-selected": String(detailTab === id) }, label);
+    t.addEventListener("click", () => { detailTab = id; openDetail(app, true); });
+    tabs.append(t);
+  }
+  panel.append(...(detailTab === "timeline" ? timeline(g) : achievements(g)));
+  dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
+}
+
+function shotImg(g, name) {
+  if (name) return h("img", { src: `/api/games/${g.app}/shot/${encodeURIComponent(name)}`, alt: "", loading: "lazy" });
+  const src = art(g.app, "header", g.art) || art(g.app, "hero", g.art);
+  return src ? h("img", { src, alt: "", loading: "lazy", style: "filter:grayscale(.5) brightness(.7)" }) : null;
+}
+
+function timeline(g) {
+  const out = [];
+  const s = g.saves;
+  if (s.cloud_rev) {
+    out.push(h("div.tl.current",
+      h("div.shot", shotImg(g, g.current_shot)),
+      h("div", h("div.what", `Current saves · rev ${s.cloud_rev}`, h("span.badge", "in cloud")),
+        h("div.when", `${s.cloud_time ? fmtFull.format(new Date(s.cloud_time * 1000)) : ""} · from ${s.cloud_host || "?"}`)),
+      h("div")));
+  }
+  for (const b of g.backup_list) {
+    const restore = h("button.btn.small.go", { type: "button" }, icon("restore"), "Restore");
+    restore.addEventListener("click", async () => {
+      const ok = await confirmBox("Restore these saves?",
+        `Saves backed up ${fmtFull.format(new Date(b.time * 1000))}${b.rev ? ` (rev ${b.rev})` : ""} become the current saves on all your PCs.\n\n` +
+        `Your current saves (rev ${s.cloud_rev}) are backed up first, so you can go back.`, "Restore");
+      if (ok) act(g.app, "restore", { backup: b.name }, restore);
+    });
+    if (g.state === "playing" || g.lock) { restore.disabled = true; restore.title = "Close the game first"; }
+    const same = b.rev && b.rev === s.cloud_rev;   // copy of what is already current
+    out.push(h("div.tl",
+      h("div.shot", shotImg(g, b.shot)),
+      h("div", h("div.what", b.rev ? `Backup of rev ${b.rev}` : "Backup", same ? h("span.badge", "same as current") : null),
+        h("div.when", fmtFull.format(new Date(b.time * 1000)))),
+      same ? h("div") : restore));
+  }
+  if (!out.length) out.push(h("div.empty", "No saves in the cloud yet."));
+  const list = [h("div.timeline", ...out)];
+  if (g.events.length) {
+    list.push(h("div.sub-head", "Activity on this PC"),
+      h("div.events", ...g.events.map((e) => h("div.ev", h("time", when(e.time)), h("span", e.text)))));
+  }
+  return list;
+}
+
+function achievements(g) {
+  const all = g.achievement_list;
+  if (!all.length) return [h("div.empty", "Steam has no achievement list for this game on this PC yet.")];
+  const got = all.filter((a) => a.unlocked).length;
+  return [
+    h("div.ach-summary", h("b", `${got} / ${all.length}`),
+      h("div.bar", h("i", { style: `width:${Math.round(100 * got / all.length)}%` })),
+      h("span.muted", `${Math.round(100 * got / all.length)}%`)),
+    h("div.achs", ...all.map((a) => {
+      const secret = a.hidden && !a.unlocked;
+      const ic = a.unlocked ? a.icon : secret ? null : a.icon_gray;   // no spoilers
+      return h("div.ach" + (a.unlocked ? "" : ".locked"),
+        ic ? h("img", { src: `/api/games/${g.app}/icon/${ic}`, alt: "", loading: "lazy" }) : h("div.noicon", "?"),
+        h("div", { style: "min-width:0" },
+          h("div.n", { title: secret ? "Hidden achievement" : a.name }, secret ? "Hidden achievement" : a.name),
+          h("div.s" + (a.unlocked ? ".ok" : ""), { title: a.desc },
+            a.unlocked ? `Unlocked ${a.time ? when(a.time) : ""}` : (secret ? "Keep playing to find out" : a.desc || "Locked"))));
+    })),
+  ];
+}
+
+// ---------- start
+$("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));
+$("#detail").addEventListener("close", () => { openApp = null; });
+$("#detail").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+setInterval(tick, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - lastLoad > 10000) refresh(); });
+refresh();

@@ -2,8 +2,11 @@
 
 import importlib.machinery
 import importlib.util
+import http.client
 import json
 import os
+import threading
+import time
 import shutil
 import signal
 import sys
@@ -20,6 +23,8 @@ loader.exec_module(gs)
 # never touch the real log/state while testing
 _TEST_STATE = Path(tempfile.mkdtemp(prefix="gamesync-test-"))
 gs.STATE_DIR, gs.LOG_FILE = _TEST_STATE, _TEST_STATE / "gamesync.log"
+gs.SERVICE_FILE = _TEST_STATE / "service.json"
+gs._RC.update(client=None, checked=True)    # never talk to a real running service
 
 T0, T1, T2, T24, T27 = 1795737625, 1795796971, 1795798169, 1795793719, 1795795397
 
@@ -276,6 +281,205 @@ class RunEndToEndTests(unittest.TestCase):
         check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_b)!r}, 'slot.save').read_text() == 'level 2' else 3)"
         self.assertEqual(self.run_game(check), 0)
         self.assertEqual(self.notes, [])
+
+
+def make_steam(root: Path, launch="MANGOHUD=1 %command%"):
+    """A tiny fake Steam folder: one installed game (42) with saves, art and achievements."""
+    (root / "userdata/1/42/remote").mkdir(parents=True)
+    (root / "userdata/1/42/remote/slot.save").write_text("level 1")
+    (root / "userdata/1/config").mkdir(parents=True)
+    (root / "userdata/1/config/localconfig.vdf").write_text(
+        LOCALCONFIG.replace('"111"', '"42"').replace("MANGOHUD=1 %command%", launch))
+    (root / "steamapps").mkdir()
+    (root / "steamapps/appmanifest_42.acf").write_text('"AppState"\n{\n\t"appid"\t\t"42"\n\t"name"\t\t"Test Game"\n}\n')
+    (root / "steamapps/appmanifest_7.acf").write_text('"AppState"\n{\n\t"appid"\t\t"7"\n\t"name"\t\t"Proton 9.0"\n}\n')
+    art = root / "appcache/librarycache/42/abc"
+    art.mkdir(parents=True)
+    (art / "library_header.jpg").write_bytes(b"\xff\xd8fakejpeg")
+    K = gs
+    def ach(bit, name, hidden="0"):
+        return (str(bit), K.KV_NONE, [("bit", K.KV_INT, bit), ("display", K.KV_NONE, [
+            ("name", K.KV_NONE, [("english", K.KV_STRING, name)]), ("hidden", K.KV_STRING, hidden),
+            ("icon", K.KV_STRING, "a" * 40 + ".jpg")])])
+    schema = [("42", K.KV_NONE, [("stats", K.KV_NONE, [("1", K.KV_NONE, [
+        ("id", K.KV_INT, 1), ("bits", K.KV_NONE, [ach(0, "First"), ach(1, "Second", "1"), ach(2, "Third")])])])])]
+    (root / "appcache/stats").mkdir(parents=True)
+    (root / "appcache/stats/UserGameStatsSchema_42.bin").write_bytes(K.kv_dump(schema))
+    (root / "appcache/stats/UserGameStats_1_42.bin").write_bytes(
+        K.stats_to_bin({1: {"type": K.KV_INT, "data": 0b101, "times": {0: T0, 2: T1}}}))
+
+
+class FakeSteamCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        make_steam(self.tmp / "Steam")
+        self.old_env = {k: os.environ.get(k) for k in ("GAMESYNC_STEAM_ROOT", "GAMESYNC_ACCOUNT_ID")}
+        os.environ.update(GAMESYNC_STEAM_ROOT=str(self.tmp / "Steam"), GAMESYNC_ACCOUNT_ID="1")
+        self.cfg = {"remote": str(self.tmp / "cloud"), "keep_backups": 5, "cloudredirect": "off"}
+
+    def tearDown(self):
+        for k, v in self.old_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class DashboardDataTests(FakeSteamCase):
+    def test_installed_games_skip_tools(self):
+        self.assertEqual(gs.installed_games(self.tmp / "Steam"), {"42": "Test Game"})
+
+    def test_launch_options_and_with_gamesync(self):
+        lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
+        self.assertEqual(gs.launch_options(lc), {"42": "MANGOHUD=1 %command%"})
+        self.assertEqual(gs.with_gamesync("MANGOHUD=1 %command% -x"), "MANGOHUD=1 gamesync run %command% -x")
+        self.assertEqual(gs.with_gamesync(""), "gamesync run %command%")
+        self.assertEqual(gs.with_gamesync("-novid"), "gamesync run %command% -novid")
+        self.assertEqual(gs.with_gamesync("gamesync run %command%"), "gamesync run %command%")
+
+    def test_achievement_schema_and_view(self):
+        game = gs.Game("42", self.cfg)
+        schema = gs.achievement_schema(game)
+        self.assertEqual([a["name"] for a in schema], ["First", "Second", "Third"])
+        self.assertTrue(schema[1]["hidden"])
+        view = gs.achievements_view(schema, gs.local_stats(game))
+        self.assertEqual([(a["name"], a["unlocked"]) for a in view],
+                         [("Third", True), ("First", True), ("Second", False)])
+
+    def test_backup_names(self):
+        self.assertEqual(gs.parse_backup("20261127-175827-rev3")["rev"], 3)
+        self.assertIsNone(gs.parse_backup("20261127-145534")["rev"])
+        self.assertIsNone(gs.parse_backup("../etc"))
+
+    def test_report_states(self):
+        cache = gs.CloudCache()
+        installed = gs.installed_games(self.tmp / "Steam")
+        r = gs.game_report("42", self.cfg, cache, installed, {"42": "%command%"})
+        self.assertEqual(r["state"], "not-setup")
+        r = gs.game_report("42", self.cfg, cache, installed, {"42": "gamesync run %command%"})
+        self.assertEqual(r["state"], "not-uploaded")
+        self.assertEqual(r["achievements"], {"local": 2, "cloud": 0, "total": 3})
+        self.assertEqual(r["art"], ["header"])
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)
+        cache.drop()
+        r = gs.game_report("42", self.cfg, cache, installed, {"42": "gamesync run %command%"}, detail=True)
+        self.assertEqual(r["state"], "synced")
+        (game.saves / "slot.save").write_text("level 2")
+        r = gs.game_report("42", self.cfg, cache, installed, {"42": "gamesync run %command%"})
+        self.assertEqual(r["state"], "changed")
+
+
+class DashboardServerTests(FakeSteamCase):
+    """Runs the real web server on a free port against the fake Steam folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.old_steam_running = gs.steam_running
+        gs.steam_running = lambda: False
+        self.httpd = gs.DashboardServer(("127.0.0.1", 0), self.cfg, "secret-token")
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        gs.steam_running = self.old_steam_running
+        super().tearDown()
+
+    def req(self, method, path, body=None, token="secret-token", host=None, ctype="application/json"):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        headers = {"Host": host or f"127.0.0.1:{self.port}"}
+        if token:
+            headers["X-GameSync-Token"] = token
+        if body is not None:
+            headers["Content-Type"] = ctype
+        c.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, (json.loads(data) if r.getheader("Content-Type") == "application/json" else data), r
+
+    def test_security(self):
+        self.assertEqual(self.req("GET", "/api/overview", token=None)[0], 401)
+        self.assertEqual(self.req("GET", "/api/overview", token="wrong")[0], 401)
+        self.assertEqual(self.req("GET", "/api/overview", host="evil.test")[0], 403)
+        self.assertEqual(self.req("POST", "/api/games/42/push", {}, ctype="text/plain")[0], 415)
+        self.assertEqual(self.req("GET", "/api/ping", token=None)[0], 200)
+        status, _, r = self.req("GET", "/", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
+
+    def test_login_code_is_single_use(self):
+        code = self.req("POST", "/api/login-code", {})[1]["code"]
+        status, _, r = self.req("GET", f"/login?code={code}", token=None)
+        self.assertEqual(status, 303)
+        self.assertIn("HttpOnly", r.getheader("Set-Cookie"))
+        self.assertIn("SameSite=Strict", r.getheader("Set-Cookie"))
+        self.assertEqual(self.req("GET", f"/login?code={code}", token=None)[0], 403)
+
+    def test_overview_setup_and_push(self):
+        status, o, _ = self.req("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        self.assertEqual(o["games"], [])
+        self.assertEqual([g["name"] for g in o["others"]], ["Test Game"])
+        status, r, _ = self.req("POST", "/api/games/42/setup", {})
+        self.assertEqual(status, 200, r)
+        self.assertIn("gamesync run %command%", r["message"])
+        o = self.req("GET", "/api/overview")[1]
+        self.assertEqual([(g["name"], g["state"]) for g in o["games"]], [("Test Game", "synced")])
+        status, img, r = self.req("GET", "/api/games/42/art/header")
+        self.assertEqual((status, r.getheader("Content-Type")), (200, "image/jpeg"))
+        self.assertEqual(self.req("GET", "/api/games/42/art/../../etc")[0], 404)
+
+    def test_restore_backup(self):
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)                                  # rev 1: level 1
+        (game.saves / "slot.save").write_text("level 2")
+        gs.backup_cloud_saves(game, 1)
+        gs.push_saves(game)                                  # rev 2: level 2
+        name = gs.Remote(self.cfg["remote"]).list_dirs("42", "backups")[0]
+        status, r, _ = self.req("POST", "/api/games/42/restore", {"backup": name})
+        self.assertEqual(status, 200, r)
+        self.assertEqual((game.saves / "slot.save").read_text(), "level 1")
+        self.assertEqual(gs.cloud_meta(game)["rev"], 3)
+        self.assertEqual(self.req("POST", "/api/games/42/restore", {"backup": "../x"})[0], 409)
+
+
+@unittest.skipUnless(shutil.which("rclone"), "needs rclone")
+class FastEngineTests(unittest.TestCase):
+    """The rclone server path of Remote, against a local folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.proc, rc = gs.start_rcd()
+        gs._RC.update(client=rc, checked=True)
+
+    def tearDown(self):
+        gs._RC.update(client=None, checked=True)
+        self.proc.terminate()
+        self.proc.wait(5)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_remote_operations(self):
+        r = gs.Remote(str(self.tmp / "cloud"))
+        r.write_json({"a": 1}, "42", "meta.json")
+        self.assertEqual(r.read_json("42", "meta.json"), {"a": 1})
+        self.assertIsNone(r.cat("42", "missing.json"))
+        local = self.tmp / "saves"
+        local.mkdir()
+        (local / "s.save").write_text("x")
+        r.sync_up(local, "42", "saves")
+        r.server_copy(["42", "saves"], ["42", "backups", "b1", "saves"])
+        self.assertEqual(r.list_dirs("42"), ["backups", "saves"])
+        self.assertEqual(r.list_dirs("nope"), [])
+        down = self.tmp / "down"
+        r.sync_down(down, "42", "backups", "b1", "saves")
+        self.assertEqual((down / "s.save").read_text(), "x")
+        r.delete("42", "meta.json")
+        self.assertIsNone(r.cat("42", "meta.json"))
+        r.purge("42", "backups")
+        self.assertEqual(r.list_dirs("42"), ["saves"])
 
 
 if __name__ == "__main__":
