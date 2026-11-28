@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -109,6 +109,7 @@ def notify(title: str, body: str, urgent: bool = False) -> None:
     log(f"{title}: {body}", echo=True)
     if getattr(_CAPTURE, "lines", None) is not None:
         return   # running from the dashboard: the message is shown there
+    steam_toast(title, body, "error" if urgent else "warn")
     if shutil.which("notify-send"):
         cmd = ["notify-send", "-a", "gamesync", title, body]
         if urgent:
@@ -1205,9 +1206,9 @@ def cmd_run(args, cfg) -> int:
                 except GameSyncError as exc:
                     log(f"{game.name}: backup during play failed, retrying: {exc}")
             # 4. upload saves, achievements and playtime at the same time
-            parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
-                     lambda: push_stats(game, cld=cld_stats),
-                     lambda: push_session_playtime(game, base_play, start, end, cld_play))
+            uploaded, _, _ = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
+                                      lambda: push_stats(game, cld=cld_stats),
+                                      lambda: push_session_playtime(game, base_play, start, end, cld_play))
             # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
             #    writes its old copy over Steam's file when Steam next starts
             try:
@@ -1217,6 +1218,9 @@ def cmd_run(args, cfg) -> int:
             # 6. unlock last, so the other PC never sees the lock gone before the new saves
             game.remote.delete(*game.r("lock.json"))
             log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
+            n = count_unlocked(local_stats(game))
+            steam_toast(game.name, ("Saves uploaded" if uploaded else "Saves already in the cloud")
+                        + f" · {n} achievement{'s' * (n != 1)} · {now() - end} s", "ok")
         except GameSyncError as exc:
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
     bg.shutdown(wait=False)
@@ -1440,6 +1444,20 @@ def find_art(root: Path, app: str) -> dict[str, Path]:
     return found
 
 
+def steam_art_paths(root: Path, app: str) -> dict[str, str]:
+    """Same art as find_art, as paths Steam's own window serves (https://steamloopback.host
+    + path), for the panel inside Steam, which can't load images from elsewhere."""
+    folder = root / "appcache/librarycache" / app
+    out = {}
+    for kind, path in find_art(root, app).items():
+        try:
+            rel = path.relative_to(folder)
+        except ValueError:
+            continue   # old-style file outside the game's folder: Steam serves it differently
+        out[kind] = "/assets/" + urllib.parse.quote(f"{app}/{rel.as_posix()}")
+    return out
+
+
 def screenshots(game: "Game") -> list[dict]:
     folder = game.userdata / "760/remote" / game.app / "screenshots"
     if not folder.is_dir():
@@ -1612,6 +1630,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
                      "last_played": max(lpt["last_played"], int(c["playtime"].get("last_played", 0)))},
         "backups": len(backups),
         "art": sorted(find_art(game.root, app)),
+        "steam_art": steam_art_paths(game.root, app),
     }
     if detail:
         shots = screenshots(game)
@@ -2002,7 +2021,295 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/refresh":
                 cache.drop()
                 return self._json(200, {"ok": True})
+            if path == "/api/event":   # from `gamesync run`: show a message inside Steam
+                if not self.headers.get("X-GameSync-Token"):
+                    return self._json(403, {"error": "token header required"})
+                bridge = getattr(self.server, "bridge", None)
+                if bridge:
+                    bridge.toast(str(body.get("title", ""))[:120], str(body.get("body", ""))[:300],
+                                 str(body.get("level", "ok")))
+                return self._json(200, {"ok": True})
         return self._json(404, {"error": "not found"})
+
+
+# --------------------------------------------------------------------------- Steam button
+#
+# Steam runs with --remote-debugging-port (Lumen needs it too), so the service can reach
+# Steam's main window over the Chrome DevTools Protocol. It injects ui/steam.js there (the
+# gamesync button + panel) and answers the panel through a CDP binding: the page calls
+# window.__gamesyncCall(json), the service gets a Runtime.bindingCalled event and replies
+# with window.__gamesyncReply(...). The page can't fetch 127.0.0.1 itself (Steam blocks it),
+# and this way the dashboard token never enters Steam's page.
+
+STEAM_TARGET_TITLE = "Steam"
+STEAM_ORIGIN = "https://steamloopback.host"
+BINDING = "__gamesyncCall"
+STEAM_ALLOWED = [("GET", re.compile(r"/api/overview")),
+                 ("GET", re.compile(r"/api/games/\d+")),
+                 ("POST", re.compile(r"/api/games/\d+/(push|pull|unlock)")),
+                 ("POST", re.compile(r"/api/refresh"))]
+_BRIDGE: "SteamBridge | None" = None
+
+
+class CdpSocket:
+    """Just enough WebSocket (RFC 6455) for Chrome DevTools: text frames, ping/pong, close."""
+
+    def __init__(self, url: str, timeout: float = 5):
+        u = urllib.parse.urlsplit(url)
+        if u.hostname not in ("127.0.0.1", "localhost") or u.scheme != "ws":
+            raise GameSyncError(f"refusing non-local DevTools URL {url}")
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = u.path + (f"?{u.query}" if u.query else "")
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        self.buf = bytearray()
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise OSError("DevTools closed the connection during the handshake")
+            self.buf += chunk
+        end = self.buf.index(b"\r\n\r\n")
+        status = bytes(self.buf[:end]).split(b"\r\n", 1)[0]
+        del self.buf[:end + 4]
+        if b" 101 " not in status:
+            raise OSError(f"DevTools handshake failed: {status.decode(errors='replace')}")
+        self.sock.settimeout(None)
+        self.lock = threading.Lock()
+        self.next_id = 0
+        self.waiting: dict[int, list] = {}
+
+    def _frame(self, op: int, data: bytes) -> None:   # caller holds self.lock
+        n, mask = len(data), os.urandom(4)
+        if n < 126:
+            hdr = struct.pack("!BB", 0x80 | op, 0x80 | n)
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x80 | op, 0x80 | 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x80 | op, 0x80 | 127, n)
+        key = int.from_bytes((mask * (n // 4 + 1))[:n], "big")
+        self.sock.sendall(hdr + mask + (int.from_bytes(data, "big") ^ key).to_bytes(n, "big"))
+
+    def send(self, method: str, params: dict | None = None) -> int:
+        with self.lock:
+            self.next_id += 1
+            mid = self.next_id
+            self._frame(0x1, json.dumps({"id": mid, "method": method, "params": params or {}}).encode())
+            return mid
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 5) -> dict:
+        """Send and wait for the answer (the reader thread must be running)."""
+        slot: list = [threading.Event(), None]
+        with self.lock:
+            self.next_id += 1
+            mid = self.next_id
+            self.waiting[mid] = slot
+            self._frame(0x1, json.dumps({"id": mid, "method": method, "params": params or {}}).encode())
+        if not slot[0].wait(timeout):
+            self.waiting.pop(mid, None)
+            raise OSError(f"DevTools did not answer {method}")
+        msg = slot[1]
+        if "error" in msg:
+            raise OSError(f"DevTools {method}: {msg['error'].get('message')}")
+        return msg.get("result", {})
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("DevTools connection closed")
+            self.buf += chunk
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def recv(self) -> dict:
+        """Next message that isn't an answer to request() (those are handed over here)."""
+        while True:
+            msg = bytearray()
+            while True:
+                b0, b1 = self._read(2)
+                op, n = b0 & 0x0F, b1 & 0x7F
+                if n == 126:
+                    n = struct.unpack("!H", self._read(2))[0]
+                elif n == 127:
+                    n = struct.unpack("!Q", self._read(8))[0]
+                mask = self._read(4) if b1 & 0x80 else None
+                payload = self._read(n)
+                if mask:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                if op == 0x8:
+                    raise OSError("DevTools closed the connection")
+                if op == 0x9:
+                    with self.lock:
+                        self._frame(0xA, payload)
+                    continue
+                if op == 0xA:
+                    continue
+                msg += payload
+                if b0 & 0x80:
+                    break
+            m = json.loads(msg)
+            slot = self.waiting.pop(m.get("id"), None) if "id" in m else None
+            if slot:
+                slot[1] = m
+                slot[0].set()
+                continue
+            return m
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def steam_js() -> tuple[str, str]:
+    """(script, version). The version is a hash, so editing steam.js re-injects it."""
+    src = (ui_dir() / "steam.js").read_text(encoding="utf-8")
+    ver = hashlib.sha1(src.encode()).hexdigest()[:12]
+    return f"window.__gamesyncSteamVersion={json.dumps(ver)};\n{src}", ver
+
+
+def js_call(fn: str, *args) -> str:
+    """A safe JS expression calling window.<fn>(...) with JSON-encoded arguments."""
+    return f"window.{fn} && window.{fn}({', '.join(json.dumps(a) for a in args)})"
+
+
+class SteamBridge:
+    def __init__(self, cfg: dict, api_port: int, token: str):
+        self.cdp_port = int(cfg.get("steam_cdp_port", 8080))
+        self.api, self.token = f"http://127.0.0.1:{api_port}", token
+        self.ws: CdpSocket | None = None
+        self.last_err = ""
+
+    # -- public
+    def toast(self, title: str, body: str, level: str = "ok") -> None:
+        ws = self.ws
+        if ws:
+            try:
+                ws.send("Runtime.evaluate", {"expression": js_call("__gamesyncToast", title, body, level)})
+            except OSError:
+                pass
+
+    def run(self) -> None:
+        while True:
+            try:
+                self._session()
+                self.last_err = ""
+            except (OSError, ValueError, GameSyncError) as exc:
+                if str(exc) != self.last_err:   # log each new problem once
+                    log(f"Steam button: {exc}", echo=False)
+                    self.last_err = str(exc)
+            finally:
+                if self.ws:
+                    self.ws.close()
+                self.ws = None
+            time.sleep(3)
+
+    # -- one connection to Steam's main window, until it goes away
+    def _targets(self) -> list[dict]:
+        url = f"http://127.0.0.1:{self.cdp_port}/json/list"
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                return json.loads(r.read())
+        except (OSError, ValueError):
+            return []   # Steam not running (or no debug port): try again later, quietly
+
+    def _find(self) -> dict | None:
+        for t in self._targets():
+            # its listed URL is about:blank?createflags=...; the real origin is checked once connected
+            if (t.get("type") == "page" and t.get("title") == STEAM_TARGET_TITLE
+                    and t.get("webSocketDebuggerUrl")):
+                return t
+        return None
+
+    def _session(self) -> None:
+        target = self._find()
+        if not target:
+            return
+        ws = self.ws = CdpSocket(target["webSocketDebuggerUrl"])
+        dead = threading.Event()
+
+        def reader():
+            try:
+                while True:
+                    m = ws.recv()
+                    if m.get("method") == "Runtime.bindingCalled" and m["params"].get("name") == BINDING:
+                        threading.Thread(target=self._answer, args=(ws, m["params"].get("payload", "")),
+                                         daemon=True).start()
+            except (OSError, ValueError):
+                pass
+            finally:
+                dead.set()
+        threading.Thread(target=reader, daemon=True).start()
+
+        origin = ws.request("Runtime.evaluate", {"expression": "location.origin", "returnByValue": True})
+        if origin.get("result", {}).get("value") != STEAM_ORIGIN:
+            raise GameSyncError(f"the window titled {STEAM_TARGET_TITLE!r} isn't Steam's main window")
+        ws.request("Runtime.addBinding", {"name": BINDING})
+        log("Steam button: connected to Steam", echo=False)
+        while not dead.is_set():
+            script, ver = steam_js()
+            cur = ws.request("Runtime.evaluate", {"expression": "window.__gamesyncSteam || ''",
+                                                  "returnByValue": True})
+            if cur.get("result", {}).get("value") != ver:
+                r = ws.request("Runtime.evaluate", {"expression": script, "returnByValue": True})
+                if "exceptionDetails" in r:
+                    raise GameSyncError("steam.js failed: "
+                                        + r["exceptionDetails"].get("exception", {}).get("description", "?"))
+            if dead.wait(3):
+                break
+            if not any(t.get("id") == target.get("id") for t in self._targets()):
+                break   # window closed (Steam quit or restarted its UI)
+
+    def _answer(self, ws: CdpSocket, payload: str) -> None:
+        rid, ok, data = None, False, None
+        try:
+            req = json.loads(payload)
+            rid = req.get("id")
+            method, path = str(req.get("method", "GET")).upper(), str(req.get("path", ""))
+            if method == "POST" and path == "open-dashboard":
+                info = {"port": urllib.parse.urlsplit(self.api).port, "token": self.token}
+                open_dashboard(info)
+                ok, data = True, {"ok": True}
+            elif not any(m == method and rx.fullmatch(path) for m, rx in STEAM_ALLOWED):
+                data = {"error": "not allowed from Steam"}
+            else:
+                body = json.dumps(req.get("body") or {}).encode() if method == "POST" else None
+                r = urllib.request.Request(self.api + path, data=body, method=method,
+                                           headers={"X-GameSync-Token": self.token,
+                                                    "Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(r, timeout=300) as resp:
+                        ok, data = True, json.loads(resp.read())
+                except urllib.error.HTTPError as exc:
+                    data = json.loads(exc.read() or b"{}")
+        except Exception as exc:   # always answer, or the panel waits forever
+            data = {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            ws.send("Runtime.evaluate", {"expression": js_call("__gamesyncReply", rid, ok, data)})
+        except OSError:
+            pass
+
+
+def steam_toast(title: str, body: str, level: str = "ok") -> None:
+    """Show a message inside Steam (best effort; silently skipped if anything is missing)."""
+    if _BRIDGE:
+        _BRIDGE.toast(title, body, level)
+        return
+    info = service_info()
+    if not info:
+        return
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{info['port']}/api/event", method="POST",
+            data=json.dumps({"title": title, "body": body, "level": level}).encode(),
+            headers={"X-GameSync-Token": info["token"], "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=2).close()
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 # --------------------------------------------------------------------------- service commands
@@ -2115,6 +2422,11 @@ def cmd_serve(args, cfg) -> int:
             time.sleep(3)
     threading.Thread(target=cr_guard, daemon=True).start()
 
+    if cfg.get("steam_button", True):   # the gamesync button inside Steam
+        global _BRIDGE
+        _BRIDGE = httpd.bridge = SteamBridge(cfg, port, httpd.token)
+        threading.Thread(target=_BRIDGE.run, daemon=True).start()
+
     def stop(*_):
         threading.Thread(target=httpd.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
@@ -2158,19 +2470,28 @@ def ensure_service(cfg) -> dict:
     raise GameSyncError(f"the gamesync service did not start; see {LOG_FILE}")
 
 
-def cmd_ui(args, cfg) -> int:
-    info = ensure_service(cfg)
+def open_dashboard(info: dict, no_open: bool = False) -> str | None:
+    """Open the dashboard in the browser with a one-time login link.
+    Returns the link instead when it can't (or shouldn't) open a browser."""
     req = urllib.request.Request(f"http://127.0.0.1:{info['port']}/api/login-code", data=b"{}",
                                  method="POST", headers={"X-GameSync-Token": info["token"],
                                                          "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         code = json.loads(r.read())["code"]
     url = f"http://127.0.0.1:{info['port']}/login?code={code}"
-    if args.no_open or not shutil.which("xdg-open"):
+    if no_open or not shutil.which("xdg-open"):
+        return url
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return None
+
+
+def cmd_ui(args, cfg) -> int:
+    info = ensure_service(cfg)
+    url = open_dashboard(info, no_open=args.no_open)
+    if url:
         print(f"Open this link within 2 minutes (it works once):\n  {url}")
     else:
-        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
         print(f"Dashboard: http://127.0.0.1:{info['port']}")
     return 0
 

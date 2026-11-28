@@ -132,6 +132,24 @@ random password). `gamesync run`, `push`, `pull` and `status` use it automatical
 running: a cloud call takes about 0.2 s instead of 2.5 s. Without the service everything
 still works, just slower.
 
+## Inside Steam
+
+While the gamesync service runs, a small cloud button appears in Steam's menu bar (next to
+Lumen's moon, if you use Lumen). Its dot shows the status at a glance: green when
+everything is in sync, yellow when something needs a look, red for a problem.
+
+- **Click it** for a panel with your synced games: last upload, achievements, playtime,
+  and **Upload now** / **Download** buttons. **Open dashboard** opens the full page.
+- **After a game closes**, a short message in the corner says the sync finished
+  ("Saves uploaded · 10 achievements · 8 s") — or what went wrong.
+
+How it works: Steam must run with its DevTools port on (`-cef-enable-debugging` /
+`--remote-debugging-port=8080`; Lumen already does this). The service connects to Steam's
+main window on `127.0.0.1:8080`, adds the button, and answers the panel itself — the page
+never gets the dashboard's login token. The panel can only read status and run
+upload/download/unlock; restoring backups and setting up games stay in the dashboard. Set
+`"steam_button": false` to turn it off.
+
 ## Commands
 
 ```
@@ -187,6 +205,8 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
 | `account_id` | (optional) Steam account number, if you have several accounts on one PC |
 | `ui_port` | (optional) dashboard port, default `47816` |
+| `steam_button` | (optional) `false` hides the gamesync button inside Steam |
+| `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`
 (don't use the service's fast engine).

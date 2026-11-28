@@ -392,6 +392,63 @@ class CloudRedirectGuardTests(FakeSteamCase):
         self.assertEqual(gs.cloudredirect_paths(gs.Game("42", self.cfg))[1], None)
 
 
+class SteamButtonTests(FakeSteamCase):
+    def test_allowlist(self):
+        def allowed(method, path):
+            return any(m == method and rx.fullmatch(path) for m, rx in gs.STEAM_ALLOWED)
+        self.assertTrue(allowed("GET", "/api/overview"))
+        self.assertTrue(allowed("POST", "/api/games/42/push"))
+        self.assertTrue(allowed("POST", "/api/games/42/pull"))
+        self.assertFalse(allowed("POST", "/api/games/42/restore"))     # dashboard only
+        self.assertFalse(allowed("POST", "/api/games/42/setup"))
+        self.assertFalse(allowed("POST", "/api/fix/cloudredirect-on"))
+        self.assertFalse(allowed("POST", "/api/login-code"))
+        self.assertFalse(allowed("GET", "/api/games/42/push"))
+        self.assertFalse(allowed("GET", "/api/overview/../fix/x"))
+
+    def test_js_call_is_safe(self):
+        expr = gs.js_call("__gamesyncToast", 'a"); alert(1); ("', "</script> ", None)
+        self.assertEqual(expr, 'window.__gamesyncToast && window.__gamesyncToast('
+                               '"a\\"); alert(1); (\\"", "</script>\\u2028", null)')
+
+    def test_steam_art_paths(self):
+        art = gs.steam_art_paths(self.tmp / "Steam", "42")   # fixture: librarycache/42/abc/...
+        self.assertEqual(art["header"], "/assets/42/abc/library_header.jpg")
+        self.assertTrue(all(v.startswith("/assets/42/") for v in art.values()))
+
+    def test_websocket_frames(self):
+        import socket as _s
+        a, b = _s.socketpair()
+        ws = object.__new__(gs.CdpSocket)
+        ws.sock, ws.buf, ws.lock, ws.next_id, ws.waiting = a, bytearray(), threading.Lock(), 0, {}
+        try:
+            # server -> client: an event split over two frames, then a ping, then an answer
+            body = json.dumps({"method": "Runtime.bindingCalled", "params": {"payload": "x" * 300}}).encode()
+            part1, part2 = body[:100], body[100:]
+            b.sendall(bytes([0x01, len(part1)]) + part1)
+            b.sendall(bytes([0x89, 0]))                                       # ping
+            b.sendall(bytes([0x80, 126]) + len(part2).to_bytes(2, "big") + part2)
+            self.assertEqual(ws.recv()["params"]["payload"], "x" * 300)
+            pong = b.recv(16)
+            self.assertEqual(pong[0], 0x8A)                                  # client answered the ping
+            # client -> server: frames are masked, as the protocol requires
+            mid = ws.send("Runtime.evaluate", {"expression": "1"})
+            raw = b.recv(4096)
+            self.assertEqual(raw[0], 0x81)
+            self.assertTrue(raw[1] & 0x80)
+            n, mask = raw[1] & 0x7F, raw[2:6]
+            data = bytes(c ^ mask[i & 3] for i, c in enumerate(raw[6:6 + n]))
+            self.assertEqual(json.loads(data), {"id": mid, "method": "Runtime.evaluate",
+                                                "params": {"expression": "1"}})
+        finally:
+            a.close()
+            b.close()
+
+    def test_refuses_non_local_devtools(self):
+        with self.assertRaises(gs.GameSyncError):
+            gs.CdpSocket("ws://example.com:8080/devtools/page/1")
+
+
 class DashboardDataTests(FakeSteamCase):
     def test_installed_games_skip_tools(self):
         self.assertEqual(gs.installed_games(self.tmp / "Steam"), {"42": "Test Game"})
