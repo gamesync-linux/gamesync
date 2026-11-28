@@ -1,19 +1,84 @@
 # gamesync
 
-Keep your Steam **game saves, achievements and playtime** in your own cloud
-(Google Drive, OneDrive, Dropbox, S3, … anything [rclone](https://rclone.org) supports),
-so you can stop playing on one Linux PC and continue on another.
+**Play on one Linux PC, continue on another.** gamesync keeps your Steam **saves,
+achievements and playtime** in your own cloud (Google Drive, OneDrive or Dropbox), and
+brings them back on your other PC.
 
-- **Saves**: downloaded before the game starts, uploaded when it closes.
-- **Achievements**: merged between PCs (nothing is ever removed; the earliest unlock time wins).
-- **Playtime**: the "PLAY TIME" shown in the Steam library follows you to the other PC
-  (uploaded when the game closes, and again when Steam closes).
-- **Safe**: a lock stops two PCs from overwriting each other, every upload keeps a backup
-  in the cloud, and every local change keeps a backup on your PC.
-- **Dashboard**: a local web page with your games, their status, backups you can restore,
-  achievements, and health checks for your setup.
+- 💾 **Saves** — downloaded before a game starts, uploaded when it closes.
+- 🏆 **Achievements** — combined from all your PCs. An unlock is never removed.
+- ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC.
+- 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
 
-One Python file plus the dashboard page, no dependencies besides Python 3.9+ and rclone.
+## Install
+
+**1. Open a terminal and paste this line:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash
+```
+
+It finds out which Linux you have and installs what's missing. If it needs your password,
+it tells you what it will install and asks first. Then a welcome page opens in your browser.
+
+**2. Connect your cloud.** Click **Google Drive**, **OneDrive** or **Dropbox** and sign in.
+
+**3. Pick your games.** Tick the games you want to sync and press **Set up**. Steam closes for
+a moment and opens again by itself.
+
+**That's it — play as usual.** When you close a game, gamesync uploads everything in a few
+seconds. If something goes wrong, you get a notification.
+
+> Works on Ubuntu, Linux Mint, Pop!_OS, Debian, Fedora, Nobara, Bazzite, Arch, CachyOS,
+> Omarchy, EndeavourOS, Manjaro, openSUSE and SteamOS (Steam Deck).
+> Not supported yet: the **Flatpak** version of Steam.
+
+## On your other PC
+
+Do the same three steps. Sign in to the **same cloud account** and pick the **same games**.
+Your playtime and achievements come over right away, and your saves the first time you
+press **Play**.
+
+## Using gamesync
+
+You don't have to do anything: it works by itself when you play. To see what's going on:
+
+- **The dashboard:** open **gamesync** from your app menu. It shows every game, your
+  achievements, and your save backups, with a **Restore** button for each one.
+- **In Steam** (if you use [Lumen](#inside-steam)): a small ☁ button in the menu bar (green
+  dot = everything is in sync), a **GAMESYNC** line on each synced game's page, and a short
+  message after a game closes.
+
+## Questions
+
+**Can gamesync see my files in Google Drive?**
+No. It can only see the files it creates itself (a folder called `GameSync`). Nothing is
+sent anywhere except your own cloud. See the [privacy policy](PRIVACY.md).
+
+**How do I update?**
+Run the install line again. Your settings are kept.
+
+**I played on two PCs and something looks wrong.**
+Open the dashboard, click the game, and use **Restore** on a backup. Your current saves are
+backed up first, so you can always go back.
+
+**How do I uninstall?**
+In Steam, remove `gamesync run` from each game's **Launch Options** first (right-click the
+game → Properties). Without this, those games won't start. Then run:
+
+```bash
+systemctl --user disable --now gamesync
+rm -rf ~/.local/share/gamesync ~/.local/bin/gamesync ~/.config/gamesync ~/.local/state/gamesync \
+       ~/.config/systemd/user/gamesync.service ~/.local/share/applications/gamesync*.desktop \
+       ~/.local/share/icons/hicolor/scalable/apps/gamesync.svg
+```
+
+Your saves stay in your cloud's `GameSync` folder until you delete it.
+
+---
+
+# Details
+
+Everything below is for the curious, and for people who want to set things up by hand.
 
 ## How it works
 
@@ -49,50 +114,6 @@ What is stored in the cloud, per game:
   backups/<date>-rev<N>/  previous saves (last 5 kept by default)
 ```
 
-## Install
-
-Open a terminal and paste:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash
-```
-
-That's it. The installer:
-
-1. **Works out which Linux you have** — Debian, Ubuntu, Mint, Pop!_OS (apt), Fedora,
-   Nobara (dnf), Arch, CachyOS, Omarchy, EndeavourOS, Manjaro (pacman), openSUSE (zypper).
-2. **Installs what's missing** (Python 3, [rclone](https://rclone.org)) with your package
-   manager. It shows the exact command and asks once before using your password.
-   On read-only systems (SteamOS / Steam Deck, Bazzite, Silverblue) or when your system's
-   rclone is too old, it downloads the official rclone into gamesync's own folder instead,
-   checked against rclone's published checksums. No password needed there.
-3. **Downloads gamesync** to `~/.local/share/gamesync/app`, adds the `gamesync` command,
-   the **gamesync** and **Steam (gamesync)** entries in your app menu, and the background
-   service (dashboard + fast sync).
-4. **Opens the welcome page** in your browser:
-   - **Connect a cloud** — Google Drive (recommended), OneDrive or Dropbox. A browser tab
-     opens to sign in; that's all. With Google Drive, gamesync can only see the files it
-     makes itself (a `GameSync` folder).
-   - **Pick your games** — tick them and press **Set up**. gamesync adds itself to each
-     game's Launch Options. Steam has to be closed for that, so the page closes Steam for a
-     moment and opens it again by itself. On a second PC this also brings your playtime and
-     achievements from the cloud.
-
-To update, run the same command again. Your settings are kept.
-
-Prefer to read it first? [get.sh](get.sh) is short and commented. Options:
-`GAMESYNC_REF=v0.5.0` (a specific version), `GAMESYNC_NO_PACKAGES=1` (never use the
-package manager), `GAMESYNC_NO_SERVICE=1`, `GAMESYNC_NO_OPEN=1`.
-
-**Not supported yet:** the Flatpak version of Steam (it can't run programs outside the
-Flatpak). Use your system's Steam package.
-
-### On your other PC
-
-Run the same command, connect **the same cloud account**, and pick the same games. Your
-playtime and achievements come over while Steam is closed for the setup, and your saves
-the first time you press Play.
-
 ### Manual install (developers)
 
 ```bash
@@ -107,9 +128,9 @@ hand: `gamesync run %command%` (keep anything you already had around it, e.g.
 `MANGOHUD=1 gamesync run %command% --some-flag`), and upload the first time with
 `gamesync push <APPID>`.
 
-> **Google Drive tip:** rclone's built-in Google client ID is shared by everyone and can be
-> slow (rate-limited). If syncing gets slow, create your own (5 minutes, free):
-> <https://rclone.org/drive/#making-your-own-client-id>, then `rclone config` → edit the remote.
+Installer options (environment variables for `get.sh`): `GAMESYNC_REF=v0.5.0` (a specific
+version), `GAMESYNC_NO_PACKAGES=1` (never use the package manager), `GAMESYNC_NO_SERVICE=1`,
+`GAMESYNC_NO_OPEN=1`.
 
 ## Dashboard
 
