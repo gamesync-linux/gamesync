@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1722,6 +1722,32 @@ def cloudredirect_check(cfg: dict) -> dict | None:
                       "when Steam starts"}
 
 
+def steam_button_check(cfg: dict) -> dict | None:
+    """Is the gamesync button showing inside Steam? None if it's turned off or the service
+    isn't running (the CLI)."""
+    b = _BRIDGE
+    if not cfg.get("steam_button", True) or b is None:
+        return None
+    if b.connected:
+        return {"level": "ok", "title": "gamesync button is in Steam",
+                "detail": "Look for \"gamesync\" in Steam's top menu"}
+    if not steam_running():
+        return {"level": "info", "title": "gamesync button shows when Steam is open", "detail": ""}
+    try:
+        marker = (find_steam_root() / STEAM_DEBUG_MARKER).exists()
+    except GameSyncError:
+        marker = False
+    if b.port_open:   # Steam answers; the service connects within a few seconds
+        return {"level": "info", "title": "Adding the gamesync button to Steam…",
+                "detail": b.last_err}
+    if not marker:
+        return {"level": "warn", "title": "Can't add the gamesync button to Steam",
+                "detail": f"Couldn't create {STEAM_DEBUG_MARKER} in the Steam folder"}
+    return {"level": "warn", "title": "Restart Steam to show the gamesync button",
+            "detail": "Steam only opens the connection the button uses when it starts",
+            "fix": {"id": "steam-restart", "label": "Restart Steam"}}
+
+
 def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
     checks = []
 
@@ -1751,6 +1777,9 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
     cr = cloudredirect_check(cfg)
     if cr:
         add("cloudredirect", cr["level"], cr["title"], cr["detail"], cr.get("fix"))
+    sb = steam_button_check(cfg)
+    if sb:
+        add("steam-button", sb["level"], sb["title"], sb["detail"], sb.get("fix"))
     which = shutil.which("gamesync") or (Path.home() / ".local/bin/gamesync").exists()
     add("command", "ok" if which else "warn", "Steam can find gamesync" if which else "gamesync not in PATH",
         "Launch Options can use 'gamesync run %command%'" if which
@@ -1877,6 +1906,16 @@ def do_fix(fix: str, cfg: dict) -> str:
         write_atomic(path, json.dumps(c, indent=2).encode())
         log("CloudRedirect achievements/playtime sync turned on (from the dashboard)")
         return "CloudRedirect's achievements sync is on. Restart Steam to load your achievements."
+    if fix == "steam-restart":
+        enable_steam_debug_port(cfg)
+        if steam_running():
+            log("restarting Steam (from the dashboard)")
+            open_steam_link("steam://exit")
+            if not wait_steam(False, 90):
+                raise GameSyncError("Steam didn't close. Close it yourself and open it again.")
+            time.sleep(2)
+        open_steam_link("steam://open/games")
+        return "Steam is opening again. The gamesync button shows a few seconds after it's open."
     if fix == "cloudredirect-sync":
         added = cr_guard_tick(cfg, {})
         return (f"Added {added} achievement{'s' * (added != 1)} to CloudRedirect's copy."
@@ -2472,12 +2511,61 @@ def js_call(fn: str, *args) -> str:
     return f"window.{fn} && window.{fn}({', '.join(json.dumps(a) for a in args)})"
 
 
+# Steam opens its debug port only when this file is in its folder at startup. GreenVapor (stm)
+# creates it; a plain Steam install doesn't have it, so the service creates it.
+STEAM_DEBUG_MARKER = ".cef-enable-remote-debugging"
+# GreenVapor's slsteam-moon moves the port from 8080 to a free one and writes it here:
+# line 1 = port, line 2 = "owner <pid> <start time>" of the Steam that wrote it (optional).
+LUMEN_CEF_PORT = Path.home() / ".local/share/Lumen/cef_port"
+
+
+def proc_start_time(pid: int) -> int | None:
+    """Field 22 of /proc/<pid>/stat (start time), or None if that process is gone."""
+    try:
+        line = Path(f"/proc/{pid}/stat").read_text()
+        return int(line[line.rindex(")") + 1:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def steam_cdp_port(cfg: dict) -> int:
+    try:
+        lines = LUMEN_CEF_PORT.read_text().splitlines()
+        port = int(lines[0].strip())
+        owner = re.search(r"owner\s+(\d+)\s+(\d+)", "\n".join(lines[1:]))
+        # a file left by an earlier Steam session doesn't count
+        if 1024 <= port <= 65535 and (not owner or proc_start_time(int(owner[1])) == int(owner[2])):
+            return port
+    except (OSError, ValueError, IndexError):
+        pass
+    return int(cfg.get("steam_cdp_port", 8080))
+
+
+def enable_steam_debug_port(cfg: dict) -> bool:
+    """Make sure Steam opens its debug port (the gamesync button needs it) the next time it
+    starts. Returns True if the marker file was just created."""
+    if not cfg.get("steam_button", True):
+        return False
+    try:
+        marker = find_steam_root() / STEAM_DEBUG_MARKER
+        if marker.exists():
+            return False
+        marker.touch()
+    except (OSError, GameSyncError) as exc:
+        log(f"Steam button: can't turn on Steam's debug port: {exc}", echo=False)
+        return False
+    log("Steam button: turned on Steam's debug port (the button shows after Steam restarts)")
+    return True
+
+
 class SteamBridge:
     def __init__(self, cfg: dict, api_port: int, token: str):
-        self.cdp_port = int(cfg.get("steam_cdp_port", 8080))
+        self.cfg = cfg
         self.api, self.token = f"http://127.0.0.1:{api_port}", token
         self.ws: CdpSocket | None = None
         self.last_err = ""
+        self.connected = False     # injected into Steam's main window right now
+        self.port_open = False     # Steam's debug port answered on the last try
 
     # -- public
     def toast(self, title: str, body: str, level: str = "ok") -> None:
@@ -2501,15 +2589,19 @@ class SteamBridge:
                 if self.ws:
                     self.ws.close()
                 self.ws = None
+                self.connected = False
             time.sleep(3)
 
     # -- one connection to Steam's main window, until it goes away
     def _targets(self) -> list[dict]:
-        url = f"http://127.0.0.1:{self.cdp_port}/json/list"
+        url = f"http://127.0.0.1:{steam_cdp_port(self.cfg)}/json/list"
         try:
             with urllib.request.urlopen(url, timeout=2) as r:
-                return json.loads(r.read())
+                targets = json.loads(r.read())
+            self.port_open = True
+            return targets
         except (OSError, ValueError):
+            self.port_open = False
             return []   # Steam not running (or no debug port): try again later, quietly
 
     def _find(self) -> dict | None:
@@ -2545,6 +2637,7 @@ class SteamBridge:
             raise GameSyncError(f"the window titled {STEAM_TARGET_TITLE!r} isn't Steam's main window")
         ws.request("Runtime.addBinding", {"name": BINDING})
         log("Steam button: connected to Steam", echo=False)
+        self.connected = True
         while not dead.is_set():
             script, ver = steam_js()
             cur = ws.request("Runtime.evaluate", {"expression": "window.__gamesyncSteam || ''",
@@ -2718,6 +2811,7 @@ def cmd_serve(args, cfg) -> int:
     threading.Thread(target=cr_guard, daemon=True).start()
 
     if cfg.get("steam_button", True):   # the gamesync button inside Steam
+        enable_steam_debug_port(cfg)
         global _BRIDGE
         _BRIDGE = httpd.bridge = SteamBridge(cfg, port, httpd.token)
         threading.Thread(target=_BRIDGE.run, daemon=True).start()

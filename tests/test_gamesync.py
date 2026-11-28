@@ -450,6 +450,42 @@ class SteamButtonTests(FakeSteamCase):
         with self.assertRaises(gs.GameSyncError):
             gs.CdpSocket("ws://example.com:8080/devtools/page/1")
 
+    def test_debug_port_from_greenvapor_file(self):
+        f = self.tmp / "cef_port"
+        start = gs.proc_start_time(os.getpid())
+        self.assertIsNotNone(start)
+        with mock.patch.object(gs, "LUMEN_CEF_PORT", f):
+            self.assertEqual(gs.steam_cdp_port({}), 8080)                       # no file
+            f.write_text("41234\n")                                            # old format, no owner
+            self.assertEqual(gs.steam_cdp_port({}), 41234)
+            f.write_text(f"41235\nowner {os.getpid()} {start}\n")             # owner still running
+            self.assertEqual(gs.steam_cdp_port({}), 41235)
+            f.write_text(f"41236\nowner {os.getpid()} {start + 1}\n")         # left by an old Steam
+            self.assertEqual(gs.steam_cdp_port({"steam_cdp_port": 9222}), 9222)
+            f.write_text("nonsense\n")
+            self.assertEqual(gs.steam_cdp_port({}), 8080)
+
+    def test_turns_on_steam_debug_port(self):
+        marker = self.tmp / "Steam" / gs.STEAM_DEBUG_MARKER
+        self.assertFalse(gs.enable_steam_debug_port({"steam_button": False}))
+        self.assertFalse(marker.exists())
+        self.assertTrue(gs.enable_steam_debug_port({}))
+        self.assertTrue(marker.exists())
+        self.assertFalse(gs.enable_steam_debug_port({}))                        # already there
+
+    def test_button_check(self):
+        b = gs.SteamBridge({}, 1, "t")
+        with mock.patch.object(gs, "_BRIDGE", None):
+            self.assertIsNone(gs.steam_button_check({}))                       # CLI, no service
+        with mock.patch.object(gs, "_BRIDGE", b), mock.patch.object(gs, "steam_running", return_value=True):
+            gs.enable_steam_debug_port({})
+            self.assertEqual(gs.steam_button_check({})["fix"]["id"], "steam-restart")
+            b.port_open = True
+            self.assertEqual(gs.steam_button_check({})["level"], "info")
+            b.connected = True
+            self.assertEqual(gs.steam_button_check({})["level"], "ok")
+            self.assertIsNone(gs.steam_button_check({"steam_button": False}))
+
 
 class DashboardDataTests(FakeSteamCase):
     def test_installed_games_skip_tools(self):

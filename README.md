@@ -46,7 +46,7 @@ You don't have to do anything: it works by itself when you play. To see what's g
 
 - **The dashboard:** open **gamesync** from your app menu. It shows every game, your
   achievements, and your save backups, with a **Restore** button for each one.
-- **In Steam** (if you use [Lumen](#inside-steam)): a small ☁ button in the menu bar (green
+- **In Steam** ([details](#inside-steam)): a small ☁ button in the menu bar (green
   dot = everything is in sync), a **GAMESYNC** line on each synced game's page, and a short
   message after a game closes.
 
@@ -173,9 +173,16 @@ everything is in sync, yellow when something needs a look, red for a problem.
 - **After a game closes**, a short message in the corner says the sync finished
   ("Saves uploaded · 10 achievements · 8 s") — or what went wrong.
 
-How it works: Steam must run with its DevTools port on (`-cef-enable-debugging` /
-`--remote-debugging-port=8080`; Lumen already does this). The service connects to Steam's
-main window on `127.0.0.1:8080`, adds the button, and answers the panel itself — the page
+The first time, **restart Steam once** (the dashboard shows a **Restart Steam** button) so
+the gamesync button can appear.
+
+How it works: Steam opens its DevTools port only when a file named
+`.cef-enable-remote-debugging` is in its folder at startup. The service creates that file
+(GreenVapor/Lumen already do), which is why Steam needs one restart. Note that this port
+lets programs on this PC control the Steam window — the same as with Lumen or Millennium.
+The service connects to Steam's main window on `127.0.0.1:8080` (or the port GreenVapor's
+slsteam-moon moved it to, from `~/.local/share/Lumen/cef_port`), adds the button, and
+answers the panel itself — the page
 never gets the dashboard's login token. The panel can only read status and run
 upload/download/unlock; restoring backups and setting up games stay in the dashboard. Set
 `"steam_button": false` to turn it off.
