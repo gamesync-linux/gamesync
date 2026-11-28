@@ -325,6 +325,73 @@ class FakeSteamCase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+class CloudRedirectGuardTests(FakeSteamCase):
+    """Steam's file for app 42 has unlocks 0 and 2; CloudRedirect's copy only has 0."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["cloudredirect"] = "auto"
+        self.old_cr = gs.CR_DIR
+        gs.CR_DIR = self.tmp / "CloudRedirect"
+        (gs.CR_DIR / "stats/1").mkdir(parents=True)
+        self.set_cr(stats_on=True)
+        self.cr_json = gs.CR_DIR / "stats/1/42.json"
+        d = {"stats": [{"id": 1, "value": 1}],
+             "achievements": [{"stat_id": 1, "bits": 1, "unlock_times": [T0] + [0] * 31}]}
+        d["crc_stats"] = gs.cr_crc(d)
+        self.cr_json.write_text(json.dumps(d))
+
+    def tearDown(self):
+        gs.CR_DIR = self.old_cr
+        super().tearDown()
+
+    def set_cr(self, stats_on: bool):
+        (gs.CR_DIR / "config.json").write_text(json.dumps(
+            {"provider": "local", "stats_sync_enabled": stats_on,
+             "sync_achievements": stats_on, "sync_playtime": stats_on}))
+
+    def test_check_warns_when_copy_is_behind(self):
+        c = gs.cloudredirect_check(self.cfg)
+        self.assertEqual(c["level"], "warn")
+        self.assertIn("missing 1 achievement", c["title"])
+        self.assertEqual(c["fix"]["id"], "cloudredirect-sync")
+
+    def test_guard_adds_missing_unlock_once(self):
+        seen = {}
+        self.assertEqual(gs.cr_guard_tick(self.cfg, seen), 1)
+        d = json.loads(self.cr_json.read_text())
+        self.assertEqual(d["achievements"][0]["bits"], 0b101)
+        self.assertEqual(d["achievements"][0]["unlock_times"][2], T1)
+        self.assertEqual(d["stats"][0]["value"], 0b101)
+        self.assertEqual(d["crc_stats"], gs.cr_crc(d))
+        mtime = self.cr_json.stat().st_mtime_ns
+        self.assertEqual(gs.cr_guard_tick(self.cfg, seen), 0)   # nothing changed: no work
+        self.assertEqual(self.cr_json.stat().st_mtime_ns, mtime)
+        self.assertEqual(gs.cloudredirect_check(self.cfg)["level"], "ok")
+
+    def test_guard_never_removes_unlocks(self):
+        d = json.loads(self.cr_json.read_text())
+        d["achievements"][0]["bits"] = 0b10011       # CloudRedirect knows 0, 1 and 4
+        d["achievements"][0]["unlock_times"][1] = T2
+        d["achievements"][0]["unlock_times"][4] = T24
+        d["crc_stats"] = gs.cr_crc(d)
+        self.cr_json.write_text(json.dumps(d))
+        gs.cr_guard_tick(self.cfg, {})
+        self.assertEqual(json.loads(self.cr_json.read_text())["achievements"][0]["bits"], 0b10111)
+
+    def test_stats_off_is_a_warning_with_turn_on_fix(self):
+        self.set_cr(stats_on=False)
+        c = gs.cloudredirect_check(self.cfg)
+        self.assertEqual(c["fix"]["id"], "cloudredirect-on")
+        self.assertEqual(gs.cr_guard_tick(self.cfg, {}), 0)     # guard does nothing when off
+        gs.do_fix("cloudredirect-on", self.cfg)
+        self.assertTrue(gs.cr_config()["stats_sync_enabled"])
+
+    def test_no_remote_when_cloudredirect_is_local(self):
+        self.cfg["remote"] = "gdrive:GameSync"
+        self.assertEqual(gs.cloudredirect_paths(gs.Game("42", self.cfg))[1], None)
+
+
 class DashboardDataTests(FakeSteamCase):
     def test_installed_games_skip_tools(self):
         self.assertEqual(gs.installed_games(self.tmp / "Steam"), {"42": "Test Game"})

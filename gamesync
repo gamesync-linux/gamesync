@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -52,6 +52,7 @@ STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "stat
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_FILE = STATE_DIR / "gamesync.log"
 SERVICE_FILE = STATE_DIR / "service.json"
+CR_DIR = Path(os.environ.get("GAMESYNC_CR_DIR", Path.home() / ".config/CloudRedirect"))
 
 DEFAULT_CONFIG = {
     "remote": "gdrive:GameSync",
@@ -764,28 +765,104 @@ def count_unlocked(stats: dict) -> int:
 
 # --------------------------------------------------------------------------- CloudRedirect (optional)
 
-def cloudredirect_paths(game: Game) -> tuple[Path, str | None] | None:
-    """If CloudRedirect syncs stats for this account, return (local json, remote stats.json)."""
-    mode = game.cfg.get("cloudredirect", "auto")
-    if mode is False or mode == "off":
-        return None
-    cr_dir = Path.home() / ".config/CloudRedirect"
-    cr_cfg = cr_dir / "config.json"
-    if not cr_cfg.exists():
-        return None
+def cr_config() -> dict:
     try:
-        c = json.loads(cr_cfg.read_text())
-    except json.JSONDecodeError:
+        return json.loads((CR_DIR / "config.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def cr_enabled(cfg: dict) -> bool:
+    """CloudRedirect is installed with its achievements sync on, and gamesync may touch it."""
+    mode = cfg.get("cloudredirect", "auto")
+    if mode is False or mode == "off":
+        return False
+    c = cr_config()
+    return bool(c.get("stats_sync_enabled") and c.get("sync_achievements"))
+
+
+def cloudredirect_paths(game: Game) -> tuple[Path, str | None] | None:
+    """If CloudRedirect syncs stats for this account, return (local json, remote stats.json).
+    The remote copy only matters when CloudRedirect itself uses Google Drive."""
+    if not cr_enabled(game.cfg):
         return None
-    if not (c.get("stats_sync_enabled") and c.get("sync_achievements")):
-        return None
-    local = cr_dir / "stats" / game.account / f"{game.app}.json"
+    mode = game.cfg.get("cloudredirect", "auto")
+    local = CR_DIR / "stats" / game.account / f"{game.app}.json"
     remote = None
     if isinstance(mode, str) and mode not in ("auto", "on"):
         remote = f"{mode.rstrip('/')}/{game.account}/0/stats.json"
-    elif ":" in game.cfg["remote"]:
+    elif cr_config().get("provider") == "gdrive" and ":" in game.cfg["remote"]:
         remote = game.cfg["remote"].split(":", 1)[0] + f":CloudRedirect/{game.account}/0/stats.json"
     return local, remote
+
+
+def cr_missing(path: Path, stats: dict) -> int:
+    """How many of Steam's unlocks CloudRedirect's copy at `path` lacks."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    have = {int(b.get("stat_id", -1)): b.get("bits", 0) for b in d.get("achievements", [])}
+    missing = 0
+    for sid, e in stats.items():
+        if "times" in e and sid in have:
+            missing += bin(_u32(e) & ~have[sid] & 0xFFFFFFFF).count("1")
+    return missing
+
+
+def cr_update_local(path: Path, stats: dict, app: str, name: str) -> int:
+    """Add Steam's unlocks to CloudRedirect's local copy. Returns how many were added."""
+    if not path.exists():
+        return 0
+    added = cr_missing(path, stats)
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if _cr_apply(d, stats):
+        backup_local(path, f"{app}-cloudredirect")
+        write_atomic(path, json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
+        log(f"{name}: updated CloudRedirect's copy of the achievements"
+            + (f" (+{added})" if added else ""))
+    return added
+
+
+def cr_watched(cfg: dict) -> list[tuple[str, Path, Path]]:
+    """(app, CloudRedirect json, Steam .bin) for every game CloudRedirect keeps stats for."""
+    if not cr_enabled(cfg):
+        return []
+    try:
+        root = find_steam_root()
+        acct = find_account_id(root, cfg)
+    except GameSyncError:
+        return []
+    out = []
+    for j in sorted((CR_DIR / "stats" / acct).glob("*.json")):
+        b = root / "appcache/stats" / f"UserGameStats_{acct}_{j.stem}.bin"
+        if j.stem.isdigit() and b.exists():
+            out.append((j.stem, j, b))
+    return out
+
+
+def cr_guard_tick(cfg: dict, seen: dict) -> int:
+    """Run by the service every few seconds: when Steam's achievements file or CloudRedirect's
+    copy changes, put any unlock CloudRedirect lacks into its copy. Otherwise CloudRedirect
+    writes its old copy over Steam's file at the next Steam start and the unlock is lost."""
+    added = 0
+    for app, j, b in cr_watched(cfg):
+        try:
+            key = (j.stat().st_mtime_ns, b.stat().st_mtime_ns)
+        except OSError:
+            continue
+        if seen.get(app) == key:
+            continue
+        try:
+            stats = stats_from_bin(b.read_bytes())
+        except (OSError, GameSyncError, ValueError, struct.error):
+            continue   # Steam may be mid-write; try again next tick
+        added += cr_update_local(j, stats, app, game_name(find_steam_root(), app))
+        try:
+            seen[app] = (j.stat().st_mtime_ns, b.stat().st_mtime_ns)
+        except OSError:
+            seen.pop(app, None)
+    return added
 
 
 def _cr_apply(d: dict, stats: dict) -> bool:
@@ -840,12 +917,7 @@ def cloudredirect_update(game: Game, stats: dict) -> None:
     if not paths:
         return
     local, remote = paths
-    if local.exists():
-        d = json.loads(local.read_text(encoding="utf-8"))
-        if _cr_apply(d, stats):
-            backup_local(local, f"{game.app}-cloudredirect")
-            write_atomic(local, json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
-            log(f"{game.name}: updated CloudRedirect local stats")
+    cr_update_local(local, stats, game.app, game.name)
     if remote:
         rm = Remote(remote.rsplit("/", 1)[0])
         raw = rm.cat(remote.rsplit("/", 1)[1])
@@ -1136,7 +1208,13 @@ def cmd_run(args, cfg) -> int:
             parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
                      lambda: push_stats(game, cld=cld_stats),
                      lambda: push_session_playtime(game, base_play, start, end, cld_play))
-            # 5. unlock last, so the other PC never sees the lock gone before the new saves
+            # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
+            #    writes its old copy over Steam's file when Steam next starts
+            try:
+                cloudredirect_update(game, merge_stats(local_stats(game), cld_stats or {}))
+            except (GameSyncError, OSError, ValueError) as exc:   # must not keep the lock
+                log(f"{game.name}: couldn't update CloudRedirect's copy: {exc}")
+            # 6. unlock last, so the other PC never sees the lock gone before the new saves
             game.remote.delete(*game.r("lock.json"))
             log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
         except GameSyncError as exc:
@@ -1552,12 +1630,33 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
     return report
 
 
-def cloudredirect_stats_on() -> bool:
-    try:
-        c = json.loads((Path.home() / ".config/CloudRedirect/config.json").read_text())
-    except (OSError, ValueError):
-        return False
-    return bool(c.get("stats_sync_enabled") and (c.get("sync_achievements") or c.get("sync_playtime")))
+def cloudredirect_check(cfg: dict) -> dict | None:
+    """Dashboard check for CloudRedirect's achievements sync, or None if it isn't installed.
+    It must stay ON: for games played through SLSsteam, Steam gets their achievements from
+    CloudRedirect (Valve's server refuses them), so with it off the library shows none."""
+    if not (CR_DIR / "config.json").exists() or cfg.get("cloudredirect") in (False, "off"):
+        return None
+    c = cr_config()
+    if not (c.get("stats_sync_enabled") and c.get("sync_achievements")):
+        return {"level": "warn", "title": "CloudRedirect's achievements sync is off",
+                "detail": "Games played through SLSsteam get their achievements from CloudRedirect. "
+                          "With this off, Steam can't load them and the library shows none.",
+                "fix": {"id": "cloudredirect-on", "label": "Turn it on"}}
+    missing = 0
+    for _app, j, b in cr_watched(cfg):
+        try:
+            missing += cr_missing(j, stats_from_bin(b.read_bytes()))
+        except (OSError, GameSyncError, ValueError, struct.error):
+            pass
+    if missing:
+        return {"level": "warn",
+                "title": f"CloudRedirect's copy is missing {missing} achievement{'s' * (missing != 1)}",
+                "detail": "When Steam starts, CloudRedirect writes its copy over Steam's file, so these "
+                          "would be lost. The gamesync service fixes this on its own within seconds.",
+                "fix": {"id": "cloudredirect-sync", "label": "Update it now"}}
+    return {"level": "ok", "title": "CloudRedirect's achievements are up to date",
+            "detail": "gamesync copies new unlocks into CloudRedirect, so it can't erase them "
+                      "when Steam starts"}
 
 
 def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
@@ -1583,11 +1682,9 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
         add("steam", "ok", "Steam found", f"{root} · account {find_account_id(root, cfg)}")
     except GameSyncError as exc:
         add("steam", "error", "Steam not found", str(exc))
-    if cloudredirect_stats_on():
-        add("cloudredirect", "warn", "CloudRedirect can overwrite your achievements",
-            "Its achievements/playtime sync is on. It rewrites Steam's achievements file every time "
-            "Steam starts, and its copy is often out of date. gamesync already syncs these.",
-            fix={"id": "cloudredirect-stats", "label": "Turn it off"})
+    cr = cloudredirect_check(cfg)
+    if cr:
+        add("cloudredirect", cr["level"], cr["title"], cr["detail"], cr.get("fix"))
     which = shutil.which("gamesync") or (Path.home() / ".local/bin/gamesync").exists()
     add("command", "ok" if which else "warn", "Steam can find gamesync" if which else "gamesync not in PATH",
         "Launch Options can use 'gamesync run %command%'" if which
@@ -1702,16 +1799,20 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
         lock.release()
 
 
-def do_fix(fix: str) -> str:
-    if fix == "cloudredirect-stats":
-        path = Path.home() / ".config/CloudRedirect/config.json"
+def do_fix(fix: str, cfg: dict) -> str:
+    if fix == "cloudredirect-on":
+        path = CR_DIR / "config.json"
         c = json.loads(path.read_text())
         backup_local(path, "cloudredirect-config")
         for k in ("stats_sync_enabled", "sync_achievements", "sync_playtime"):
-            c[k] = False
+            c[k] = True
         write_atomic(path, json.dumps(c, indent=2).encode())
-        log("CloudRedirect achievements/playtime sync turned off (from the dashboard)")
-        return "CloudRedirect's achievements and playtime sync is off. Its save sync is unchanged."
+        log("CloudRedirect achievements/playtime sync turned on (from the dashboard)")
+        return "CloudRedirect's achievements sync is on. Restart Steam to load your achievements."
+    if fix == "cloudredirect-sync":
+        added = cr_guard_tick(cfg, {})
+        return (f"Added {added} achievement{'s' * (added != 1)} to CloudRedirect's copy."
+                if added else "CloudRedirect's copy was already up to date.")
     raise GameSyncError("Unknown fix")
 
 
@@ -1897,7 +1998,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "message": msg})
             m = re.fullmatch(r"/api/fix/([\w-]+)", path)
             if m:
-                return self._json(200, {"ok": True, "message": do_fix(m.group(1))})
+                return self._json(200, {"ok": True, "message": do_fix(m.group(1), cfg)})
             if path == "/api/refresh":
                 cache.drop()
                 return self._json(200, {"ok": True})
@@ -1999,6 +2100,20 @@ def cmd_serve(args, cfg) -> int:
                 _RC["client"] = new_rc
                 publish(new_rc)
     threading.Thread(target=watchdog, daemon=True).start()
+
+    def cr_guard():   # keep CloudRedirect's achievements copy in step with Steam's
+        seen: dict = {}
+        last_err = ""
+        while True:
+            try:
+                cr_guard_tick(cfg, seen)
+                last_err = ""
+            except Exception as exc:   # never let the guard die
+                if str(exc) != last_err:
+                    log(f"CloudRedirect guard: {type(exc).__name__}: {exc}", echo=False)
+                    last_err = str(exc)
+            time.sleep(3)
+    threading.Thread(target=cr_guard, daemon=True).start()
 
     def stop(*_):
         threading.Thread(target=httpd.shutdown, daemon=True).start()

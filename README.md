@@ -120,7 +120,7 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
 - **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the
   game's Launch Options (Steam must be closed) and uploads its saves.
 - **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
-  when CloudRedirect's achievement sync could overwrite your achievements.
+  when CloudRedirect's copy of your achievements is missing some.
 
 The page runs on `127.0.0.1` only. It opens through a one-time link that `gamesync ui`
 creates; other websites and other devices can't use it. No fonts, scripts or trackers are
@@ -204,11 +204,22 @@ Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_N
 
 ## Using it with CloudRedirect
 
-If you also use CloudRedirect with stats sync on, it rewrites Steam's achievements file
-from its own copy every time Steam starts — and if its copy is out of date, achievements
-disappear. With `"cloudredirect": "auto"`, gamesync updates CloudRedirect's local copy
-(and its `stats.json` on the same rclone remote) whenever Steam is closed, so both agree.
-Set `"off"` to disable this, or set an rclone path like `"gdrive:CloudRedirect"` if
+Keep CloudRedirect's achievements sync **on**. For games played through SLSsteam, Steam
+gets their achievements from CloudRedirect (Valve's server refuses them), so with it off the
+library shows no achievements. (`stm` also turns it back on every time Steam starts.)
+
+The catch: CloudRedirect doesn't always notice new unlocks, and it hands Steam its own copy,
+so an out-of-date copy erases achievements. With `"cloudredirect": "auto"`, gamesync keeps
+that copy up to date:
+
+- the gamesync service watches Steam's achievements file and adds every new unlock to
+  CloudRedirect's copy within a few seconds (it only adds, never removes), for every game
+  CloudRedirect tracks, even ones started without gamesync;
+- after each game, `gamesync run` does the same, including unlocks from your other PCs;
+- the dashboard warns if CloudRedirect's copy is missing anything, or if its sync is off.
+
+If CloudRedirect itself uses Google Drive, its `stats.json` there is updated too. Set
+`"off"` to disable all this, or an rclone path like `"gdrive:CloudRedirect"` if
 CloudRedirect stores its data somewhere else.
 
 ## Limitations
