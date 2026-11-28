@@ -1,15 +1,17 @@
 /*
  * gamesync inside Steam: a button in Steam's menu bar (after Lumen's moon), a drop-down
- * panel with your synced games, and small messages ("toasts") after a game closes.
+ * panel with your synced games, a status badge on each synced game's library page (next to
+ * Steam's own Play Time / Achievements), and small messages ("toasts") after a game closes.
  *
  * Injected into Steam's main window by the gamesync service over the DevTools port. The
  * page never talks to the network: every request goes through window.__gamesyncCall, a
  * DevTools binding the service answers with window.__gamesyncReply. The service puts
  * window.__gamesyncSteamVersion above this file; a new version replaces the old one.
  *
- * Shell-safe like Lumen's menu: no history patching, no document-wide observers or
- * periodic DOM scans. Only the menu bar row is watched, to put the button back if
- * Steam re-renders it.
+ * Shell-safe like Lumen's menu: no history patching and no document-wide observers. Only
+ * the menu bar row is watched, to put the button back if Steam re-renders it. The game-page
+ * badge uses a light 1 s check (one querySelector + getElementById); the page is only
+ * scanned when the badge is missing and a synced game's page is showing.
  */
 (function () {
   "use strict";
@@ -20,11 +22,12 @@
   }
 
   var BTN_ID = "gamesync-btn", PANEL_ID = "gamesync-panel", TOASTS_ID = "gamesync-toasts",
-      STYLE_ID = "gamesync-style";
+      STYLE_ID = "gamesync-style", BADGE_ID = "gamesync-badge";
   var timers = [], barObserver = null, outsideHandler = null, keyHandler = null;
   var last = null;            // last overview from the service
   var busy = {};              // app -> action running
   var notes = {};             // app -> {text, level} after an action
+  var focusApp = null;        // game to highlight when the panel opens from the badge
 
   function log() {
     try { console.log.apply(console, ["[gamesync]"].concat([].slice.call(arguments))); } catch (e) {}
@@ -200,6 +203,19 @@
       ".gs-foot{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--gs-line);",
       "background:var(--gs-bg2);}",
       ".gs-foot .gs-time{font-size:11.5px;color:var(--gs-faint);}",
+      // game-page badge (Steam's own classes give it the native look; these are extras)
+      "#" + BADGE_ID + "{cursor:pointer;--gs-ok:#4ade80;--gs-warn:#fbbf24;--gs-info:#60a5fa;--gs-err:#f87171;}",
+      "#" + BADGE_ID + " .gs-badge-icon{display:flex;align-items:center;justify-content:center;color:#8b929a;}",
+      "#" + BADGE_ID + ".ok .gs-badge-icon,#" + BADGE_ID + ".ok .gs-badge-icon svg{color:var(--gs-ok)!important;}",
+      "#" + BADGE_ID + ".warn .gs-badge-icon,#" + BADGE_ID + ".warn .gs-badge-icon svg{color:var(--gs-warn)!important;}",
+      "#" + BADGE_ID + ".info .gs-badge-icon,#" + BADGE_ID + ".info .gs-badge-icon svg{color:var(--gs-info)!important;}",
+      "#" + BADGE_ID + ".err .gs-badge-icon,#" + BADGE_ID + ".err .gs-badge-icon svg{color:var(--gs-err)!important;}",
+      "#" + BADGE_ID + ".syncing svg{animation:gs-pulse 1.1s ease-in-out infinite;}",
+      "#" + BADGE_ID + ":hover .gs-badge-value{color:#fff;}",
+      "#" + BADGE_ID + ".gs-plain{display:flex;align-items:center;gap:10px;padding:0 12px;font-family:'Motiva Sans',Arial,sans-serif;}",
+      "#" + BADGE_ID + ".gs-plain .gs-badge-label{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#dcdedf;}",
+      "#" + BADGE_ID + ".gs-plain .gs-badge-value{font-size:12px;color:#8b929a;}",
+      ".gs-game.gs-focus{background:rgba(94,234,212,.07);box-shadow:inset 3px 0 0 var(--gs-accent);}",
       // toasts
       "#" + TOASTS_ID + "{position:fixed;right:18px;bottom:18px;z-index:99991;display:flex;flex-direction:column;",
       "gap:8px;pointer-events:none;}",
@@ -298,6 +314,161 @@
     if (dot) dot.className = "gs-dot " + o.level;
     btn.title = "gamesync — " + o.text;
     btn.classList.toggle("syncing", Object.keys(busy).length > 0);
+    paintBadge();
+  }
+
+  // ── the badge on a game's library page ────────────────────────────────────
+  function visible(el) {
+    try {
+      if (typeof el.checkVisibility === "function")
+        return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    } catch (e) {}
+    return !!el.offsetParent;
+  }
+
+  // The game shown on the page, from its hero art (steamloopback.host/assets/<app>/…), the
+  // same locale-independent trick Lumen uses. Shelves around it use other art types.
+  function pageApp() {
+    var img = document.querySelector('img[src*="/library_hero"]') || document.querySelector('img[src*="/logo.png"]');
+    var m = img && String(img.src || "").match(/\/assets\/(\d+)\//);
+    return m ? m[1] : null;
+  }
+
+  function synced(app) {
+    var games = (last && last.games) || [];
+    for (var i = 0; i < games.length; i++) if (String(games[i].app) === String(app)) return games[i];
+    return null;
+  }
+
+  // A "label over value" pair like Steam's PLAY TIME / 6.3 hours.
+  function isPair(el) {
+    if (!el || el.children.length !== 2) return false;
+    for (var i = 0; i < 2; i++) {
+      var c = el.children[i];
+      if (c.tagName !== "DIV" || c.children.length || !(c.textContent || "").trim()) return false;
+    }
+    return true;
+  }
+
+  // Steam's row of game facts (Cloud Status, Last Played, Play Time, Achievements), found by
+  // shape so it works in any language: the visible flex row holding the most label/value items.
+  function findStatsRow() {
+    var best = null, bestN = 0, rows = [];
+    var divs = document.querySelectorAll("div");
+    for (var i = 0; i < divs.length; i++) {
+      var pair = divs[i];
+      if (!isPair(pair)) continue;
+      var item = pair, row = pair.parentElement;
+      for (var up = 0; up < 3 && row; up++) {
+        if (row.children.length >= 3) {
+          var cs = getComputedStyle(row);
+          if (cs.display.indexOf("flex") !== -1 && cs.flexDirection === "row") break;
+        }
+        item = row;
+        row = row.parentElement;
+      }
+      if (!row || row.children.length < 3 || !visible(pair)) continue;
+      var idx = rows.indexOf(row);
+      if (idx === -1) { rows.push(row); idx = rows.length - 1; rows[idx]._gsN = 0; }
+      rows[idx]._gsN++;
+      if (rows[idx]._gsN > bestN) { best = row; bestN = rows[idx]._gsN; }
+    }
+    rows.forEach(function (r) { delete r._gsN; });
+    return bestN >= 2 ? best : null;
+  }
+
+  // Copy Steam's class names from an item that has an icon (e.g. Play Time) so ours looks native.
+  function templateFrom(row) {
+    for (var i = 0; i < row.children.length; i++) {
+      var item = row.children[i];
+      if (item.children.length !== 2) continue;
+      var icon = item.children[0], text = item.children[1];
+      if (isPair(text) && !isPair(icon)) {
+        return { item: item.className, icon: icon.className, text: text.className,
+                 label: text.children[0].className, value: text.children[1].className };
+      }
+    }
+    return null;
+  }
+
+  function makeBadge(app, row) {
+    var t = templateFrom(row);
+    var b = h("div", t ? t.item : "gs-plain");
+    b.id = BADGE_ID;
+    b.setAttribute("data-app", app);
+    b.setAttribute("role", "button");
+    b.setAttribute("tabindex", "0");
+    var icon = h("div", (t ? t.icon + " " : "") + "gs-badge-icon");
+    icon.appendChild(cloudIcon(24));
+    var text = h("div", t ? t.text : "");
+    text.appendChild(h("div", (t ? t.label + " " : "") + "gs-badge-label", "gamesync"));
+    text.appendChild(h("div", (t ? t.value + " " : "") + "gs-badge-value", ""));
+    b.appendChild(icon);
+    b.appendChild(text);
+    function open(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      focusApp = app;
+      if (panelOpen()) closePanel();
+      openPanel();
+    }
+    b.addEventListener("click", open);
+    b.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") open(e); });
+    return b;
+  }
+
+  function badgeText(g) {
+    var running = busy[g.app];
+    if (running) return running === "pull" ? "Downloading…" : running === "push" ? "Uploading…" : "Working…";
+    var s = g.saves || {};
+    if (g.state === "synced") return s.cloud_time ? "In sync · uploaded " + ago(s.cloud_time) : "In sync";
+    if (g.state === "playing") return "Syncs when you close the game";
+    return g.state_text || g.state;
+  }
+
+  function paintBadge() {
+    var b = document.getElementById(BADGE_ID);
+    if (!b) return;
+    var g = synced(b.getAttribute("data-app"));
+    if (!g) { b.remove(); return; }
+    var level = STATE_LEVEL[g.state] || "muted";
+    b.classList.remove("ok", "warn", "info", "err", "muted");
+    b.classList.add(level);
+    b.classList.toggle("syncing", !!busy[g.app]);
+    var v = b.querySelector(".gs-badge-value");
+    if (v) v.textContent = badgeText(g);
+    var a = g.achievements || {}, s = g.saves || {};
+    var tip = ["gamesync: " + (g.state_text || g.state)];
+    if (s.cloud_rev) tip.push("Saves uploaded " + ago(s.cloud_time) +
+      (s.cloud_host ? (last && s.cloud_host === last.host ? " from this PC" : " from " + s.cloud_host) : ""));
+    if (a.total) tip.push(Math.max(a.local || 0, a.cloud || 0) + "/" + a.total + " achievements in the cloud copy");
+    tip.push("Click for details");
+    b.title = tip.join("\n");
+  }
+
+  var badgeRefreshedFor = null;
+  function badgeTick() {
+    var app = pageApp();
+    var b = document.getElementById(BADGE_ID);
+    if (!app || !synced(app)) {
+      if (b) b.remove();
+      // a game page we don't know yet: maybe it was set up since the last check
+      if (app && last && badgeRefreshedFor !== app && Date.now() - loadedAt > 20000) {
+        badgeRefreshedFor = app;
+        refresh();
+      }
+      return;
+    }
+    if (b && b.getAttribute("data-app") === app && visible(b)) return;
+    if (b) b.remove();
+    var row = findStatsRow();
+    if (!row) return;
+    row.appendChild(makeBadge(app, row));
+    paintBadge();
+    if (badgeRefreshedFor !== app) {        // fresh numbers when you open a game's page
+      badgeRefreshedFor = app;
+      if (Date.now() - loadedAt > 20000) refresh();
+    }
   }
 
   // ── the panel ─────────────────────────────────────────────────────────────
@@ -329,8 +500,9 @@
     render();
     refresh();
     outsideHandler = function (e) {
-      var p = document.getElementById(PANEL_ID), b = document.getElementById(BTN_ID);
-      if (p && !p.contains(e.target) && !(b && b.contains(e.target))) closePanel();
+      var p = document.getElementById(PANEL_ID), b = document.getElementById(BTN_ID),
+          g = document.getElementById(BADGE_ID);
+      if (p && !p.contains(e.target) && !(b && b.contains(e.target)) && !(g && g.contains(e.target))) closePanel();
     };
     keyHandler = function (e) { if (e.key === "Escape") closePanel(); };
     document.addEventListener("mousedown", outsideHandler, true);
@@ -342,6 +514,7 @@
     if (p) p.remove();
     var b = document.getElementById(BTN_ID);
     if (b) b.classList.remove("open");
+    focusApp = null;
     if (outsideHandler) document.removeEventListener("mousedown", outsideHandler, true);
     if (keyHandler) document.removeEventListener("keydown", keyHandler, true);
     outsideHandler = keyHandler = null;
@@ -385,7 +558,8 @@
   }
 
   function gameRow(g) {
-    var row = h("div", "gs-game");
+    var row = h("div", "gs-game" + (focusApp && String(focusApp) === String(g.app) ? " gs-focus" : ""));
+    row.setAttribute("data-app", g.app);
     var cap = h("div", "gs-cap");
     var art = (g.steam_art || {}).header || (g.steam_art || {}).hero;
     if (art && /^\/assets\/[\w%./-]+$/.test(art)) cap.style.backgroundImage = "url(" + JSON.stringify(art) + ")";
@@ -499,6 +673,10 @@
     });
     foot.appendChild(dash);
     panel.appendChild(foot);
+    if (focusApp) {
+      var f = body.querySelector(".gs-focus");
+      if (f && f.scrollIntoView) f.scrollIntoView({ block: "nearest" });
+    }
   }
 
   // ── toasts ────────────────────────────────────────────────────────────────
@@ -534,7 +712,7 @@
     timers.forEach(function (id) { clearTimeout(id); clearInterval(id); });
     if (barObserver) barObserver.disconnect();
     window.removeEventListener("resize", onResize);
-    [BTN_ID, TOASTS_ID, STYLE_ID].forEach(function (id) {
+    [BTN_ID, BADGE_ID, TOASTS_ID, STYLE_ID].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) el.remove();
     });
@@ -553,6 +731,7 @@
   })();
   // keep the status dot fresh (cheap: the service caches cloud lookups)
   timers.push(setInterval(function () { if (!panelOpen()) refresh(); }, 60000));
+  timers.push(setInterval(function () { try { badgeTick(); } catch (e) {} }, 1000));
   function onResize() {
     var p = document.getElementById(PANEL_ID);
     if (p) positionPanel(p);

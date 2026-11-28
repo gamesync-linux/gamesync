@@ -140,6 +140,9 @@ everything is in sync, yellow when something needs a look, red for a problem.
 
 - **Click it** for a panel with your synced games: last upload, achievements, playtime,
   and **Upload now** / **Download** buttons. **Open dashboard** opens the full page.
+- **On a synced game's library page**, a GAMESYNC item sits next to Play Time and
+  Achievements ("In sync · uploaded 5 min ago"). Its icon turns yellow or red when the game
+  needs a look; click it to open the panel on that game.
 - **After a game closes**, a short message in the corner says the sync finished
   ("Saves uploaded · 10 achievements · 8 s") — or what went wrong.
 
