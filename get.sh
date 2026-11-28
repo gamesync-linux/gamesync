@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gamesync installer. Paste this in a terminal:
 #
-#     curl -fsSL https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash
+#     curl -fsSL https://raw.githubusercontent.com/gamesync-linux/gamesync/main/get.sh | bash
 #
 # It works out which Linux you have (Debian/Ubuntu/Mint, Fedora, Arch/CachyOS/Omarchy,
 # openSUSE, SteamOS/Bazzite…), installs what's missing (Python 3, rclone) with your
@@ -17,7 +17,7 @@
 #   GAMESYNC_NO_SERVICE=1  don't start the background service
 set -euo pipefail
 
-REPO="marcelosub1993/gamesync"
+REPO="gamesync-linux/gamesync"
 REF="${GAMESYNC_REF:-main}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}/gamesync"
 APP_DIR="$DATA/app"

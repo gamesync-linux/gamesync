@@ -18,10 +18,10 @@ brings them back on your other PC.
 **1. Open a terminal and paste this line:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/gamesync-linux/gamesync/main/get.sh | bash
 ```
 
-No `curl`? Use `wget -qO- https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash`.
+No `curl`? Use `wget -qO- https://raw.githubusercontent.com/gamesync-linux/gamesync/main/get.sh | bash`.
 
 It finds out which Linux you have and installs what's missing. If it needs your password,
 it tells you what it will install and asks first. Then a welcome page opens in your browser.
@@ -123,7 +123,7 @@ What is stored in the cloud, per game:
 ### Manual install (developers)
 
 ```bash
-git clone https://github.com/marcelosub1993/gamesync.git
+git clone https://github.com/gamesync-linux/gamesync.git
 cd gamesync
 ./install.sh                    # links ~/.local/bin/gamesync to this folder: git pull = update
 ./install.sh --remote gdrive:GameSync   # use an rclone remote you already set up
