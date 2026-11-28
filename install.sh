@@ -4,6 +4,8 @@
 #   ./install.sh --copy     copy the script instead of linking
 #   ./install.sh --remote gdrive:GameSync   set the cloud folder without asking
 #   ./install.sh --no-service    don't start the background service (dashboard + fast sync)
+#   ./install.sh --quiet         less output (used by get.sh)
+# New here? Use get.sh instead: it also installs Python/rclone and opens the welcome page.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,21 +17,27 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 MODE=link
 REMOTE=""
 SERVICE=1
+QUIET=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --copy) MODE=copy ;;
         --no-service) SERVICE=0 ;;
+        --quiet) QUIET=1 ;;
         --remote) REMOTE="${2:?--remote needs a value, e.g. gdrive:GameSync}"; shift ;;
-        -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
 done
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "Missing: $1 — $2" >&2; exit 1; }; }
-need python3 "install Python 3.9 or newer"
-need rclone  "install rclone and run 'rclone config' to add your cloud (see README)"
+need python3 "install Python 3.9 or newer (or use get.sh, which installs it for you)"
+if ! command -v rclone >/dev/null 2>&1 && [ ! -x "$DATA_DIR/gamesync/bin/rclone" ]; then
+    echo "Missing: rclone — install it, or use get.sh, which installs it for you" >&2
+    exit 1
+fi
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
 
 python3 - <<'EOF' || { echo "Python 3.9 or newer is required" >&2; exit 1; }
 import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)
@@ -45,29 +53,25 @@ if [ "$MODE" = copy ]; then
 else
     ln -sfn "$HERE/gamesync" "$BIN_DIR/gamesync"
 fi
-echo "Installed: $BIN_DIR/gamesync ($MODE)"
+say "Installed: $BIN_DIR/gamesync ($MODE)"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
-    *) echo "Note: $BIN_DIR is not in your PATH. Add it, or use the full path in Steam." ;;
+    *) say "Note: $BIN_DIR is not in your PATH (Launch Options use the full path, so Steam still finds it)." ;;
 esac
 
 # 2. config
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "$CONFIG_DIR/config.json" ]; then
-    if [ -z "$REMOTE" ]; then
-        echo
-        echo "Your rclone remotes: $(rclone listremotes | tr '\n' ' ')"
-        read -r -p "Cloud folder for gamesync [gdrive:GameSync]: " REMOTE || true
-        REMOTE="${REMOTE:-gdrive:GameSync}"
-    fi
+    # no cloud yet: the welcome page in the dashboard connects one (or use --remote)
     python3 - "$CONFIG_DIR/config.json" "$REMOTE" <<'EOF'
 import json, sys
-cfg = {"remote": sys.argv[2], "steam_command": ["steam"], "keep_backups": 5, "cloudredirect": "auto"}
+cfg = {"remote": sys.argv[2], "steam_command": ["steam"], "keep_backups": 5, "cloudredirect": "auto",
+       "setup_done": False}
 open(sys.argv[1], "w").write(json.dumps(cfg, indent=2) + "\n")
 EOF
-    echo "Created: $CONFIG_DIR/config.json"
+    say "Created: $CONFIG_DIR/config.json"
 else
-    echo "Kept existing: $CONFIG_DIR/config.json"
+    say "Kept existing: $CONFIG_DIR/config.json"
 fi
 
 # 3. "Steam (gamesync)" launcher entry
@@ -82,7 +86,7 @@ Terminal=false
 Type=Application
 Categories=Game;
 EOF
-echo "Created: $APPS_DIR/gamesync-steam.desktop"
+say "Created: $APPS_DIR/gamesync-steam.desktop"
 
 # 4. dashboard launcher + icon
 mkdir -p "$DATA_DIR/icons/hicolor/scalable/apps"
@@ -97,7 +101,7 @@ Terminal=false
 Type=Application
 Categories=Game;Utility;
 DESKTOP
-echo "Created: $APPS_DIR/gamesync.desktop"
+say "Created: $APPS_DIR/gamesync.desktop"
 
 # 5. background service: the dashboard, and fast sync (rclone stays connected)
 if [ "$SERVICE" = 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
@@ -118,11 +122,12 @@ UNIT
     systemctl --user daemon-reload
     systemctl --user enable gamesync.service >/dev/null 2>&1
     systemctl --user restart gamesync.service   # also picks up a new version after 'git pull'
-    echo "Service: gamesync.service started (runs at login)"
+    say "Service: gamesync.service started (runs at login)"
 elif [ "$SERVICE" = 1 ]; then
-    echo "Note: no systemd user session; 'gamesync ui' starts the service when needed."
+    say "Note: no systemd user session; 'gamesync ui' starts the service when needed."
 fi
 
+[ "$QUIET" = 1 ] && exit 0
 echo
 "$BIN_DIR/gamesync" doctor || true
 cat <<'EOF'

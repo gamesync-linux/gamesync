@@ -7,11 +7,13 @@ import json
 import os
 import threading
 import time
+import shlex
 import shutil
 import signal
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -456,10 +458,87 @@ class DashboardDataTests(FakeSteamCase):
     def test_launch_options_and_with_gamesync(self):
         lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
         self.assertEqual(gs.launch_options(lc), {"42": "MANGOHUD=1 %command%"})
-        self.assertEqual(gs.with_gamesync("MANGOHUD=1 %command% -x"), "MANGOHUD=1 gamesync run %command% -x")
-        self.assertEqual(gs.with_gamesync(""), "gamesync run %command%")
-        self.assertEqual(gs.with_gamesync("-novid"), "gamesync run %command% -novid")
+        with mock.patch.object(gs, "gamesync_command", return_value="/home/u/.local/bin/gamesync"):
+            gsr = "/home/u/.local/bin/gamesync run %command%"
+            self.assertEqual(gs.with_gamesync("MANGOHUD=1 %command% -x"), f"MANGOHUD=1 {gsr} -x")
+            self.assertEqual(gs.with_gamesync(""), gsr)
+            self.assertEqual(gs.with_gamesync("-novid"), f"{gsr} -novid")
+        # already set up (short or full form): left alone
         self.assertEqual(gs.with_gamesync("gamesync run %command%"), "gamesync run %command%")
+        self.assertEqual(gs.with_gamesync(f"'/a b/gamesync' run %command%"), "'/a b/gamesync' run %command%")
+
+    def test_google_app_id_is_used_for_drive(self):
+        self.assertTrue(gs.GOOGLE_CLIENT_ID.endswith(".apps.googleusercontent.com"))
+        opts = gs.google_options()
+        self.assertIn("scope=drive.file", opts)
+        self.assertIn(f"client_id={gs.GOOGLE_CLIENT_ID}", opts)
+        self.assertTrue(any(o.startswith("client_secret=") for o in opts))
+
+    def test_gamesync_command_is_full_path(self):
+        cmd = gs.gamesync_command()
+        self.assertTrue(shlex.split(cmd)[0].startswith("/"), cmd)
+
+    def test_empty_remote_never_touches_local_folders(self):
+        for bad in ("", "GameSync", ":GameSync", "games/saves"):
+            with self.assertRaises(gs.GameSyncError, msg=bad):
+                gs.Remote(bad)._check()
+            self.assertEqual(gs.Remote(bad).list_dirs(), [])   # errors are swallowed there: still nothing read
+        gs.Remote("gdrive:GameSync")._check()     # an rclone cloud is fine
+        gs.Remote(str(self.tmp / "cloud"))._check()   # so is an absolute folder
+
+    def test_cloud_connect_survives_the_request_thread(self):
+        # rclone must keep running after the HTTP request that started it is answered
+        fake = self.tmp / "fake-rclone"
+        marker = self.tmp / "signed-in"
+        fake.write_text(f"""#!/bin/sh
+if [ "$1" = listremotes ]; then [ -e {marker} ] && echo "gamesync-drive: drive"; exit 0; fi
+echo "NOTICE: please go to the following link: http://127.0.0.1:53682/auth?state=abc-123"
+sleep 1.5
+touch {marker}
+""")
+        fake.chmod(0o755)
+        conn = gs.CloudConnect()
+        used = []
+        with mock.patch.object(gs, "rclone_bin", return_value=str(fake)), \
+             mock.patch.object(gs, "use_cloud", lambda name, cfg: used.append(name)):
+            t = threading.Thread(target=lambda: conn.start("drive", self.cfg))
+            t.start()
+            t.join()   # the "request" is over
+            time.sleep(0.5)
+            self.assertEqual(conn.snapshot()["status"], "waiting")
+            self.assertEqual(conn.snapshot()["url"], "http://127.0.0.1:53682/auth?state=abc-123")
+            for _ in range(50):
+                if conn.snapshot()["status"] != "waiting":
+                    break
+                time.sleep(0.1)
+        self.assertEqual(conn.snapshot()["status"], "done", conn.snapshot())
+        self.assertEqual(used, ["gamesync-drive"])
+
+    def test_setup_games_needs_a_cloud(self):
+        with self.assertRaisesRegex(gs.GameSyncError, "No cloud"):
+            gs.setup_games(["42"], dict(self.cfg, remote=""), restart_steam=False)
+        with self.assertRaisesRegex(gs.GameSyncError, "at least one"):
+            gs.setup_games(["x"], self.cfg, restart_steam=False)
+
+    def test_setup_games_closes_and_reopens_steam(self):
+        links, running = [], [True]
+        def fake_link(link):
+            links.append(link)
+            if link == "steam://exit":
+                running[0] = False
+        with mock.patch.object(gs, "steam_running", lambda: running[0]), \
+             mock.patch.object(gs, "open_steam_link", fake_link), \
+             mock.patch.object(gs, "do_action", return_value="ok") as act, \
+             mock.patch.object(gs, "restore_playtime"), mock.patch.object(gs, "restore_stats"), \
+             mock.patch.object(gs.time, "sleep"), \
+             mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"):
+            with self.assertRaisesRegex(gs.GameSyncError, "Close Steam"):
+                gs.setup_games(["42"], self.cfg, restart_steam=False)
+            msg = gs.setup_games(["42", "42"], self.cfg, restart_steam=True)
+        self.assertEqual(links, ["steam://exit", "steam://open/games"])
+        act.assert_called_once_with("42", "setup", {}, self.cfg)
+        self.assertIn("Set up 1 game", msg)
+        self.assertTrue(json.loads((self.tmp / "cfg.json").read_text())["setup_done"])
 
     def test_achievement_schema_and_view(self):
         game = gs.Game("42", self.cfg)

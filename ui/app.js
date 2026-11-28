@@ -159,7 +159,7 @@ function renderChips(o) {
     h("span.chip", h("span.dot"), o.host),
     h("span.chip" + (o.steam_running ? ".ok" : ""), h("span.dot"), o.steam_running ? "Steam open" : "Steam closed"),
     h("span.chip" + (o.fast ? ".ok" : ".info"), o.fast ? "⚡ Fast sync" : "Normal sync"),
-    h("span.chip", o.remote));
+    h("span.chip", o.remote || "No cloud yet"));
 }
 
 function renderAlerts(o) {
@@ -265,6 +265,7 @@ async function refresh(force = false) {
     overview = await api("/api/overview");
     lastLoad = Date.now();
     renderChips(overview); renderAlerts(overview); renderGames(overview); renderOthers(overview); renderChecks(overview);
+    renderWelcome(overview);
     tick();
   } catch (e) {
     if (e.message !== "Not signed in") $("#updated").textContent = "Offline — retrying";
@@ -274,6 +275,194 @@ function tick() {
   if (!lastLoad) return;
   const s = Math.round((Date.now() - lastLoad) / 1000);
   $("#updated").textContent = s < 5 ? "Updated just now" : `Updated ${s < 60 ? s + " s" : Math.floor(s / 60) + " min"} ago`;
+}
+
+// ---------- welcome wizard: connect a cloud, then pick games
+let wiz = null;          // null = closed; {step, picked, cloud, drawn, result}
+let wizPoll = null;
+
+function renderWelcome(o) {
+  const box = $("#welcome");
+  if (!o.welcome && !wiz) {
+    box.hidden = true;
+    document.body.classList.remove("wizard");
+    return;
+  }
+  if (!wiz) wiz = { step: null, picked: new Set(), cloud: null, drawn: null, result: "" };
+  if (wiz.step !== "done") wiz.step = o.remote ? "games" : "cloud";
+  box.hidden = false;
+  document.body.classList.add("wizard");
+  if (wiz.drawn !== wiz.step) drawWelcome();   // don't redraw on every refresh (keeps ticks/scroll)
+}
+
+function closeWizard() {
+  wiz = null;
+  clearInterval(wizPoll);
+  wizPoll = null;
+  $("#welcome").hidden = true;
+  document.body.classList.remove("wizard");
+  refresh(true);
+}
+
+function wizHeader() {
+  const step = wiz.step;
+  const pill = (n, label, state) => h("span" + (state ? "." + state : ""), h("b", state === "done" ? "✓" : n), label);
+  return [
+    h("h1", step === "done" ? "You're all set" : "Welcome to gamesync"),
+    h("p.lead", "Keep your game saves, achievements and playtime the same on every PC. Two quick steps:"),
+    h("div.steps",
+      pill(1, "Connect a cloud", step === "cloud" ? "now" : "done"),
+      pill(2, "Pick your games", step === "games" ? "now" : step === "done" ? "done" : "")),
+  ];
+}
+
+async function drawWelcome() {
+  const box = $("#welcome");
+  wiz.drawn = wiz.step;
+  let card;
+  if (wiz.step === "cloud") card = await cloudCard();
+  else if (wiz.step === "games") card = gamesCard(overview);
+  else card = doneCard();
+  if (!wiz) return;   // closed while loading
+  box.replaceChildren(...wizHeader(), card);
+}
+
+async function cloudCard() {
+  try { wiz.cloud = await api("/api/cloud"); }
+  catch (e) { return h("div.wz-card", h("div.wz-err", e.message)); }
+  const c = wiz.cloud, st = c.connect || {};
+  const card = h("div.wz-card");
+  if (!c.rclone) {
+    card.append(h("h2", "One thing is missing"),
+      h("div.wz-err", "rclone (the program gamesync uses to talk to the cloud) isn't installed. Run the gamesync installer again; it installs it for you."));
+    return card;
+  }
+  if (st.status === "waiting") {
+    const cancel = h("button.btn.small", { type: "button" }, "Cancel");
+    cancel.addEventListener("click", () => run(cancel, async () => { await api("/api/cloud/cancel", {}); redrawCloud(); }));
+    card.append(h("h2", st.signed_in ? "Signed in!" : `Sign in to ${st.label}`),
+      h("div.wz-wait", h("span.spin"),
+        st.signed_in ? h("div.grow", `Finishing the connection to ${st.label}… this takes a few seconds.`) :
+        h("div.grow",
+          h("div", `A browser tab opened for you to sign in to ${st.label}. Sign in, allow access, then come back here.`),
+          st.url ? h("div", { style: "margin-top:6px" }, "No tab? ",
+            h("a", { href: st.url, target: "_blank", rel: "noopener" }, "Open the sign-in page")) : null)),
+      h("div.wz-row", h("span.grow.wz-note", "This page moves on by itself when you're done."), cancel));
+    startCloudPoll();
+    return card;
+  }
+  card.append(h("h2", "Where should gamesync keep your saves?"),
+    h("p", "Pick a cloud you already have. A browser tab opens so you can sign in. Your saves go into a folder called GameSync there; they're small, so the free space is plenty."));
+  if (st.status === "error") card.append(h("div.wz-err", `That didn't work: ${st.error}`));
+  const subs = { drive: "Sign in with Google", onedrive: "Sign in with Microsoft", dropbox: "Sign in with Dropbox" };
+  card.append(h("div.clouds", ...c.clouds.map((cl) => {
+    const b = h("button.cloud", { type: "button" }, h("b", cl.label), h("span", subs[cl.id] || "Sign in"),
+      cl.id === "drive" ? h("span.tag", "Recommended") : null);
+    b.addEventListener("click", () => run(b, async () => {
+      wiz.cloud.connect = await api("/api/cloud/connect", { cloud: cl.id });
+      redrawCloud();
+    }));
+    return b;
+  })));
+  if (c.remotes.length) {
+    card.append(h("p", { style: "margin-top:4px" }, "Or use a cloud that's already connected on this PC:"),
+      h("div.pick", ...c.remotes.map((r) => {
+        const use = h("button.btn.small", { type: "button" }, "Use this");
+        use.addEventListener("click", () => run(use, async () => {
+          const res = await api("/api/cloud/use", { remote: r.name });
+          toast(res.message);
+          await refresh(true);
+        }));
+        return h("label", h("span.name", `${r.name}`, h("span.muted", { style: "font-weight:400" }, ` · ${r.label}`)), use);
+      })));
+  }
+  return card;
+}
+
+function redrawCloud() { if (wiz && wiz.step === "cloud") drawWelcome(); }
+
+function startCloudPoll() {
+  if (wizPoll) return;
+  wizPoll = setInterval(async () => {
+    if (!wiz || wiz.step !== "cloud") { clearInterval(wizPoll); wizPoll = null; return; }
+    let c;
+    try { c = await api("/api/cloud"); } catch { return; }
+    const before = wiz.cloud?.connect || {}, now = c.connect || {};
+    if (now.status === "waiting" && now.url === before.url && !!now.signed_in === !!before.signed_in) return;
+    clearInterval(wizPoll); wizPoll = null;
+    if (now.status === "done") { toast(`${now.label} connected`); await refresh(true); }
+    else redrawCloud();
+  }, 1000);
+}
+
+function gamesCard(o) {
+  const card = h("div.wz-card");
+  const synced = o.games.filter((g) => g.configured);
+  const choices = [...o.games.filter((g) => !g.configured && g.installed), ...o.others];
+  card.append(h("h2", "Pick the games to sync"),
+    h("p", "gamesync adds itself to each game's Launch Options in Steam. Then it brings your latest saves right before the game starts, and uploads them right after it closes."));
+  if (!choices.length && !synced.length) {
+    card.append(h("div.empty", "No installed Steam games found. Install a game in Steam, then come back."));
+    return card;
+  }
+  const list = h("div.pick");
+  const btn = h("button.btn.primary", { type: "button" });
+  const update = () => {
+    const n = wiz.picked.size;
+    btn.disabled = !n;
+    btn.textContent = !n ? "Pick at least one game" :
+      (overview.steam_running ? `Close Steam and set up ${plural(n, "game")}` : `Set up ${plural(n, "game")}`);
+  };
+  for (const g of synced) {
+    const src = art(g.app, "header", g.art);
+    list.append(h("label", { style: "cursor:default" }, h("input", { type: "checkbox", checked: true, disabled: true }),
+      h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
+      h("span.name", { title: g.name }, g.name), h("span.note", "Already synced")));
+  }
+  const boxes = [];
+  for (const g of choices) {
+    const src = art(g.app, "header", g.art);
+    const cb = h("input", { type: "checkbox", checked: wiz.picked.has(g.app) });
+    cb.addEventListener("change", () => { cb.checked ? wiz.picked.add(g.app) : wiz.picked.delete(g.app); update(); });
+    boxes.push([cb, g.app]);
+    list.append(h("label", cb, h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
+      h("span.name", { title: g.name }, g.name)));
+  }
+  const all = h("button.linkish", { type: "button" }, "Select all");
+  all.addEventListener("click", () => { boxes.forEach(([cb, app]) => { cb.checked = true; wiz.picked.add(app); }); update(); });
+  const skip = h("button.linkish", { type: "button" }, "Skip for now");
+  skip.addEventListener("click", () => run(skip, async () => { await api("/api/welcome/skip", {}); closeWizard(); }));
+  btn.addEventListener("click", async () => {
+    const r = await run(btn, () => api("/api/setup-games", { apps: [...wiz.picked], restart_steam: true }));
+    if (r) { wiz.step = "done"; wiz.result = r.message; drawWelcome(); }
+  });
+  update();
+  if (!choices.length) {   // everything installed is already synced: nothing to pick
+    const finish = h("button.btn.primary", { type: "button" }, "Finish");
+    finish.addEventListener("click", () => run(finish, async () => { await api("/api/welcome/skip", {}); closeWizard(); }));
+    card.append(list, h("div.wz-note", "All your installed games are already synced."),
+      h("div.wz-row", h("span.grow"), finish));
+    return card;
+  }
+  card.append(h("div.wz-row", h("span.grow.muted", plural(choices.length, "game") + " to pick from"), all), list);
+  if (overview.steam_running) {
+    card.append(h("div.wz-note", "Steam needs to be closed to change Launch Options. It closes for a moment and opens again by itself."));
+  }
+  card.append(h("div.wz-row", skip, h("span.grow"), btn));
+  return card;
+}
+
+function doneCard() {
+  const go = h("button.btn.primary", { type: "button" }, "Go to the dashboard");
+  go.addEventListener("click", closeWizard);
+  return h("div.wz-card.wz-done",
+    h("h2", "Done!"),
+    h("p", { style: "white-space:pre-line" }, wiz.result),
+    h("ul",
+      h("li", h("b", "Play as usual. "), "gamesync brings your latest saves before a game starts and uploads them when it closes."),
+      h("li", h("b", "On your other PC: "), "install gamesync, sign in to the same cloud account and pick the same games."),
+      h("li", h("b", "Something wrong? "), "The dashboard shows what's going on and keeps backups of your saves.")),
+    h("div.wz-row", h("span.grow"), go));
 }
 
 // ---------- rendering: detail

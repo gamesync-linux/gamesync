@@ -51,61 +51,65 @@ What is stored in the cloud, per game:
 
 ## Install
 
-You need **Python 3.9+**, **rclone**, and Steam on Linux.
-
-### 1. Set up rclone (once per PC)
+Open a terminal and paste:
 
 ```bash
-rclone config          # add a remote, e.g. named "gdrive" for Google Drive
-rclone lsd gdrive:     # check it works
+curl -fsSL https://raw.githubusercontent.com/marcelosub1993/gamesync/main/get.sh | bash
 ```
 
-> **Google Drive tip:** rclone's built-in Google client ID is shared by everyone, is slow
-> (rate-limited) and is being retired. Create your own (5 minutes, free):
-> <https://rclone.org/drive/#making-your-own-client-id>, then `rclone config` → edit the remote.
+That's it. The installer:
 
-### 2. Install gamesync
+1. **Works out which Linux you have** — Debian, Ubuntu, Mint, Pop!_OS (apt), Fedora,
+   Nobara (dnf), Arch, CachyOS, Omarchy, EndeavourOS, Manjaro (pacman), openSUSE (zypper).
+2. **Installs what's missing** (Python 3, [rclone](https://rclone.org)) with your package
+   manager. It shows the exact command and asks once before using your password.
+   On read-only systems (SteamOS / Steam Deck, Bazzite, Silverblue) or when your system's
+   rclone is too old, it downloads the official rclone into gamesync's own folder instead,
+   checked against rclone's published checksums. No password needed there.
+3. **Downloads gamesync** to `~/.local/share/gamesync/app`, adds the `gamesync` command,
+   the **gamesync** and **Steam (gamesync)** entries in your app menu, and the background
+   service (dashboard + fast sync).
+4. **Opens the welcome page** in your browser:
+   - **Connect a cloud** — Google Drive (recommended), OneDrive or Dropbox. A browser tab
+     opens to sign in; that's all. With Google Drive, gamesync can only see the files it
+     makes itself (a `GameSync` folder).
+   - **Pick your games** — tick them and press **Set up**. gamesync adds itself to each
+     game's Launch Options. Steam has to be closed for that, so the page closes Steam for a
+     moment and opens it again by itself. On a second PC this also brings your playtime and
+     achievements from the cloud.
+
+To update, run the same command again. Your settings are kept.
+
+Prefer to read it first? [get.sh](get.sh) is short and commented. Options:
+`GAMESYNC_REF=v0.5.0` (a specific version), `GAMESYNC_NO_PACKAGES=1` (never use the
+package manager), `GAMESYNC_NO_SERVICE=1`, `GAMESYNC_NO_OPEN=1`.
+
+**Not supported yet:** the Flatpak version of Steam (it can't run programs outside the
+Flatpak). Use your system's Steam package.
+
+### On your other PC
+
+Run the same command, connect **the same cloud account**, and pick the same games. Your
+playtime and achievements come over while Steam is closed for the setup, and your saves
+the first time you press Play.
+
+### Manual install (developers)
 
 ```bash
 git clone https://github.com/marcelosub1993/gamesync.git
 cd gamesync
-./install.sh
+./install.sh                    # links ~/.local/bin/gamesync to this folder: git pull = update
+./install.sh --remote gdrive:GameSync   # use an rclone remote you already set up
 ```
 
-The installer:
-- links `~/.local/bin/gamesync` to the repo (so `git pull` updates it; use `--copy` to copy instead),
-- asks which cloud folder to use (default `gdrive:GameSync`) and writes `~/.config/gamesync/config.json`,
-- adds **Steam (gamesync)** and the **gamesync** dashboard to your app launcher,
-- starts the background service (`gamesync.service`, systemd user unit) that runs the
-  dashboard and keeps rclone connected for fast syncing (`--no-service` to skip),
-- runs `gamesync doctor` to check everything.
+Then open the dashboard (`gamesync ui`) to pick games, or set a game's Launch Options by
+hand: `gamesync run %command%` (keep anything you already had around it, e.g.
+`MANGOHUD=1 gamesync run %command% --some-flag`), and upload the first time with
+`gamesync push <APPID>`.
 
-To update: `git pull`, then `./install.sh` again (it restarts the service).
-
-### 3. Set up a game
-
-1. In Steam: right-click the game → **Properties** → **Launch Options**:
-   ```
-   gamesync run %command%
-   ```
-   Keep what you already had around it, for example:
-   ```
-   PROTON_ENABLE_HDR=1 MANGOHUD=1 gamesync run %command% --some-flag
-   ```
-2. On the PC that has your progress, upload it the first time:
-   ```bash
-   gamesync push <APPID>        # APPID: the number in the game's store URL
-   ```
-3. From now on, start Steam with **Steam (gamesync)** (or `gamesync steam` in a terminal).
-
-### 4. On your other PC
-
-Install rclone (same remote name) and gamesync the same way, install the game, set the
-same Launch Options, and start Steam with **Steam (gamesync)**. Your playtime and
-achievements are restored before Steam opens, and your saves when you press Play.
-
-Already had Steam open? Run `gamesync pull <APPID>` with Steam closed, or just restart
-Steam through **Steam (gamesync)**.
+> **Google Drive tip:** rclone's built-in Google client ID is shared by everyone and can be
+> slow (rate-limited). If syncing gets slow, create your own (5 minutes, free):
+> <https://rclone.org/drive/#making-your-own-client-id>, then `rclone config` → edit the remote.
 
 ## Dashboard
 
@@ -202,7 +206,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 
 | Key | Meaning |
 |---|---|
-| `remote` | rclone folder where everything is stored |
+| `remote` | rclone folder where everything is stored (set by the welcome page; an absolute folder like a NAS or Syncthing folder also works) |
 | `steam_command` | how `gamesync steam` starts Steam |
 | `keep_backups` | cloud backups kept per game |
 | `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
@@ -210,6 +214,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `ui_port` | (optional) dashboard port, default `47816` |
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
+| `setup_done` | `false` shows the welcome page again |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`
 (don't use the service's fast engine).

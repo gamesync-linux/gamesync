@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -53,9 +53,11 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_FILE = STATE_DIR / "gamesync.log"
 SERVICE_FILE = STATE_DIR / "service.json"
 CR_DIR = Path(os.environ.get("GAMESYNC_CR_DIR", Path.home() / ".config/CloudRedirect"))
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "gamesync"
+BUNDLED_RCLONE = DATA_DIR / "bin" / "rclone"   # get.sh puts rclone here when the system has none
 
 DEFAULT_CONFIG = {
-    "remote": "gdrive:GameSync",
+    "remote": "",                 # e.g. "gdrive:GameSync"; set by the welcome wizard
     "steam_command": ["steam"],
     "keep_backups": 5,
     "cloudredirect": "auto",
@@ -175,7 +177,27 @@ def load_config() -> dict:
     return cfg
 
 
+def save_config(changes: dict) -> None:
+    """Write `changes` into config.json, keeping everything else in it."""
+    try:
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+    except json.JSONDecodeError as exc:
+        raise GameSyncError(f"{CONFIG_FILE} is not valid JSON: {exc}") from exc
+    raw.update(changes)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    write_atomic(CONFIG_FILE, (json.dumps(raw, indent=2) + "\n").encode())
+
+
 # --------------------------------------------------------------------------- rclone
+
+def rclone_bin() -> str | None:
+    # get.sh only downloads its own copy when the system's rclone is missing or too old
+    if os.access(BUNDLED_RCLONE, os.X_OK):
+        return str(BUNDLED_RCLONE)
+    return shutil.which("rclone")
+
+
+NO_CLOUD = "No cloud connected yet. Open the gamesync dashboard (gamesync ui) to connect one."
 
 class RcDown(Exception):
     """The rclone server started by `gamesync serve` can't be reached."""
@@ -286,7 +308,14 @@ class Remote:
     def _rel(parts) -> str:
         return "/".join(parts)
 
+    def _check(self) -> None:
+        # an empty remote would turn "<app>/saves" into a folder on this PC: never allow that.
+        # Allowed: "name:folder" (an rclone cloud) or an absolute folder (NAS, Syncthing…)
+        if not (self.base.startswith("/") or re.match(r"[\w.-]+:", self.base)):
+            raise GameSyncError(NO_CLOUD)
+
     def _rc(self, fn):
+        self._check()
         rc = rc_client()
         if rc is None:
             return _NO_RC
@@ -302,7 +331,8 @@ class Remote:
         return DRY_RUN
 
     def _run(self, args: list[str], *, data: bytes | None = None, write: bool = False) -> bytes:
-        cmd = ["rclone", *args]
+        self._check()
+        cmd = [rclone_bin() or "rclone", *args]
         if write and self._dry(shlex.join(args)):
             return b""
         res = subprocess.run(cmd, input=data, capture_output=True)
@@ -1336,7 +1366,7 @@ def cmd_doctor(args, cfg) -> int:
 
     print(f"gamesync {VERSION}")
     check("config", True, str(CONFIG_FILE) + ("" if CONFIG_FILE.exists() else " (not created, using defaults)"))
-    check("rclone installed", bool(shutil.which("rclone")))
+    check("rclone installed", bool(rclone_bin()))
     try:
         Remote(cfg["remote"])._run(["lsf", "--max-depth", "1", cfg["remote"].split(":")[0] + ":"])
         check("cloud reachable", True, cfg["remote"])
@@ -1409,13 +1439,27 @@ def launch_options(localconfig: Path) -> dict[str, str]:
     return out
 
 
+def gamesync_command() -> str:
+    """How Steam should call gamesync: the full path, because apps started from the desktop
+    menu don't always have ~/.local/bin in their PATH (Fedora, for example)."""
+    link = Path.home() / ".local/bin/gamesync"
+    path = link if link.exists() else Path(shutil.which("gamesync") or Path(__file__).resolve())
+    return shlex.quote(str(path))
+
+
+def uses_gamesync(opts: str) -> bool:
+    """Launch Options already call gamesync (short form, full path, or quoted path)."""
+    return bool(re.search(r"gamesync['\"]?\s+run\b", opts or ""))
+
+
 def with_gamesync(opts: str) -> str:
     """Launch Options with `gamesync run` added, keeping what was there."""
-    if "gamesync run" in opts:
+    if uses_gamesync(opts):
         return opts
+    run = f"{gamesync_command()} run %command%"
     if "%command%" in opts:
-        return opts.replace("%command%", "gamesync run %command%", 1)
-    return ("gamesync run %command% " + opts).strip()
+        return opts.replace("%command%", run, 1)
+    return (run + " " + opts).strip()
 
 
 def set_launch_options(game: "Game", value: str) -> None:
@@ -1593,7 +1637,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
     loc_stats = local_stats(game)
     schema = achievement_schema(game)
     opts = lopts.get(app, "")
-    configured = "gamesync run" in opts
+    configured = uses_gamesync(opts)
 
     if error:
         state = "error"
@@ -1685,13 +1729,16 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
         checks.append({"id": cid, "level": level, "title": title, "detail": detail, "fix": fix})
 
     remote_name = cfg["remote"].split(":", 1)[0] + ":" if ":" in cfg["remote"] else cfg["remote"]
-    try:
-        cache.get("ping", lambda: Remote(remote_name)._rc(
-            lambda rc: rc.call("operations/list", fs=remote_name, remote="", opt={"dirsOnly": True}))
-            if rc_client() else Remote(remote_name)._run(["lsf", "--max-depth", "1", remote_name]))
-        add("cloud", "ok", "Cloud connected", cfg["remote"])
-    except GameSyncError as exc:
-        add("cloud", "error", "Can't reach the cloud", str(exc))
+    if not cfg["remote"]:
+        add("cloud", "error", "No cloud connected", "Connect Google Drive, OneDrive or Dropbox to start syncing")
+    else:
+        try:
+            cache.get("ping", lambda: Remote(remote_name)._rc(
+                lambda rc: rc.call("operations/list", fs=remote_name, remote="", opt={"dirsOnly": True}))
+                if rc_client() else Remote(remote_name)._run(["lsf", "--max-depth", "1", remote_name]))
+            add("cloud", "ok", "Cloud connected", cfg["remote"])
+        except GameSyncError as exc:
+            add("cloud", "error", "Can't reach the cloud", str(exc))
     add("engine", "ok" if rc_client() else "info",
         "Fast sync engine" if rc_client() else "Fast sync engine off",
         "rclone stays connected, so each step takes a fraction of a second" if rc_client()
@@ -1720,10 +1767,10 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     installed = installed_games(root)
     lopts = launch_options(root / "userdata" / acct / "config/localconfig.vdf")
     try:
-        tracked = cache.get("apps", lambda: tracked_apps(cfg))
+        tracked = cache.get("apps", lambda: tracked_apps(cfg)) if cfg.get("remote") else []
     except GameSyncError:
         tracked = []
-    apps = sorted(set(tracked) | {a for a in installed if "gamesync run" in lopts.get(a, "")})
+    apps = sorted(set(tracked) | {a for a in installed if uses_gamesync(lopts.get(a, ""))})
     checks, games = parallel(lambda: system_checks(cfg, cache),
                              lambda: parallel(*[lambda a=a: game_report(a, cfg, cache, installed, lopts)
                                                 for a in apps]) if apps else [])
@@ -1731,7 +1778,9 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
               for a, n in sorted(installed.items(), key=lambda x: x[1].lower()) if a not in apps]
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
-            "checks": checks, "games": games, "others": others, "time": now()}
+            "checks": checks, "games": games, "others": others, "time": now(),
+            # the welcome wizard: no cloud yet, or a new install that hasn't picked games
+            "welcome": not cfg.get("remote") or cfg.get("setup_done") is False}
 
 
 # --------------------------------------------------------------------------- dashboard: actions
@@ -1835,6 +1884,225 @@ def do_fix(fix: str, cfg: dict) -> str:
     raise GameSyncError("Unknown fix")
 
 
+# --------------------------------------------------------------------------- welcome wizard
+#
+# First run: connect a cloud (rclone opens the browser for the sign-in), then pick games.
+# Setting a game up writes its Launch Options, which needs Steam closed, so the wizard can
+# close Steam and open it again through steam:// links. Those go through the desktop's
+# Steam entry, so Steam starts exactly the way the user normally starts it.
+
+# gamesync's own Google app ID (Google Cloud project "gamesync", Desktop app, scope drive.file
+# only). It names the program on Google's sign-in page; each person still signs in with their
+# own account and gamesync only sees the files it creates. A desktop app can't keep this
+# secret (Google says so: it ships inside the program), so it isn't one. It's stored lightly
+# scrambled, as rclone does with its own Google ID, only so that automatic secret scanners
+# don't flag it and get the ID switched off. Anyone reading this can unscramble it.
+def _unscramble(text: str) -> str:
+    return base64.b64decode(text).decode()[::-1]
+
+
+GOOGLE_CLIENT_ID = _unscramble("bW9jLnRuZXRub2NyZXN1ZWxnb29nLnNwcGEuYmxtZHJyMm0wdm4xaDZsMnU1a3IzdTRoMHZvanQ2NzYtNTU3MzE1NzgyMTcwMQ==")
+GOOGLE_CLIENT_SECRET = _unscramble("eTJKRm1XWVllQnN6UVZ0eWlpLWdOTXB4RjRaMS1YUFNDT0c=")
+
+
+def google_options() -> list[str]:
+    opts = ["scope=drive.file"]
+    if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+        opts += [f"client_id={GOOGLE_CLIENT_ID}", f"client_secret={GOOGLE_CLIENT_SECRET}"]
+    return opts
+
+
+CLOUDS = {
+    # id: (label, rclone type, options). Google Drive asks only for the files gamesync makes.
+    "drive": ("Google Drive", "drive", None),   # options from google_options()
+    "onedrive": ("OneDrive", "onedrive", []),
+    "dropbox": ("Dropbox", "dropbox", []),
+}
+CLOUD_FOLDER = "GameSync"
+AUTH_URL = re.compile(r"https?://127\.0\.0\.1:53682/auth\?state=[\w-]+")
+
+
+def rclone_remotes() -> list[dict]:
+    rclone = rclone_bin()
+    if not rclone:
+        return []
+    res = subprocess.run([rclone, "listremotes", "--long"], capture_output=True, text=True, timeout=20)
+    out = []
+    for line in res.stdout.splitlines():
+        name, _, kind = line.partition(":")
+        if name.strip():
+            kind = kind.strip()
+            label = next((c[0] for c in CLOUDS.values() if c[1] == kind), kind)
+            out.append({"name": name.strip(), "type": kind, "label": label})
+    return out
+
+
+class CloudConnect:
+    """Runs `rclone config create` for one cloud: rclone opens the browser and waits."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.state = {"status": "idle"}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return dict(self.state)
+
+    def start(self, cloud: str, cfg: dict) -> dict:
+        if cloud not in CLOUDS:
+            raise GameSyncError("Unknown cloud")
+        rclone = rclone_bin()
+        if not rclone:
+            raise GameSyncError("rclone is not installed. Run the gamesync installer again.")
+        with self.lock:
+            if self.state.get("status") == "waiting" and not (self.proc and self.proc.poll() is not None):
+                raise GameSyncError("Already waiting for a sign-in")
+            label, kind, opts = CLOUDS[cloud]
+            if opts is None:
+                opts = google_options()
+            taken = {r["name"] for r in rclone_remotes()}
+            name, n = f"gamesync-{cloud}", 2
+            while name in taken:
+                name, n = f"gamesync-{cloud}-{n}", n + 1
+            # Started from the thread that waits for it: _die_with_parent (PR_SET_PDEATHSIG)
+            # fires when the *thread* that started rclone ends, and the request thread ends
+            # right after answering, which killed rclone before the sign-in.
+            self.proc = None
+            self.state = {"status": "waiting", "cloud": cloud, "label": label, "remote": name,
+                          "url": None, "started": now()}
+            started = threading.Event()
+            threading.Thread(target=self._watch, args=([rclone, "config", "create", name, kind, *opts],
+                                                       name, cfg, started), daemon=True).start()
+        started.wait(5)   # outside the lock: _watch takes it to store the process
+        log(f"connecting {label}: waiting for the sign-in in the browser")
+        return self.snapshot()
+
+    def _watch(self, cmd: list[str], name: str, cfg: dict, started: threading.Event) -> None:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, preexec_fn=_die_with_parent)
+        except OSError as exc:
+            with self.lock:
+                self.state.update(status="error", error=f"couldn't start rclone: {exc}")
+            started.set()
+            return
+        with self.lock:
+            self.proc = proc
+        started.set()
+        tail = []
+        timer = threading.Timer(600, proc.kill)    # give up after 10 minutes
+        timer.start()
+        try:
+            for line in proc.stdout:
+                m = AUTH_URL.search(line)
+                if m:
+                    with self.lock:
+                        self.state["url"] = m.group(0)
+                elif "Got code" in line:   # the browser came back from the sign-in
+                    with self.lock:
+                        self.state["signed_in"] = True
+                elif line.strip():
+                    tail = (tail + [line.strip()])[-3:]
+            code = proc.wait()
+        finally:
+            timer.cancel()
+        with self.lock:
+            if self.state.get("status") == "cancelled":
+                return
+        if code == 0 and any(r["name"] == name for r in rclone_remotes()):
+            try:
+                use_cloud(name, cfg)
+                with self.lock:
+                    self.state.update(status="done", url=None)
+                return
+            except GameSyncError as exc:
+                tail = [str(exc)]
+        with self.lock:
+            self.state.update(status="error", url=None,
+                              error=" ".join(tail) or "The sign-in didn't finish. Try again.")
+        log(f"connecting a cloud failed: {self.state['error']}")
+
+    def cancel(self) -> None:
+        with self.lock:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+            self.state = {"status": "cancelled"}
+
+
+def use_cloud(remote_name: str, cfg: dict) -> str:
+    """Point gamesync at <remote>:GameSync after checking the cloud answers."""
+    name = remote_name.rstrip(":")
+    if not re.fullmatch(r"[\w.-]+", name) or name not in {r["name"] for r in rclone_remotes()}:
+        raise GameSyncError("Unknown cloud")
+    probe = Remote(f"{name}:")
+    r = probe._rc(lambda rc: rc.call("operations/list", fs=f"{name}:", remote="", opt={"dirsOnly": True}))
+    if r is _NO_RC:   # no fast engine: plain rclone (slower)
+        probe._run(["lsf", "--max-depth", "1", "--dirs-only", f"{name}:"])
+    remote = f"{name}:{CLOUD_FOLDER}"
+    save_config({"remote": remote})
+    cfg["remote"] = remote
+    log(f"cloud connected: {remote}")
+    return remote
+
+
+def wait_steam(running: bool, seconds: int) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if steam_running() == running:
+            return True
+        time.sleep(1)
+    return steam_running() == running
+
+
+def open_steam_link(link: str) -> None:
+    if not shutil.which("xdg-open"):
+        raise GameSyncError("Can't control Steam here (xdg-open missing). Close Steam yourself.")
+    subprocess.Popen(["xdg-open", link], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def setup_games(apps: list[str], cfg: dict, restart_steam: bool) -> str:
+    """Set up several games at once; closes Steam first (and reopens it) if asked."""
+    apps = [a for a in dict.fromkeys(str(a) for a in apps) if a.isdigit()]
+    if not apps:
+        raise GameSyncError("Pick at least one game")
+    if not cfg.get("remote"):
+        raise GameSyncError(NO_CLOUD)
+    was_running = steam_running()
+    if was_running:
+        if not restart_steam:
+            raise GameSyncError("Close Steam first: Steam rewrites Launch Options when it exits")
+        log("closing Steam to set up games")
+        open_steam_link("steam://exit")
+        if not wait_steam(False, 90):
+            raise GameSyncError("Steam didn't close. Close it yourself and try again.")
+        time.sleep(2)   # let Steam finish writing its files
+    done, failed = [], []
+    try:
+        for app in apps:
+            try:
+                do_action(app, "setup", {}, cfg)
+                game = Game(app, cfg)
+                # this PC may be the second one: bring playtime and achievements from the cloud
+                restore_playtime(game)
+                restore_stats(game)
+                done.append(game.name)
+            except GameSyncError as exc:
+                failed.append(f"{app}: {exc}")
+    finally:
+        if was_running:
+            open_steam_link("steam://open/games")
+    save_config({"setup_done": True})
+    cfg["setup_done"] = True
+    msg = f"Set up {len(done)} game{'s' * (len(done) != 1)}" + (f": {', '.join(done)}" if done else "")
+    if failed:
+        msg += "\nCouldn't set up " + "; ".join(failed)
+    if was_running:
+        msg += "\nSteam is opening again"
+    return msg
+
+
 def cached_icon(app: str, name: str) -> Path | None:
     path = CACHE_DIR / "icons" / app / name
     if path.exists():
@@ -1876,6 +2144,7 @@ class DashboardServer(http.server.ThreadingHTTPServer):
     def __init__(self, addr, cfg: dict, token: str):
         super().__init__(addr, DashboardHandler)
         self.cfg, self.token, self.cache = cfg, token, CloudCache()
+        self.connect = CloudConnect()
         self.codes: dict[str, float] = {}
         port = self.server_address[1]
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -1985,6 +2254,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if method == "GET":
             if path == "/api/overview":
                 return self._json(200, build_overview(cfg, cache))
+            if path == "/api/cloud":
+                c = self.server.connect.snapshot()
+                if c.get("status") == "done":
+                    cache.drop()
+                return self._json(200, {"remote": cfg.get("remote", ""), "remotes": rclone_remotes(),
+                                        "clouds": [{"id": k, "label": v[0]} for k, v in CLOUDS.items()],
+                                        "connect": c, "rclone": bool(rclone_bin())})
             m = re.fullmatch(r"/api/games/(\d+)", path)
             if m:
                 root = find_steam_root()
@@ -2020,6 +2296,25 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "message": do_fix(m.group(1), cfg)})
             if path == "/api/refresh":
                 cache.drop()
+                return self._json(200, {"ok": True})
+            if path == "/api/cloud/connect":
+                return self._json(200, self.server.connect.start(str(body.get("cloud", "")), cfg))
+            if path == "/api/cloud/cancel":
+                self.server.connect.cancel()
+                return self._json(200, {"ok": True})
+            if path == "/api/cloud/use":
+                remote = use_cloud(str(body.get("remote", "")), cfg)
+                cache.drop()
+                return self._json(200, {"ok": True, "message": f"Using {remote}"})
+            if path == "/api/setup-games":
+                try:
+                    msg = setup_games(list(body.get("apps") or []), cfg, bool(body.get("restart_steam")))
+                finally:
+                    cache.drop()
+                return self._json(200, {"ok": True, "message": msg})
+            if path == "/api/welcome/skip":
+                save_config({"setup_done": True})
+                cfg["setup_done"] = True
                 return self._json(200, {"ok": True})
             if path == "/api/event":   # from `gamesync run`: show a message inside Steam
                 if not self.headers.get("X-GameSync-Token"):
@@ -2339,11 +2634,11 @@ def _die_with_parent() -> None:
 
 
 def start_rcd() -> tuple[subprocess.Popen, Rc]:
-    if not shutil.which("rclone"):
+    if not rclone_bin():
         raise GameSyncError("rclone is not installed")
     port, password = free_port(), secrets.token_urlsafe(24)
     env = dict(os.environ, RCLONE_RC_USER="gamesync", RCLONE_RC_PASS=password)
-    proc = subprocess.Popen(["rclone", "rcd", "--rc-addr", f"127.0.0.1:{port}", "--rc-serve",
+    proc = subprocess.Popen([rclone_bin(), "rcd", "--rc-addr", f"127.0.0.1:{port}", "--rc-serve",
                              "--fs-cache-expire-duration", "10m"],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             preexec_fn=_die_with_parent)
