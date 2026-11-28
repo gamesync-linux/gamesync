@@ -9,6 +9,10 @@ brings them back on your other PC.
 - ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC.
 - 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
 
+![gamesync dashboard: download newer saves from another PC, restore a backup, see achievements, set up a new game](docs/demo.gif)
+
+<sub>Demo with made-up games. Rebuild it with the scripts in [`demo/`](demo/).</sub>
+
 ## Install
 
 **1. Open a terminal and paste this line:**
