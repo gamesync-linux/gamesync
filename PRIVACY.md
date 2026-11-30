@@ -28,6 +28,12 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   Like any website, those services see your IP address. Answers are kept on your computer
   for 3 days, and nothing is asked while a game is running. Turn it off with **Turn off**
   under the scores in the dashboard, or `"game_info": false` in `~/.config/gamesync/config.json`.
+- **Save finder** (optional, on by default): once a week the background service downloads
+  [Ludusavi's list](https://github.com/mtkennerly/ludusavi-manifest) of where games keep
+  their saves, from GitHub (`raw.githubusercontent.com`). It is the same file for everyone;
+  nothing about you or your games is sent, and GitHub sees your IP address. Folders it finds
+  are synced only after you choose them. Turn it off with **Turn off** under the list in a
+  game's details, or `"save_finder": false` in `~/.config/gamesync/config.json`.
 - **Update check** (optional, on by default): once a day the background service downloads the
   first few kilobytes of gamesync from GitHub (`raw.githubusercontent.com`) to see if there is
   a newer version. Nothing about you or your games is sent; GitHub sees your IP address.

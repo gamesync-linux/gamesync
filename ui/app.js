@@ -814,6 +814,84 @@ function shotImg(g, name) {
   return src ? h("img", { src, alt: "", loading: "lazy", style: "filter:grayscale(.5) brightness(.7)" }) : null;
 }
 
+// ---------- other save folders (Ludusavi's list): shown, synced only after "Sync these too"
+async function setSaveFinder(on, app) {
+  const r = await run(null, () => api("/api/settings/save-finder", { on }));
+  if (r) toast(r.message);
+  if (app) openDetail(app, true);
+}
+
+function extraSaves(g) {
+  const x = g.extra_saves;
+  if (!x) return null;
+  const head = h("div.sub-head", "Other save folders");
+  if (!x.enabled) {
+    const on = h("button.linkish", { type: "button" }, "Turn on the save finder");
+    on.addEventListener("click", () => setSaveFinder(true, g.app));
+    return x.synced.length ? h("div.extra", head, h("div.muted", "The save finder is off. ", on)) : null;
+  }
+  if (!x.ready) {
+    return h("div.extra", head, h("div.muted", "Looking up where this game keeps its saves…"));
+  }
+  if (!x.found.length && !x.registry) return null;
+  const syncedNow = new Set(x.synced);
+  const rows = [];
+  const picks = [];
+  for (const f of x.found) {
+    const size = f.missing ? "not on this PC yet · comes with the next download"
+      : `${plural(f.files, "file")} · ${bytes(f.bytes)}`;
+    const box = h("input", { type: "checkbox", disabled: !f.ok, "aria-label": f.label });
+    box.checked = f.ok && (syncedNow.size ? syncedNow.has(f.key) : true);
+    if (f.ok) picks.push([f.key, box]);
+    rows.push(h("label.xrow" + (f.ok ? "" : ".off"),
+      box,
+      h("div.xtext", h("code", { title: f.label }, f.label),
+        h("div.xsub", f.ok ? size : f.why)),
+      f.synced ? h("span.badge", "synced") : null));
+  }
+  const kids = [head, h("div.xlist", ...rows)];
+  if (x.registry) {
+    kids.push(h("div.xnote", "This game also keeps something in the Windows registry. gamesync can't sync that part."));
+  }
+  if (picks.length) {
+    const label = syncedNow.size ? "Save changes" : "Sync these too";
+    const btn = h("button.btn.small" + (syncedNow.size ? "" : ".primary"), { type: "button" }, label);
+    const refreshBtn = () => {
+      const keys = picks.filter(([, b]) => b.checked).map(([k]) => k);
+      const same = keys.length === syncedNow.size && keys.every((k) => syncedNow.has(k));
+      btn.disabled = syncedNow.size ? same : !keys.length;
+    };
+    picks.forEach(([, b]) => b.addEventListener("change", refreshBtn));
+    refreshBtn();
+    btn.addEventListener("click", async () => {
+      const keys = picks.filter(([, b]) => b.checked).map(([k]) => k);
+      if (!syncedNow.size && !(await confirmBox("Sync these folders too?",
+        `gamesync will upload ${plural(keys.length, "folder")} now and keep ${keys.length === 1 ? "it" : "them"} in step on all your PCs, `
+        + "with backups like your other saves.", "Sync them"))) return;
+      await act(g.app, "extra", { keys }, btn);
+      openDetail(g.app, true);
+    });
+    const actions = [btn];
+    if (syncedNow.size) {
+      const stop = h("button.linkish", { type: "button" }, "Stop syncing these");
+      stop.addEventListener("click", async () => {
+        if (!(await confirmBox("Stop syncing these folders?",
+          "They stay on this PC and in the cloud. gamesync just stops keeping them in step.", "Stop syncing"))) return;
+        await act(g.app, "extra", { keys: [] }, stop);
+        openDetail(g.app, true);
+      });
+      actions.push(stop);
+    }
+    kids.push(h("div.xactions", ...actions));
+  }
+  const off = h("button.linkish", { type: "button" }, "Turn off");
+  off.addEventListener("click", () => setSaveFinder(false, g.app));
+  kids.push(h("div.rates-foot", "Save locations from ",
+    h("a", { href: "https://github.com/mtkennerly/ludusavi-manifest", target: "_blank", rel: "noopener noreferrer" }, "Ludusavi"),
+    " (PCGamingWiki) · only saves, not settings · ", off));
+  return h("div.extra", ...kids);
+}
+
 function timeline(g) {
   const out = [];
   const s = g.saves;
@@ -841,7 +919,8 @@ function timeline(g) {
       same ? h("div") : restore));
   }
   if (!out.length) out.push(h("div.empty", "No saves in the cloud yet."));
-  const list = [h("div.timeline", ...out)];
+  const extra = extraSaves(g);
+  const list = [...(extra ? [extra] : []), h("div.timeline", ...out)];
   if (g.events.length) {
     list.push(h("div.sub-head", "Activity on this PC"),
       h("div.events", ...g.events.map((e) => h("div.ev", h("time", when(e.time)), h("span", e.text)))));

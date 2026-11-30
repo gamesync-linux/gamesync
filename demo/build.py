@@ -188,6 +188,25 @@ def demo_info(app, g, count, t):
     path.write_text(json.dumps(info))
 
 
+def demo_extra_saves(steam, app, folder):
+    """Starfall Outpost also keeps saves in its Proton folder (found through Ludusavi's list)."""
+    index = DEMO / "cache/gamesync/ludusavi/index.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(index.read_text()) if index.exists() else {}
+    if app == "900110":
+        user = steam / "steamapps/compatdata" / app / "pfx/drive_c/users/steamuser"
+        saves = user / "AppData/Roaming" / folder / "Saves"
+        saves.mkdir(parents=True)
+        for i in range(3):
+            (saves / f"profile{i}.sav").write_bytes(os.urandom(4096 + 1500 * i))
+        (user / "Documents/My Games").mkdir(parents=True)
+        (user / "Documents/My Games/notes.txt").write_text("demo")
+        data[app] = {"name": "Starfall Outpost", "registry": False, "files": {
+            f"<winAppData>/{folder}/Saves": ["windows"], "<winDocuments>/My Games": ["windows"]}}
+    index.write_text(json.dumps(data))
+    (index.parent / "meta.json").write_text(json.dumps({"checked": 4102444800, "games": len(data)}))
+
+
 def demo_history(gs, game, real_now):
     """A believable play history: evening sessions over the last 4 weeks on both PCs."""
     rng = random.Random(f"history-{game.app}")
@@ -239,8 +258,11 @@ def build():
     K = gs
     for g in GAMES:
         app = g["app"]
+        folder = g["name"].replace(" ", "")
         (steam / f"steamapps/appmanifest_{app}.acf").write_text(
-            f'"AppState"\n{{\n\t"appid"\t\t"{app}"\n\t"name"\t\t"{g["name"]}"\n}}\n')
+            f'"AppState"\n{{\n\t"appid"\t\t"{app}"\n\t"name"\t\t"{g["name"]}"\n'
+            f'\t"installdir"\t\t"{folder}"\n}}\n')
+        demo_extra_saves(steam, app, folder)
         art = steam / "appcache/librarycache" / app / hashlib.sha1(app.encode()).hexdigest()
         art.mkdir(parents=True)
         scene(600, 900, g, app).save(art / "library_600x900.jpg", quality=88)

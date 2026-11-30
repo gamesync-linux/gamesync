@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import hmac
 import http.cookies
@@ -44,7 +45,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1061,34 +1062,42 @@ def saves_digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-def pull_saves(game: Game, force: bool = False, meta: dict | None = None) -> bool:
+def pull_saves(game: Game, force: bool = False, meta: dict | None = None,
+               extra: list | None = None) -> bool:
     meta = cloud_meta(game) if meta is None else meta
     rev = int(meta.get("rev", 0))
     seen = int(game.state().get("rev", -1))
     if rev == 0:
         log(f"{game.name}: no saves in the cloud yet")
         return False
-    if rev <= seen and not force and game.saves.exists():
+    if rev <= seen and not force and (game.saves.exists() or not meta.get("steam_saves", True)):
         log(f"{game.name}: saves already up to date (rev {rev})")
         return False
-    backup_local(game.saves, f"{game.app}-saves")
-    game.remote.sync_down(game.saves, *game.r("saves"))
+    extra = cloud_extra(game) if extra is None else extra
+    if meta.get("steam_saves", True):   # False: this game only has other save folders
+        backup_local(game.saves, f"{game.app}-saves")
+        game.remote.sync_down(game.saves, *game.r("saves"))
+    if extra:
+        pull_extra(game, extra)
     game.save_state(rev=rev)
     log(f"{game.name}: downloaded saves (rev {rev}, from {meta.get('host', '?')})")
     return True
 
 
 def push_saves(game: Game, force: bool = False, meta: dict | None = None,
-               backed_up: bool = False) -> bool:
+               backed_up: bool = False, extra: list | None = None) -> bool:
     """Upload saves. `meta`: cloud meta.json read earlier (valid while we hold the lock).
-    `backed_up`: the current cloud saves were already copied to backups/."""
-    if not game.saves.is_dir() or not any(game.saves.rglob("*")):
+    `backed_up`: the current cloud saves were already copied to backups/.
+    `extra`: the other save folders chosen for this game (read from the cloud if None)."""
+    extra = cloud_extra(game) if extra is None else extra
+    steam_saves = game.saves.is_dir() and any(f.is_file() for f in game.saves.rglob("*"))
+    if not steam_saves and not (extra and extra_has_files(game, extra)):
         log(f"{game.name}: no local saves in {game.saves}")
         return False
     meta = cloud_meta(game) if meta is None else meta
     rev = int(meta.get("rev", 0))
     seen = int(game.state().get("rev", 0))
-    digest = saves_digest(game.saves)
+    digest = saves_fingerprint(game, extra)
     if digest == meta.get("digest") and not force:
         game.save_state(rev=max(rev, seen))
         log(f"{game.name}: saves unchanged, nothing to upload")
@@ -1101,9 +1110,14 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
         return False
     if rev and not backed_up:
         backup_cloud_saves(game, rev)
-    game.remote.sync_up(game.saves, *game.r("saves"))
+    if steam_saves:
+        game.remote.sync_up(game.saves, *game.r("saves"))
+    if extra:
+        push_extra(game, extra)
     new = {"rev": rev + 1, "host": socket.gethostname(), "time": now(), "name": game.name,
            "digest": digest}
+    if not steam_saves:
+        new["steam_saves"] = False
     game.remote.write_json(new, *game.r("meta.json"))
     game.save_state(rev=rev + 1)
     log(f"{game.name}: uploaded saves (rev {rev + 1})")
@@ -1116,7 +1130,10 @@ def backup_cloud_saves(game: Game, rev: int) -> None:
     if any(d.endswith(f"-rev{rev}") for d in dirs):
         return
     name = f"{stamp()}-rev{rev}"
-    game.remote.server_copy(game.r("saves"), game.r("backups", name, "saves"))
+    have = set(game.remote.list_dirs(*game.r()))
+    for part in ("saves", "extra"):
+        if part in have:
+            game.remote.server_copy(game.r(part), game.r("backups", name, part))
     keep = int(game.cfg.get("keep_backups", 5))
     dirs = sorted(dirs + [name])
     for old in dirs[:-keep] if keep > 0 else dirs:
@@ -1488,20 +1505,20 @@ def cmd_run(args, cfg) -> int:
 
     game = Game(app, cfg)
     synced = False
-    meta, cld_stats, cld_play, base_play = {}, None, {}, 0
+    meta, cld_stats, cld_play, base_play, extra = {}, None, {}, 0, []
     bg = ThreadPoolExecutor(max_workers=1)   # cloud backup while the game runs
     backup = None
     lock_checked = False
     try:
         # 1. read everything we need at once
-        lock, meta, cld_stats, cld_play = parallel(
+        lock, meta, cld_stats, cld_play, extra = parallel(
             lambda: read_lock(game), lambda: cloud_meta(game),
-            lambda: cloud_stats(game), lambda: cloud_playtime(game))
+            lambda: cloud_stats(game), lambda: cloud_playtime(game), lambda: cloud_extra(game))
         if not lock_is_free(game, lock):
             return 1
         lock_checked = True
         # 2. lock the game and download newer saves at the same time
-        parallel(lambda: write_lock(game), lambda: pull_saves(game, meta=meta))
+        parallel(lambda: write_lock(game), lambda: pull_saves(game, meta=meta, extra=extra))
         synced = True
         local = read_playtime(game.localconfig, app) if game.localconfig.exists() else {"minutes": 0}
         base_play = max(local["minutes"], int(cld_play.get("minutes", 0)))
@@ -1546,7 +1563,8 @@ def cmd_run(args, cfg) -> int:
                 except GameSyncError as exc:
                     log(f"{game.name}: backup during play failed, retrying: {exc}")
             # 4. upload saves, achievements and playtime at the same time
-            uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
+            uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up,
+                                                              extra=extra),
                                       lambda: push_stats(game, cld=cld_stats),
                                       lambda: push_session_playtime(game, base_play, start, end, cld_play))
             follow_playtime(app, played)   # the service uploads Steam's own number when it's saved
@@ -1660,6 +1678,8 @@ def cmd_status(args, cfg) -> int:
         print(f"  saves       : cloud rev {meta.get('rev', 0)} from {meta.get('host', '-')} "
               f"at {human_time(meta.get('time'))}; this PC saw rev {seen if seen is not None else '-'}"
               f"; {nfiles} local files")
+        for e in snap.get("extra") or []:
+            print(f"  also synced : {extra_label(e['key'])}")
         print(f"  achievements: {loc_n} on this PC, {cld_n} in cloud")
         print(f"  playtime    : {lpt['minutes'] / 60:.1f} h on this PC, "
               f"{int(cpt.get('minutes', 0)) / 60:.1f} h in cloud")
@@ -1956,10 +1976,12 @@ class CloudCache:
 
 
 def cloud_snapshot(game: "Game") -> dict:
-    meta, lock, stats, playtime, backups = parallel(
+    meta, lock, stats, playtime, backups, extra = parallel(
         lambda: cloud_meta(game), lambda: read_lock(game), lambda: cloud_stats(game),
-        lambda: cloud_playtime(game), lambda: game.remote.list_dirs(*game.r("backups")))
-    return {"meta": meta, "lock": lock, "stats": stats, "playtime": playtime, "backups": backups}
+        lambda: cloud_playtime(game), lambda: game.remote.list_dirs(*game.r("backups")),
+        lambda: cloud_extra(game))
+    return {"meta": meta, "lock": lock, "stats": stats, "playtime": playtime, "backups": backups,
+            "extra": extra}
 
 
 STATE_TEXT = {
@@ -1981,8 +2003,17 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
     meta, lock = c["meta"], c["lock"]
     me = socket.gethostname()
     name = installed.get(app) or meta.get("name") or game.name
+    extra = c.get("extra") or []
     files = [f for f in game.saves.rglob("*") if f.is_file()] if game.saves.is_dir() else []
-    digest = saves_digest(game.saves) if files else None
+    if extra:
+        roots = extra_roots(game)
+        for e in extra:
+            path = extra_local(roots, e["key"])
+            if path is not None and path.is_file():
+                files.append(path)
+            elif path is not None and path.is_dir():
+                files += [f for f in path.rglob("*") if f.is_file()]
+    digest = saves_fingerprint(game, extra) if files else None
     rev, seen = int(meta.get("rev", 0)), game.state().get("rev")
     in_sync = bool(files) and digest == meta.get("digest")
     lpt = read_playtime(game.localconfig, app)
@@ -2048,6 +2079,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
                                                   info.get("rarity")),
             "info_enabled": cfg.get("game_info") is not False,
             "history": play_history([(app, name, c["playtime"])]),
+            "extra_saves": extra_saves_view(game, cfg, extra) if app in installed else None,
         })
     return report
 
@@ -2248,12 +2280,27 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
             lk = read_lock(game)
             if lk:
                 raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
-            backup_local(game.saves, f"{game.app}-saves")
-            game.remote.sync_down(game.saves, *game.r("backups", b["name"], "saves"))
-            push_saves(game, force=True)
+            have = set(game.remote.list_dirs(*game.r("backups", b["name"])))
+            if "saves" in have:
+                backup_local(game.saves, f"{game.app}-saves")
+                game.remote.sync_down(game.saves, *game.r("backups", b["name"], "saves"))
+            extra = cloud_extra(game)
+            if extra and "extra" in have:
+                pull_extra(game, extra, src=game.r("backups", b["name"], "extra"))
+            push_saves(game, force=True, extra=extra)
             log(f"{game.name}: restored the saves from {human_time(b['time'])}")
 
-        steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore}
+        def extra():
+            keys = [str(k) for k in body.get("keys") or []]
+            lk = read_lock(game)
+            if lk:
+                raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
+            set_extra(game, keys)
+            if keys:   # upload them now, so the other PCs get them
+                push_saves(game, extra=cloud_extra(game))
+
+        steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore,
+                 "extra": extra}
         if action not in steps:
             raise GameSyncError("Unknown action")
         lines = captured(steps[action])
@@ -2681,6 +2728,498 @@ def game_info(app: str, cfg: dict, fetch: bool = True) -> dict:
     return out
 
 
+# --------------------------------------------------------------------------- other save folders
+#
+# Many games keep their saves outside Steam's cloud folder (for Proton games: inside the game's
+# Proton folder, e.g. AppData/Roaming/<Game>). The Ludusavi manifest (compiled from
+# PCGamingWiki) says where, for ~20,000 games. gamesync downloads it once a week, shows what it
+# finds in the game's details, and syncs those folders only after you press "Sync these too".
+# Only "save" files are synced (not settings). In the cloud they live in <app>/extra/<place>/...,
+# where <place> is "winAppData/<Game>/Saves" and the like, so they land in the right spot on a
+# PC with a different Steam folder or user name.
+
+MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
+MANIFEST_EVERY = 7 * 86400
+MANIFEST_RETRY = 6 * 3600
+EXTRA_MAX_FILES = 2000
+EXTRA_MAX_BYTES = 500 * 1024 * 1024
+# places in the cloud -> where they are on this PC (see extra_roots)
+WIN_PLACES = {"winAppData": "AppData/Roaming", "winLocalAppData": "AppData/Local",
+              "winLocalAppDataLow": "AppData/LocalLow", "winDocuments": "Documents"}
+# too broad to sync as a whole (relative to their place)
+BROAD = {"", "My Games", "Saved Games", "Documents", "AppData", "AppData/Roaming", "AppData/Local",
+         "AppData/LocalLow", ".config", ".local", ".local/share", ".cache", ".steam", "Desktop"}
+# never synced, whatever a list says: keys, passwords, browsers, mail, other programs' data
+PRIVATE = {".ssh", ".gnupg", ".pki", ".password-store", ".mozilla", ".thunderbird", ".local",
+           ".config", ".cache", ".steam", ".var", ".wine", ".kube", ".docker", ".aws", ".netrc",
+           ".git", ".bashrc", ".profile", ".zshrc", "Documents", "Downloads", "Desktop", "Pictures",
+           "Music", "Videos", "Work", "snap"}
+_MANIFEST = {"index": None, "mtime": 0.0, "lock": threading.Lock()}
+
+
+def _yaml_scalar(t: str):
+    t = t.strip()
+    if t == "{}":
+        return {}
+    if t == "[]":
+        return []
+    if t.startswith('"'):
+        return json.loads(t)
+    if t.startswith("'"):
+        return t[1:-1].replace("''", "'")
+    if t in ("true", "false"):
+        return t == "true"
+    if re.fullmatch(r"-?\d+", t):
+        return int(t)
+    return t
+
+
+_YAML_KEY = re.compile(r'^("(?:[^"\\]|\\.)*"|[^:"\s][^:]*?):(?: (.*))?$')
+
+
+def parse_manifest_yaml(text: str) -> dict:
+    """Reads the YAML subset the Ludusavi manifest uses: two-space indents, maps, lists
+    and plain or double-quoted scalars. (Python has no YAML reader built in.)"""
+    lines = [ln for ln in text.split("\n")
+             if ln.strip() and ln.strip() != "---" and not ln.lstrip().startswith("#")]
+    pos = 0
+
+    def indent_of(ln: str) -> int:
+        return len(ln) - len(ln.lstrip(" "))
+
+    def block(ind: int):
+        nonlocal pos
+        if lines[pos][ind:].startswith("- "):
+            out = []
+            while pos < len(lines) and indent_of(lines[pos]) == ind and lines[pos][ind:].startswith("- "):
+                rest = lines[pos][ind + 2:]
+                if _YAML_KEY.match(rest):       # "- key: value" starts a map inside the list
+                    lines[pos] = " " * (ind + 2) + rest
+                    out.append(block(ind + 2))
+                else:
+                    out.append(_yaml_scalar(rest))
+                    pos += 1
+            return out
+        out = {}
+        while pos < len(lines) and indent_of(lines[pos]) >= ind:
+            ln = lines[pos]
+            if indent_of(ln) > ind:
+                raise ValueError(f"unexpected indent: {ln[:80]!r}")
+            m = _YAML_KEY.match(ln[ind:])
+            if not m:
+                raise ValueError(f"can't read: {ln[:80]!r}")
+            key = str(_yaml_scalar(m.group(1)) if m.group(1).startswith('"') else m.group(1))
+            pos += 1
+            if m.group(2):
+                out[key] = _yaml_scalar(m.group(2))
+            elif pos < len(lines) and (indent_of(lines[pos]) > ind or
+                                       (indent_of(lines[pos]) == ind and lines[pos][ind:].startswith("- "))):
+                out[key] = block(indent_of(lines[pos]))
+            else:
+                out[key] = None
+        return out
+    return block(0) if lines else {}
+
+
+def _when_ok(entry: dict) -> bool:
+    """A files entry applies to Steam on Windows (Proton) or Linux."""
+    whens = entry.get("when") if isinstance(entry, dict) else None
+    if not whens:
+        return True
+    return any(isinstance(w, dict) and w.get("os") in (None, "windows", "linux")
+               and w.get("store") in (None, "steam") for w in whens)
+
+
+def manifest_index(manifest: dict) -> dict:
+    """{steam app id: {"name", "files": {path: os list}, "registry": bool}}: only what gamesync uses."""
+    out = {}
+    for name, e in manifest.items():
+        if not isinstance(e, dict) or not isinstance(e.get("files"), dict):
+            continue
+        ids = [((e.get("steam") or {}).get("id"))] + list(((e.get("id") or {}).get("steamExtra")) or [])
+        ids = [str(i) for i in ids if isinstance(i, int)]
+        if not ids:
+            continue
+        files = {}
+        for path, f in e["files"].items():
+            f = f if isinstance(f, dict) else {}
+            tags = f.get("tags") or []
+            if tags and "save" not in tags:      # settings only: stays per PC
+                continue
+            if not _when_ok(f):
+                continue
+            oses = sorted({w.get("os") or "any" for w in (f.get("when") or [{}]) if isinstance(w, dict)})
+            files[str(path)] = oses
+        if not files:
+            continue
+        reg = e.get("registry") if isinstance(e.get("registry"), dict) else {}
+        reg_saves = any(not ((r or {}).get("tags") if isinstance(r, dict) else None)
+                        or "save" in ((r or {}).get("tags") or []) for r in reg.values())
+        item = {"name": str(name), "files": files, "registry": reg_saves}
+        for i in ids:
+            out.setdefault(i, item)
+    return out
+
+
+def _manifest_file() -> Path:
+    return CACHE_DIR / "ludusavi" / "index.json"
+
+
+def manifest_refresh(cfg: dict, force: bool = False) -> bool:
+    """Download the Ludusavi manifest if the saved copy is a week old. Returns True if it looked."""
+    if cfg.get("save_finder") is False:
+        return False
+    f = _manifest_file()
+    try:
+        meta = json.loads((f.parent / "meta.json").read_text())
+    except (OSError, ValueError):
+        meta = {}
+    wait = MANIFEST_RETRY if meta.get("failed") else MANIFEST_EVERY
+    if not force and (now() - int(meta.get("checked", 0)) < wait or games_running()):
+        return False
+    headers = {"User-Agent": f"gamesync/{VERSION}"}
+    if meta.get("etag") and f.exists():
+        headers["If-None-Match"] = meta["etag"]
+    try:
+        req = urllib.request.Request(MANIFEST_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            text = r.read(64_000_000).decode("utf-8")
+            etag = r.headers.get("ETag", "")
+        index = manifest_index(parse_manifest_yaml(text))
+        if len(index) < 1000:
+            raise ValueError(f"only {len(index)} games in the manifest")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(f, json.dumps(index, separators=(",", ":")).encode())
+        meta = {"checked": now(), "etag": etag, "games": len(index)}
+        log(f"save finder: list of save folders updated ({len(index)} games)", echo=False)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            meta = {**meta, "checked": now(), "failed": False}
+        else:
+            meta = {**meta, "checked": now(), "failed": True}
+            log(f"save finder: couldn't download the list: {exc}", echo=False)
+    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as exc:
+        meta = {**meta, "checked": now(), "failed": True}
+        log(f"save finder: couldn't download the list: {exc}", echo=False)
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(f.parent / "meta.json", json.dumps(meta).encode())
+    except OSError:
+        pass
+    return True
+
+
+def manifest_entry(app: str) -> dict | None:
+    f = _manifest_file()
+    with _MANIFEST["lock"]:
+        try:
+            mtime = f.stat().st_mtime
+        except OSError:
+            return None
+        if _MANIFEST["index"] is None or mtime != _MANIFEST["mtime"]:
+            try:
+                _MANIFEST["index"] = json.loads(f.read_text())
+                _MANIFEST["mtime"] = mtime
+            except (OSError, ValueError):
+                return None
+        return _MANIFEST["index"].get(str(app))
+
+
+def _install_dir(game: "Game") -> tuple[Path | None, str]:
+    """(Steam library, folder name in steamapps/common) of an installed game."""
+    for lib in steam_libraries(game.root):
+        acf = lib / "steamapps" / f"appmanifest_{game.app}.acf"
+        if acf.exists():
+            m = re.search(r'"installdir"\s+"([^"]+)"', acf.read_text(errors="replace"))
+            if m:
+                return lib, m.group(1)
+    return None, ""
+
+
+def extra_roots(game: "Game") -> dict[str, Path]:
+    """Cloud place name -> folder on this PC. Only places that exist here."""
+    roots: dict[str, Path] = {}
+    lib, folder = _install_dir(game)
+    if lib and folder:
+        roots["base"] = lib / "steamapps/common" / folder
+        pfx = lib / "steamapps/compatdata" / game.app / "pfx"
+        user = pfx / "drive_c/users/steamuser"
+        if user.is_dir():
+            roots["winHome"] = user
+            for place, sub in WIN_PLACES.items():
+                roots[place] = user / sub
+            roots["winPublic"] = pfx / "drive_c/users/Public"
+            roots["winProgramData"] = pfx / "drive_c/ProgramData"
+    home = Path.home()
+    roots["xdgData"] = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    roots["xdgConfig"] = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    roots["home"] = home
+    return roots
+
+
+def _to_place(path: str, oses: list, roots: dict) -> list[tuple[str, str]]:
+    """A manifest path -> [(place, glob relative to it)] that can apply on this PC."""
+    win = "windows" in oses or "any" in oses
+    lin = "linux" in oses or "any" in oses
+    path = path.replace("\\", "/").replace("<storeGameId>", "*").replace("<storeUserId>", "*")
+    m = re.match(r"^<(\w+)>(.*)$", path)
+    if not m:
+        return []
+    ph, rest = m.group(1), m.group(2).lstrip("/")
+    out = []
+    if ph in WIN_PLACES or ph in ("winPublic", "winProgramData"):
+        if win:
+            out.append((ph, rest.replace("<osUserName>", "steamuser")))
+    elif ph == "home":
+        if win:   # Windows "home" inside Proton: map the known folders to their places
+            for place, sub in WIN_PLACES.items():
+                if rest == sub or rest.startswith(sub + "/"):
+                    out.append((place, rest[len(sub):].lstrip("/")))
+                    break
+            else:
+                out.append(("winHome", rest.replace("<osUserName>", "steamuser")))
+        if lin:
+            out.append(("home", rest.replace("<osUserName>", getpass.getuser())))
+    elif ph in ("xdgData", "xdgConfig") and lin:
+        out.append((ph, rest))
+    elif ph in ("base", "game"):
+        out.append(("base", rest))
+    elif ph == "root":
+        if rest.startswith("userdata/"):     # Steam's own cloud folder: already synced as saves/
+            return []
+        if rest.startswith("steamapps/common/"):
+            out.append(("base", rest.split("/", 3)[3] if rest.count("/") >= 3 else ""))
+    return [(p, r) for p, r in out if p in roots and "<" not in r and ".." not in r.split("/")]
+
+
+def _tree_size(path: Path) -> tuple[int, int]:
+    """(files, bytes), stopping a little past the limits."""
+    if path.is_file():
+        return 1, path.stat().st_size
+    files = size = 0
+    for f in path.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            files += 1
+            size += f.stat().st_size
+            if files > EXTRA_MAX_FILES or size > EXTRA_MAX_BYTES:
+                break
+    return files, size
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def extra_local(roots: dict, key: str) -> Path | None:
+    """Folder or file on this PC for a cloud key like "winAppData/Game/Saves" (None = unsafe)."""
+    place, _, rest = key.partition("/")
+    root = roots.get(place)
+    if root is None or not rest or rest in BROAD or ".." in rest.split("/") or rest.startswith("/"):
+        return None
+    if place == "home":   # only a game's own hidden folder, like ~/.mygame
+        first = rest.split("/", 1)[0]
+        if not first.startswith(".") or first in PRIVATE:
+            return None
+    path = root / rest
+    if path.exists() and not _inside(path, root):
+        return None   # a link pointing outside its place
+    return path
+
+
+def find_extra_saves(game: "Game") -> dict:
+    """What the manifest knows for this game: {"known", "registry", "found": [...]}."""
+    entry = manifest_entry(game.app)
+    if not entry:
+        return {"known": False, "registry": False, "found": []}
+    roots = extra_roots(game)
+    found, seen = [], set()
+    for path, oses in entry["files"].items():
+        for place, rel in _to_place(path, oses, roots):
+            root = roots[place]
+            head, _, last = rel.rpartition("/")
+            if any(c in last for c in "*?[") and not any(c in head for c in "*?["):
+                # "Saves/*.sav": the folder that holds them (one entry, not one per file)
+                folder = root / head if head else None
+                matches = [folder] if folder and folder.is_dir() and any(folder.glob(last)) else []
+            elif any(c in rel for c in "*?["):
+                matches = sorted(root.glob(rel))
+            else:
+                matches = [root / rel]
+            for m in matches:
+                if not m.exists() or not _inside(m, root):
+                    continue
+                key = f"{place}/{m.relative_to(root).as_posix()}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                files, size = _tree_size(m)
+                why = ""
+                if extra_local(roots, key) is None:
+                    why = "too broad to sync safely"
+                elif files > EXTRA_MAX_FILES or size > EXTRA_MAX_BYTES:
+                    why = "too big (over 2,000 files or 500 MB)"
+                elif files == 0:
+                    why = "empty"
+                found.append({"key": key, "kind": "file" if m.is_file() else "dir", "files": files,
+                              "bytes": size, "ok": not why, "why": why})
+    # a folder inside another found folder is already covered
+    keys = [f["key"] for f in found if f["ok"]]
+    for f in found:
+        if f["ok"] and any(f["key"].startswith(k + "/") for k in keys if k != f["key"]):
+            f.update(ok=False, why="inside another folder in this list")
+    return {"known": True, "registry": entry.get("registry", False), "found": found}
+
+
+def extra_label(key: str) -> str:
+    """"winAppData/Game/Saves" -> "AppData/Roaming/Game/Saves" for people."""
+    place, _, rest = key.partition("/")
+    names = {**WIN_PLACES, "winHome": "Windows user folder", "winPublic": "Users/Public",
+             "winProgramData": "ProgramData", "base": "game folder", "xdgData": "~/.local/share",
+             "xdgConfig": "~/.config", "home": "~"}
+    return f"{names.get(place, place)}/{rest}"
+
+
+def cloud_extra(game: "Game") -> list[dict]:
+    """The folders chosen for this game (shared by all PCs): [{"key", "kind"}]."""
+    d = game.remote.read_json(*game.r("extra.json")) or {}
+    out = []
+    for e in d.get("locations") or []:
+        if isinstance(e, dict) and isinstance(e.get("key"), str) and e.get("kind") in ("dir", "file"):
+            out.append({"key": e["key"], "kind": e["kind"]})
+    return out
+
+
+def extra_cloud_parts(game: "Game", key: str) -> list[str]:
+    return game.r("extra", *key.split("/"))
+
+
+def saves_fingerprint(game: "Game", extra: list[dict]) -> str:
+    """saves_digest of Steam's cloud folder, plus the extra folders when there are any
+    (a game without extras keeps exactly the same fingerprint as before)."""
+    base = saves_digest(game.saves) if game.saves.is_dir() else ""
+    if not extra:
+        return base
+    roots = extra_roots(game)
+    h = hashlib.sha1(base.encode())
+    for e in sorted(extra, key=lambda e: e["key"]):
+        path = extra_local(roots, e["key"])
+        h.update(b"\1" + e["key"].encode() + b"\0")
+        if path is None or not path.exists():
+            continue
+        if path.is_file():
+            h.update(hashlib.sha1(path.read_bytes()).digest())
+        else:
+            h.update(saves_digest(path).encode())
+    return h.hexdigest()
+
+
+def extra_has_files(game: "Game", extra: list[dict]) -> bool:
+    roots = extra_roots(game)
+    for e in extra:
+        p = extra_local(roots, e["key"])
+        if p is not None and p.exists() and (p.is_file() or any(x.is_file() for x in p.rglob("*"))):
+            return True
+    return False
+
+
+def push_extra(game: "Game", extra: list[dict], dest: list[str] | None = None) -> None:
+    roots = extra_roots(game)
+    for e in extra:
+        path = extra_local(roots, e["key"])
+        if path is None:
+            log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
+            continue
+        parts = (dest or game.r("extra")) + e["key"].split("/")
+        if e["kind"] == "file":
+            if path.is_file():
+                game.remote.write_bytes(path.read_bytes(), *parts)
+        elif path.is_dir():
+            game.remote.sync_up(path, *parts)
+
+
+def pull_extra(game: "Game", extra: list[dict], src: list[str] | None = None) -> None:
+    roots = extra_roots(game)
+    for e in extra:
+        path = extra_local(roots, e["key"])
+        if path is None:
+            log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
+            continue
+        parts = (src or game.r("extra")) + e["key"].split("/")
+        if e["kind"] == "file":
+            data = game.remote.cat(*parts)
+            if data is not None and not DRY_RUN:
+                backup_local(path, f"{game.app}-extra")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(path, data)
+            continue
+        if parts[-1] not in game.remote.list_dirs(*parts[:-1]):
+            continue   # never uploaded (the other PC had nothing there yet): leave this PC's copy alone
+        backup_local(path, f"{game.app}-extra")
+        try:
+            game.remote.sync_down(path, *parts)
+        except GameSyncError as exc:   # one folder must not stop the rest of the sync
+            log(f"{game.name}: couldn't download {extra_label(e['key'])}: {exc}")
+
+
+def set_extra(game: "Game", keys: list[str]) -> str:
+    """Turn syncing on for these found folders (keys from find_extra_saves), or off with []."""
+    if not keys:
+        game.remote.write_json({"locations": [], "host": socket.gethostname(), "time": now()},
+                               *game.r("extra.json"))
+        log(f"{game.name}: stopped syncing the other save folders (the cloud copy is kept)")
+        return "Other save folders: off"
+    found = {f["key"]: f for f in find_extra_saves(game)["found"] if f["ok"]}
+    bad = [k for k in keys if k not in found]
+    if bad:
+        raise GameSyncError(f"Not a save folder gamesync can sync: {', '.join(extra_label(k) for k in bad)}")
+    locs = [{"key": k, "kind": found[k]["kind"]} for k in keys]
+    game.remote.write_json({"locations": locs, "host": socket.gethostname(), "time": now()},
+                           *game.r("extra.json"))
+    log(f"{game.name}: now also syncing " + ", ".join(extra_label(k) for k in keys))
+    return f"Syncing {plural_s(len(locs), 'more save folder')}"
+
+
+def manifest_refresh_soon(cfg: dict) -> None:
+    """Get the list in the background (first time the details of a game are opened)."""
+    with _MANIFEST["lock"]:
+        if _MANIFEST.get("busy"):
+            return
+        _MANIFEST["busy"] = True
+
+    def work():
+        try:
+            manifest_refresh(cfg)
+        finally:
+            _MANIFEST["busy"] = False
+    threading.Thread(target=work, daemon=True).start()
+
+
+def extra_saves_view(game: "Game", cfg: dict, extra: list[dict]) -> dict:
+    """For the game's details: other save folders found here, and which ones are synced."""
+    on = cfg.get("save_finder") is not False
+    ready = _manifest_file().exists()
+    if on and not ready:
+        manifest_refresh_soon(cfg)
+    res = find_extra_saves(game) if on and ready else {"known": False, "registry": False, "found": []}
+    chosen = {e["key"] for e in extra}
+    found = [{**f, "label": extra_label(f["key"]), "synced": f["key"] in chosen} for f in res["found"]]
+    here = {f["key"] for f in found}
+    for e in extra:   # chosen on another PC, not on this one (yet)
+        if e["key"] not in here:
+            found.append({"key": e["key"], "kind": e["kind"], "label": extra_label(e["key"]), "files": 0,
+                          "bytes": 0, "ok": True, "why": "", "synced": True, "missing": True})
+    return {"enabled": on, "ready": ready, "busy": bool(_MANIFEST.get("busy")), "known": res["known"],
+            "registry": res["registry"], "found": found, "synced": sorted(chosen)}
+
+
+def plural_s(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
 # --------------------------------------------------------------------------- updates
 #
 # The service checks once a day if a newer gamesync is on GitHub (one small request; turn
@@ -2981,7 +3520,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if not self.headers.get("X-GameSync-Token"):
                     return self._json(403, {"error": "token header required"})
                 return self._json(200, {"code": self.server.new_code()})
-            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore)", path)
+            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra)", path)
             if m:
                 try:
                     msg = do_action(m.group(1), m.group(2), body, cfg)
@@ -3016,6 +3555,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 cfg["game_info"] = on
                 cache.drop()
                 return self._json(200, {"ok": True, "message": "Game info turned " + ("on" if on else "off")})
+            if path == "/api/settings/save-finder":   # Ludusavi's list of save folders
+                on = bool(body.get("on"))
+                save_config({"save_finder": on})
+                cfg["save_finder"] = on
+                if on:
+                    manifest_refresh_soon(cfg)
+                cache.drop()
+                return self._json(200, {"ok": True, "message": "Save finder turned " + ("on" if on else "off")})
             if path == "/api/update":
                 return self._json(200, {"ok": True, "message": start_update(self.server.token)})
             if path == "/api/settings/update-check":
@@ -3514,6 +4061,10 @@ def cmd_serve(args, cfg) -> int:
                 update_check_tick(cfg)
             except Exception as exc:   # never let it die
                 log(f"update check: {type(exc).__name__}: {exc}", echo=False)
+            try:
+                manifest_refresh(cfg)   # Ludusavi's list of save folders, once a week
+            except Exception as exc:
+                log(f"save finder: {type(exc).__name__}: {exc}", echo=False)
             time.sleep(3600)
     threading.Thread(target=update_checker, daemon=True).start()
 

@@ -118,6 +118,8 @@ What is stored in the cloud, per game:
 <remote>/<APPID>/
   saves/           copy of Steam's cloud-save folder for the game (userdata/<account>/<APPID>/remote)
   stats.bin        achievements (Steam's own format)
+  extra.json       {"locations": [{"key": "winAppData/Game/Saves", "kind": "dir"}]}  (only when chosen)
+  extra/           the other save folders, by place: extra/winAppData/Game/Saves/...
   playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played},
                     "sessions": [{start, seconds, pc}, ... the newest 1000]}
   meta.json        save revision, which PC uploaded it, when
@@ -174,6 +176,29 @@ The page runs on `127.0.0.1` only. It opens through a one-time link that `gamesy
 creates; other websites and other devices can't use it. No fonts, scripts or trackers are
 loaded from the internet. The only outside requests are achievement icons (fetched once from
 Steam's image server) and [game info](#game-info), both cached in `~/.cache/gamesync`.
+
+### Other save folders
+
+Many games keep their saves somewhere else than Steam's cloud folder: with Proton, often
+inside the game's Proton folder (`…/compatdata/<AppID>/pfx/drive_c/users/steamuser/AppData/…`
+or `Documents/…`), for native games in `~/.config` or `~/.local/share`. gamesync finds them
+with [Ludusavi's list](https://github.com/mtkennerly/ludusavi-manifest) of save locations
+(made from [PCGamingWiki](https://www.pcgamingwiki.com), ~30,000 Steam games), downloaded
+from GitHub once a week.
+
+Open a game's details: **Other save folders** lists what was found on this PC, with sizes.
+Nothing is synced until you press **Sync these too**; after that the folders go up and down
+with the rest of the saves, on all your PCs, and are part of the backups and **Restore**.
+
+- Only saves. Files the list marks as settings (graphics, controls) stay on each PC.
+- In the cloud a folder is stored by place (`extra/winAppData/<Game>/Saves`), not by full
+  path, so it lands in the right spot on a PC with another Steam folder or user name.
+- gamesync only writes inside the game's Proton user folder, the game's own folder, a hidden
+  folder of the game in your home (`~/.game`), `~/.config` or `~/.local/share`. It refuses
+  folders that are too broad (a whole `Documents` or `My Games`), private ones (`~/.ssh`,
+  browser profiles…) and anything over 2,000 files or 500 MB.
+- Saves kept in the Windows registry aren't synced; the details say so when a game has them.
+- Turn the finder off with **Turn off** under the list, or `"save_finder": false` in the config.
 
 ### Game info
 
@@ -288,6 +313,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
 | `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
+| `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `setup_done` | `false` shows the welcome page again |
 

@@ -186,6 +186,8 @@ class FakeRemote:
         return self.files.get("/".join(parts))
 
     def list_dirs(self, *parts):
+        if len(parts) == 1:            # the game's own folder in the cloud
+            return ["saves", "backups"]
         return list(self.dirs)
 
     def server_copy(self, src, dst):
@@ -590,6 +592,177 @@ class PlayHistoryTests(unittest.TestCase):
         self.assertEqual((h2["streak"], h2["played_today"]), (2, False))
         empty = gs.play_history([])
         self.assertEqual((empty["since"], empty["week"], empty["longest"], empty["top"]), (0, 0, None, None))
+
+
+MANIFEST_SAMPLE = """---
+"Test Game":
+  files:
+    "<winAppData>/TestGame/Saves":
+      tags:
+        - save
+      when:
+        - os: windows
+    "<winAppData>/TestGame/settings.ini":
+      tags:
+        - config
+    "<winDocuments>/My Games":
+      tags:
+        - save
+    "<base>/SAVE":
+      tags:
+        - save
+    "<home>/.testgame/*.sav":
+      when:
+        - os: linux
+    "<root>/userdata/<storeUserId>/42/remote":
+      tags:
+        - save
+    "<winAppData>/TestGame/MacOnly":
+      when:
+        - os: mac
+  id:
+    steamExtra:
+      - 4242
+  installDir:
+    TestGame: {}
+  registry:
+    HKEY_CURRENT_USER/Software/Test:
+      tags:
+        - config
+  steam:
+    id: 42
+"Epic Only":
+  files:
+    "<winAppData>/Epic":
+      when:
+        - os: windows
+          store: epic
+  steam:
+    id: 43
+"No Files":
+  steam:
+    id: 44
+"""
+
+
+class SaveFinderTests(FakeSteamCase):
+    """Other save folders from the Ludusavi manifest: found, checked, synced only when chosen."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = (gs.CACHE_DIR, gs.STATE_DIR)
+        gs.CACHE_DIR, gs.STATE_DIR = self.tmp / "cache", self.tmp / "state"
+        index = gs.manifest_index(gs.parse_manifest_yaml(MANIFEST_SAMPLE))
+        gs._manifest_file().parent.mkdir(parents=True)
+        gs._manifest_file().write_text(json.dumps(index))
+        gs._MANIFEST["index"] = None
+        steam = self.tmp / "Steam"
+        acf = steam / "steamapps/appmanifest_42.acf"
+        acf.write_text(acf.read_text().replace("}", '\t"installdir"\t\t"TestGame"\n}'))
+        self.user = steam / "steamapps/compatdata/42/pfx/drive_c/users/steamuser"
+        self.saves = self.user / "AppData/Roaming/TestGame/Saves"
+        self.saves.mkdir(parents=True)
+        (self.saves / "slot1.sav").write_text("level 3")
+        (self.user / "AppData/Roaming/TestGame/settings.ini").write_text("[video]")
+        (self.user / "Documents/My Games").mkdir(parents=True)
+        (self.user / "Documents/My Games/other.sav").write_text("x")
+        (steam / "steamapps/common/TestGame/SAVE").mkdir(parents=True)
+        self.home = self.tmp / "home"
+        (self.home / ".testgame").mkdir(parents=True)
+        (self.home / ".testgame/a.sav").write_text("linux save")
+        self.patch_home = mock.patch.object(gs.Path, "home", return_value=self.home)
+        self.patch_home.start()
+
+    def tearDown(self):
+        self.patch_home.stop()
+        gs.CACHE_DIR, gs.STATE_DIR = self.old
+        gs._MANIFEST["index"] = None
+        super().tearDown()
+
+    def test_manifest_reader_and_index(self):
+        m = gs.parse_manifest_yaml(MANIFEST_SAMPLE)
+        self.assertEqual(m["Test Game"]["installDir"], {"TestGame": {}})
+        self.assertEqual(m["Test Game"]["id"]["steamExtra"], [4242])
+        self.assertEqual(m["Epic Only"]["files"]["<winAppData>/Epic"]["when"], [{"os": "windows", "store": "epic"}])
+        index = gs.manifest_index(m)
+        self.assertEqual(sorted(index), ["42", "4242"])           # Epic-only and no-files games left out
+        files = index["42"]["files"]
+        self.assertNotIn("<winAppData>/TestGame/settings.ini", files)   # settings stay per PC
+        self.assertNotIn("<winAppData>/TestGame/MacOnly", files)
+        self.assertEqual(files["<winAppData>/TestGame/Saves"], ["windows"])
+        self.assertFalse(index["42"]["registry"])                 # its registry key is only settings
+        self.assertEqual(gs.parse_manifest_yaml(""), {})
+
+    def test_finds_save_folders_safely(self):
+        game = gs.Game("42", self.cfg)
+        found = {f["key"]: f for f in gs.find_extra_saves(game)["found"]}
+        self.assertTrue(found["winAppData/TestGame/Saves"]["ok"])
+        self.assertEqual((found["winAppData/TestGame/Saves"]["files"], found["winAppData/TestGame/Saves"]["kind"]), (1, "dir"))
+        self.assertEqual(found["winDocuments/My Games"]["why"], "too broad to sync safely")
+        self.assertEqual(found["base/SAVE"]["why"], "empty")
+        self.assertTrue(found["home/.testgame"]["ok"])             # "*.sav" -> the folder holding them
+        self.assertFalse(any(k.startswith("winAppData/Epic") for k in found))
+        self.assertFalse(any("userdata" in k for k in found))       # Steam's cloud folder is synced anyway
+        # a link that points outside its place is never used
+        (self.user / "AppData/Roaming/TestGame/Saves").rename(self.tmp / "elsewhere")
+        (self.user / "AppData/Roaming/TestGame/Saves").symlink_to(self.tmp / "elsewhere")
+        self.assertNotIn("winAppData/TestGame/Saves", {f["key"] for f in gs.find_extra_saves(game)["found"]})
+        roots = gs.extra_roots(game)
+        for bad in ("winAppData/", "winDocuments/My Games", "home/.config", "home/Documents", "winAppData/../x",
+                    "nowhere/x", "home/onefolder", "home/.ssh", "home/.gnupg/x", "home/Work/game"):
+            self.assertIsNone(gs.extra_local(roots, bad), bad)
+        self.assertEqual(gs.extra_label("winAppData/TestGame/Saves"), "AppData/Roaming/TestGame/Saves")
+
+    def test_nothing_is_synced_until_chosen_then_round_trip(self):
+        game = gs.Game("42", self.cfg)
+        shutil.rmtree(game.saves)                                   # only the Proton save folder
+        self.assertFalse(gs.push_saves(game))                       # not chosen yet: nothing to upload
+        with self.assertRaises(gs.GameSyncError):
+            gs.set_extra(game, ["winDocuments/My Games"])          # refused: too broad
+        gs.set_extra(game, ["winAppData/TestGame/Saves", "home/.testgame"])
+        extra = gs.cloud_extra(game)
+        self.assertEqual(extra, [{"key": "winAppData/TestGame/Saves", "kind": "dir"},
+                                 {"key": "home/.testgame", "kind": "dir"}])
+        self.assertTrue(gs.push_saves(game, extra=extra))
+        cloud = Path(self.cfg["remote"]) / "42"
+        self.assertEqual((cloud / "extra/winAppData/TestGame/Saves/slot1.sav").read_text(), "level 3")
+        self.assertFalse((cloud / "extra/winAppData/TestGame/settings.ini").exists())
+        meta = json.loads((cloud / "meta.json").read_text())
+        self.assertIs(meta["steam_saves"], False)
+        # another session on this PC changes the save; the cloud backup keeps the old one
+        (self.saves / "slot1.sav").write_text("level 4")
+        self.assertTrue(gs.push_saves(game, extra=extra))
+        backup = next((cloud / "backups").iterdir())
+        self.assertEqual((backup / "extra/winAppData/TestGame/Saves/slot1.sav").read_text(), "level 3")
+        # a PC without the files gets them back where they belong
+        shutil.rmtree(self.saves)
+        game.save_state(rev=0)
+        self.assertTrue(gs.pull_saves(game, extra=extra))
+        self.assertEqual((self.saves / "slot1.sav").read_text(), "level 4")
+        # a folder chosen elsewhere but never uploaded doesn't break the download or touch this PC
+        (self.user / "AppData/Roaming/Never").mkdir(parents=True)
+        (self.user / "AppData/Roaming/Never/keep.sav").write_text("mine")
+        game.save_state(rev=0)
+        self.assertTrue(gs.pull_saves(game, extra=extra + [{"key": "winAppData/Never", "kind": "dir"}]))
+        self.assertEqual((self.user / "AppData/Roaming/Never/keep.sav").read_text(), "mine")
+        gs.set_extra(game, [])
+        self.assertEqual(gs.cloud_extra(game), [])
+
+    def test_games_without_extras_keep_their_fingerprint(self):
+        game = gs.Game("42", self.cfg)
+        self.assertEqual(gs.saves_fingerprint(game, []), gs.saves_digest(game.saves))
+        self.assertNotEqual(gs.saves_fingerprint(game, [{"key": "winAppData/TestGame/Saves", "kind": "dir"}]),
+                            gs.saves_digest(game.saves))
+
+    def test_details_list_what_was_found(self):
+        game = gs.Game("42", self.cfg)
+        v = gs.extra_saves_view(game, self.cfg, [{"key": "winAppData/Other/Gone", "kind": "dir"}])
+        keys = {f["key"]: f for f in v["found"]}
+        self.assertTrue(v["known"] and v["ready"] and v["enabled"])
+        self.assertTrue(keys["winAppData/Other/Gone"]["missing"])  # chosen on another PC
+        self.assertFalse(keys["winAppData/TestGame/Saves"]["synced"])
+        off = gs.extra_saves_view(game, {**self.cfg, "save_finder": False}, [])
+        self.assertEqual((off["enabled"], off["found"]), (False, []))
 
 
 class UpdateTests(unittest.TestCase):
