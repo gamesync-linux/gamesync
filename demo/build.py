@@ -43,8 +43,13 @@ def load_gamesync(demo: Path):
     gs.notify = lambda *a, **k: None
     gs.LUMEN_CEF_PORT = demo / "no-lumen"
     socket.gethostname = lambda: gs.__dict__.get("_DEMO_HOST", HOST)
+    gs.this_pc = lambda: dict(DEMO_PCS[gs.__dict__.get("_DEMO_HOST", HOST)])
     return gs
 
+
+# the demo's two PCs, for "Playtime by PC"
+DEMO_PCS = {HOST: {"id": "demo0000gamingpc", "name": HOST, "os": "CachyOS Linux", "device": "Desktop"},
+            "laptop": {"id": "demo00000laptop0", "name": "laptop", "os": "Fedora Linux", "device": "Laptop"}}
 
 GAMES = [
     {"app": "900110", "name": "Starfall Outpost", "c1": (14, 22, 58), "c2": (255, 128, 64),
@@ -275,7 +280,7 @@ def build():
             gs._DEMO_HOST = host
             for i in range(len(unlocked), min(g["unlocked"], len(unlocked) + per + (n == len(sessions) - 1) * 99)):
                 unlocked[i] = t - 600 + i
-            minutes = g["minutes"] * (n + 1) // len(sessions)
+            before, minutes = minutes, g["minutes"] * (n + 1) // len(sessions)
             data = sum(1 << i for i in unlocked)
             (steam / f"appcache/stats/UserGameStats_{ACCT}_{app}.bin").write_bytes(
                 gs.stats_to_bin({1: {"type": K.KV_INT, "data": data, "times": dict(unlocked)}}))
@@ -288,6 +293,8 @@ def build():
                 gs.do_action(app, "setup", {}, cfg)
             else:
                 gs.do_action(app, "push", {}, cfg)
+            if n >= 2:   # the first sessions were "before gamesync counted per PC"
+                gs.push_session_playtime(game, before, t - (minutes - before) * 60, t, {})
 
         if g["story"] == "cloud-newer":   # the laptop played after this PC's last sync
             seen = game.state().get("rev")

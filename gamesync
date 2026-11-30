@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1171,11 +1171,91 @@ def restore_stats(game: Game) -> None:
     cloudredirect_update(game, merged)
 
 
+# ---- playtime per PC
+# playtime.json also keeps, per PC, the sessions `gamesync run` measured there:
+#   "pcs": {"<pc id>": {"name": "marcelo-pc", "os": "Omarchy", "device": "Desktop",
+#                       "seconds": 22320, "sessions": 9, "last_played": 1795737625}}
+# The pc id is a hash of /etc/machine-id (the id itself never leaves the PC), so two PCs
+# with the same name stay apart. Time played before this existed, or without
+# `gamesync run`, is the total minus all PCs ("not tracked").
+
+HANDHELDS = ("ROG Ally", "Legion Go", "Claw", "AYANEO", "GPD Win", "OneXPlayer", "AOKZOE")
+CHASSIS = {**dict.fromkeys(("3", "4", "5", "6", "7", "13", "15", "16", "35", "36"), "Desktop"),
+           **dict.fromkeys(("8", "9", "10", "14", "31", "32"), "Laptop"),
+           **dict.fromkeys(("11", "30"), "Handheld")}
+_PC = {}
+
+
+def _read(path: str) -> str:
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def os_name(os_release: str = "/etc/os-release") -> str:
+    """The system's own short name: Omarchy, CachyOS Linux, SteamOS, Bazzite, Ubuntu…"""
+    fields = {}
+    for line in _read(os_release).splitlines():
+        k, _, v = line.partition("=")
+        fields[k.strip()] = v.strip().strip('"').strip("'")
+    return (fields.get("NAME") or fields.get("PRETTY_NAME") or "Linux")[:40]
+
+
+def device_kind(dmi: str = "/sys/class/dmi/id") -> str:
+    """Steam Deck, Handheld, Laptop or Desktop (empty when the PC doesn't say)."""
+    vendor, board = _read(f"{dmi}/board_vendor"), _read(f"{dmi}/board_name")
+    product = _read(f"{dmi}/product_name")
+    if (vendor == "Valve" and board in ("Jupiter", "Galileo")) or product in ("Jupiter", "Galileo"):
+        return "Steam Deck"
+    if any(h.lower() in product.lower() for h in HANDHELDS):
+        return "Handheld"
+    return CHASSIS.get(_read(f"{dmi}/chassis_type"), "")
+
+
+def this_pc() -> dict:
+    """{"id", "name", "os", "device"} of this PC."""
+    if not _PC:
+        seed = _read("/etc/machine-id") or _read("/var/lib/dbus/machine-id") or socket.gethostname()
+        _PC.update(id=hashlib.sha256(f"gamesync-pc:{seed}".encode()).hexdigest()[:16],
+                   name=socket.gethostname(), os=os_name(), device=device_kind())
+    return dict(_PC)
+
+
+def add_pc_session(pcs, seconds: int, played_at: int) -> dict:
+    """pcs (from playtime.json) with one more session on this PC."""
+    pcs = {k: dict(v) for k, v in pcs.items() if isinstance(v, dict)} if isinstance(pcs, dict) else {}
+    me = this_pc()
+    e = pcs.get(me["id"], {})
+    e.update(name=me["name"], os=me["os"], device=me["device"],
+             seconds=int(e.get("seconds", 0)) + max(0, int(seconds)),
+             sessions=int(e.get("sessions", 0)) + 1,
+             last_played=max(int(e.get("last_played", 0)), int(played_at)))
+    pcs[me["id"]] = e
+    return pcs
+
+
+def playtime_by_pc(cld: dict, total_minutes: int) -> dict:
+    """For the dashboard: {"pcs": [...most played first], "untracked": minutes}."""
+    me = this_pc()["id"]
+    pcs = []
+    for pid, e in (cld.get("pcs") or {}).items():
+        if not isinstance(e, dict):
+            continue
+        pcs.append({"name": str(e.get("name") or "PC"), "os": str(e.get("os") or ""),
+                    "device": str(e.get("device") or ""), "minutes": int(e.get("seconds", 0)) // 60,
+                    "sessions": int(e.get("sessions", 0)), "last_played": int(e.get("last_played", 0)),
+                    "this_pc": pid == me})
+    pcs.sort(key=lambda p: -p["minutes"])
+    return {"pcs": pcs, "untracked": max(0, total_minutes - sum(p["minutes"] for p in pcs))}
+
+
 def push_playtime(game: Game) -> None:
     loc = read_playtime(game.localconfig, game.app)
     cld = cloud_playtime(game)
     if loc["minutes"] > int(cld.get("minutes", 0)) or loc["last_played"] > int(cld.get("last_played", 0)):
-        new = {"minutes": max(loc["minutes"], int(cld.get("minutes", 0))),
+        new = {**cld,   # keeps "pcs"
+               "minutes": max(loc["minutes"], int(cld.get("minutes", 0))),
                "last_played": max(loc["last_played"], int(cld.get("last_played", 0))),
                "host": socket.gethostname(), "time": now()}
         game.remote.write_json(new, *game.r("playtime.json"))
@@ -1193,12 +1273,13 @@ def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict
     can't read it yet. Instead: total = playtime when the game started (the higher
     of this PC and the cloud) + minutes we measured. Later uploads take the higher
     value, so Steam's own number replaces ours if it is bigger; nothing is counted twice.
+    The session is also added to this PC's own count ("pcs"), so it is always written.
     """
-    minutes = base + (end - start) // 60
-    if minutes <= int(cld.get("minutes", 0)):
-        return
-    new = {"minutes": minutes, "last_played": max(start, int(cld.get("last_played", 0))),
-           "host": socket.gethostname(), "time": now()}
+    cld = cloud_playtime(game) or cld or {}   # fresh copy: another PC may have written since
+    minutes = max(base + (end - start) // 60, int(cld.get("minutes", 0)))
+    new = {**cld, "minutes": minutes, "last_played": max(start, int(cld.get("last_played", 0))),
+           "host": socket.gethostname(), "time": now(),
+           "pcs": add_pc_session(cld.get("pcs"), end - start, start)}
     game.remote.write_json(new, *game.r("playtime.json"))
     log(f"{game.name}: uploaded playtime ({minutes} min)")
 
@@ -1418,6 +1499,13 @@ def cmd_status(args, cfg) -> int:
         print(f"  achievements: {loc_n} on this PC, {cld_n} in cloud")
         print(f"  playtime    : {lpt['minutes'] / 60:.1f} h on this PC, "
               f"{int(cpt.get('minutes', 0)) / 60:.1f} h in cloud")
+        by = playtime_by_pc(cpt, max(lpt["minutes"], int(cpt.get("minutes", 0))))
+        for pc in by["pcs"]:
+            kind = " · ".join(filter(None, (pc["device"], pc["os"])))
+            print(f"                {pc['minutes'] / 60:6.1f} h  {pc['name']}"
+                  f"{' (this PC)' if pc['this_pc'] else ''}{'  ' + kind if kind else ''}")
+        if by["pcs"] and by["untracked"]:
+            print(f"                {by['untracked'] / 60:6.1f} h  not tracked (before gamesync counted per PC)")
         print(f"  lock        : {'locked by ' + lock.get('host', '?') + ' since ' + human_time(lock.get('time')) if lock else 'free'}")
     return 0
 
@@ -1771,7 +1859,8 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         "achievements": {"local": count_unlocked(loc_stats), "cloud": count_unlocked(c["stats"]),
                          "total": len(schema)},
         "playtime": {"local": lpt["minutes"], "cloud": int(c["playtime"].get("minutes", 0)),
-                     "last_played": max(lpt["last_played"], int(c["playtime"].get("last_played", 0)))},
+                     "last_played": max(lpt["last_played"], int(c["playtime"].get("last_played", 0))),
+                     **playtime_by_pc(c["playtime"], max(lpt["minutes"], int(c["playtime"].get("minutes", 0))))},
         "backups": len(backups),
         "art": sorted(find_art(game.root, app)),
         "steam_art": steam_art_paths(game.root, app),

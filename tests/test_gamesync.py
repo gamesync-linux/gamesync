@@ -177,7 +177,10 @@ class FakeRemote:
         self.files, self.dirs, self.calls = {}, list(dirs), []
 
     def write_json(self, obj, *parts):
-        self.files["/".join(parts)] = obj
+        self.files["/".join(parts)] = json.loads(json.dumps(obj))
+
+    def read_json(self, *parts):
+        return self.files.get("/".join(parts))
 
     def list_dirs(self, *parts):
         return list(self.dirs)
@@ -291,7 +294,66 @@ class HelperTests(unittest.TestCase):
     def test_session_playtime_never_lowers_cloud(self):
         g = FakeGame(FakeRemote())
         gs.push_session_playtime(g, base=100, start=0, end=600, cld={"minutes": 500})
-        self.assertEqual(g.remote.files, {})
+        pt = g.remote.files["42/playtime.json"]
+        self.assertEqual(pt["minutes"], 500)
+        self.assertEqual(pt["pcs"][gs.this_pc()["id"]]["seconds"], 600)   # but the PC's session counts
+
+    def test_playtime_per_pc(self):
+        g = FakeGame(FakeRemote())
+        other = {"name": "steamdeck", "os": "SteamOS", "device": "Steam Deck", "seconds": 7200,
+                 "sessions": 2, "last_played": 50}
+        g.remote.write_json({"minutes": 300, "last_played": 50, "pcs": {"deck0000": other}}, "42", "playtime.json")
+        # cld read when the game started is old; the fresh cloud copy (with the Deck) must win
+        gs.push_session_playtime(g, base=300, start=1000, end=1000 + 3600 + 30, cld={"minutes": 0})
+        gs.push_session_playtime(g, base=360, start=9000, end=9000 + 1800, cld={})
+        pt = g.remote.files["42/playtime.json"]
+        me = pt["pcs"][gs.this_pc()["id"]]
+        self.assertEqual((me["seconds"], me["sessions"], me["last_played"]), (5430, 2, 9000))
+        self.assertEqual(pt["pcs"]["deck0000"], other)
+        self.assertEqual(pt["minutes"], 390)
+        by = gs.playtime_by_pc(pt, 600)
+        self.assertEqual([(p["name"], p["minutes"], p["this_pc"]) for p in by["pcs"]],   # most played first
+                         [("steamdeck", 120, False), (gs.this_pc()["name"], 90, True)])
+        self.assertEqual(by["untracked"], 600 - 210)
+        self.assertEqual(gs.playtime_by_pc({}, 100), {"pcs": [], "untracked": 100})
+        self.assertEqual(gs.playtime_by_pc({"pcs": {"x": "junk"}}, 5)["pcs"], [])
+
+    def test_steam_exit_upload_keeps_pcs(self):
+        g = FakeGame(FakeRemote())
+        g.localconfig, g.name = Path("/nonexistent"), "Test"
+        g.remote.write_json({"minutes": 10, "last_played": 1, "pcs": {"a": {"seconds": 600}}}, "42", "playtime.json")
+        with mock.patch.object(gs, "read_playtime", return_value={"minutes": 99, "last_played": 5}):
+            gs.push_playtime(g)
+        pt = g.remote.files["42/playtime.json"]
+        self.assertEqual((pt["minutes"], pt["pcs"]), (99, {"a": {"seconds": 600}}))
+
+    def test_os_name_and_device(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "os-release").write_text('NAME="Omarchy"\nPRETTY_NAME="Omarchy"\nID=omarchy\n')
+        self.assertEqual(gs.os_name(str(d / "os-release")), "Omarchy")
+        (d / "os-release").write_text("PRETTY_NAME='SteamOS'\n")
+        self.assertEqual(gs.os_name(str(d / "os-release")), "SteamOS")
+        self.assertEqual(gs.os_name(str(d / "missing")), "Linux")
+        dmi = d / "dmi"
+        dmi.mkdir()
+        self.assertEqual(gs.device_kind(str(dmi)), "")
+        (dmi / "chassis_type").write_text("3\n")
+        self.assertEqual(gs.device_kind(str(dmi)), "Desktop")
+        (dmi / "chassis_type").write_text("10\n")
+        self.assertEqual(gs.device_kind(str(dmi)), "Laptop")
+        (dmi / "product_name").write_text("ROG Ally RC71L_RC71L\n")
+        self.assertEqual(gs.device_kind(str(dmi)), "Handheld")
+        (dmi / "board_vendor").write_text("Valve\n")
+        (dmi / "board_name").write_text("Galileo\n")
+        self.assertEqual(gs.device_kind(str(dmi)), "Steam Deck")
+        shutil.rmtree(d)
+
+    def test_pc_id_is_a_hash_not_the_machine_id(self):
+        pc = gs.this_pc()
+        self.assertEqual(len(pc["id"]), 16)
+        mid = gs._read("/etc/machine-id")
+        if mid:
+            self.assertNotIn(pc["id"], mid)
 
     def test_backup_once_per_revision_and_prune(self):
         rem = FakeRemote(["20260101-000000", "20260102-000000-rev1"])

@@ -15,7 +15,9 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
 ## What gamesync sends, and to whom
 
 - Your game saves, achievements and playtime go **only to your own cloud account**, directly
-  from your computer.
+  from your computer. To show playtime per PC, that includes each PC's name, its type
+  (Desktop, Laptop, Steam Deck…), its system name (e.g. "Fedora Linux") and an ID made from
+  a one-way hash of the PC's machine ID (the machine ID itself is never sent).
 - Achievement icons are downloaded from Steam's public image server.
 - **Game info** (optional, on by default): to show scores and ratings, the dashboard asks
   Steam (Metacritic and review scores, how many players have each achievement) and

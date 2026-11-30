@@ -6,7 +6,8 @@ brings them back on your other PC.
 
 - 💾 **Saves** — downloaded before a game starts, uploaded when it closes.
 - 🏆 **Achievements** — combined from all your PCs. An unlock is never removed.
-- ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC.
+- ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC, and the dashboard shows
+  how long you played on each one ("21 h on Desktop · Omarchy, 7 h on Steam Deck").
 - 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
 - ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
   (ProtonDB), and how rare each of your achievements is.
@@ -116,7 +117,7 @@ What is stored in the cloud, per game:
 <remote>/<APPID>/
   saves/           copy of Steam's cloud-save folder for the game (userdata/<account>/<APPID>/remote)
   stats.bin        achievements (Steam's own format)
-  playtime.json    {"minutes": ..., "last_played": ...}
+  playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played}}
   meta.json        save revision, which PC uploaded it, when
   lock.json        only while the game is running somewhere
   backups/<date>-rev<N>/  previous saves (last 5 kept by default)
@@ -150,6 +151,9 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
   up first), what gamesync did on this PC, and the full achievement list with unlock dates
   and how many players have each one (rare ones in yellow). Locked hidden achievements stay hidden.
+- **Playtime by PC**: how long you played on each PC, with its type and system (Desktop ·
+  Omarchy, Steam Deck · SteamOS…). Counted from v0.7.0 on, for games started through
+  `gamesync run`; earlier time shows as "Not tracked". `gamesync status` shows it too.
 - **Scores**: Metacritic, Steam reviews and the ProtonDB rating (how well the game runs on
   Linux) on each game, each linking to its page. See [Game info](#game-info) below.
 - **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the

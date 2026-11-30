@@ -40,6 +40,9 @@ const ICONS = {
   lock: "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5z",
   wrench: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z",
   restore: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5",
+  desktop: "M3 4h18v12H3zM8 20h8m-4-4v4",
+  laptop: "M5 5h14v10H5zM2 19h20",
+  handheld: "M7 7h10a5 5 0 0 1 0 10H7A5 5 0 0 1 7 7zm1 3v4m-2-2h4m6-1h.01M18 13h.01",
 };
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -267,6 +270,28 @@ function ratings(g) {
   return h("div.rates-block",
     tiles.length ? h("div.rates", ...tiles) : h("div.rates-foot", "No scores found for this game."),
     h("div.rates-foot", "From Steam, Metacritic and ProtonDB · ", off));
+}
+
+// ---------- playtime per PC
+function pcPlaytime(g) {
+  const p = g.playtime;
+  if (!p.pcs || !p.pcs.length) return null;
+  const total = Math.max(1, ...p.pcs.map((x) => x.minutes), p.untracked || 0);
+  const kindIcon = (d) => (d === "Laptop" ? "laptop" : d === "Steam Deck" || d === "Handheld" ? "handheld" : "desktop");
+  const row = (ic, name, sub, minutes, title, extra = "") => h("div.pc" + extra, { title },
+    h("span.pc-ico", icon(ic)),
+    h("div.pc-text", h("div.pc-name", name), sub ? h("div.pc-sub", sub) : null),
+    h("b.pc-time", hours(minutes)),
+    h("div.bar", h("i", { style: `width:${Math.max(2, Math.round(100 * minutes / total))}%` })));
+  const rows = p.pcs.map((pc) => row(kindIcon(pc.device),
+    [pc.name, pc.this_pc ? h("span.badge", "this PC") : null],
+    [pc.device, pc.os].filter(Boolean).join(" · "), pc.minutes,
+    `${plural(pc.sessions, "session")} · last played ${when(pc.last_played)}`));
+  if (p.untracked) {
+    rows.push(row("info", "Not tracked", "earlier, before gamesync counted per PC", p.untracked,
+      "Played before this version of gamesync, or without gamesync in the Launch Options", ".untracked"));
+  }
+  return h("div.pcs", h("div.label", "Playtime by PC"), ...rows);
 }
 
 const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
@@ -582,7 +607,7 @@ async function openDetail(app, keepTab = false) {
     g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
     h("div", "Save folder: ", h("code", s.folder)));
 
-  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), ratings(g), actions, info);
+  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), pcPlaytime(g), ratings(g), actions, info);
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");

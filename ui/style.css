@@ -270,6 +270,21 @@ dialog::backdrop { background: rgba(3, 6, 9, 0.62); backdrop-filter: blur(3px); 
 .rarest { font-size: 13px; color: var(--muted); }
 .rarest b { color: var(--text); font-weight: 640; }
 
+/* ---------- playtime per PC */
+.pcs { display: grid; gap: 10px; padding: 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-soft); }
+.pcs > .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 650; }
+.pc { display: grid; grid-template-columns: 22px 1fr auto; column-gap: 10px; align-items: center; }
+.pc-ico { color: var(--muted); display: grid; }
+.pc-ico svg { width: 18px; height: 18px; }
+.pc-text { min-width: 0; }
+.pc-name { font-weight: 640; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-name .badge { margin-left: 6px; }
+.pc-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-time { font-size: 14px; font-variant-numeric: tabular-nums; }
+.pc .bar { grid-column: 2 / -1; margin-top: 5px; }
+.pc.untracked .pc-name, .pc.untracked .pc-time { color: var(--muted); font-weight: 600; }
+.pc.untracked .bar i { background: var(--faint); }
+
 /* ---------- game info: scores and ratings. Brand colors sit on fixed dark/colored
    backgrounds, so they read the same in light and dark mode. */
 .art-rates { position: absolute; top: 10px; right: 10px; z-index: 1; display: flex; gap: 6px; }
