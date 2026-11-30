@@ -8,6 +8,8 @@ brings them back on your other PC.
 - 🏆 **Achievements** — combined from all your PCs. An unlock is never removed.
 - ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC.
 - 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
+- ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
+  (ProtonDB), and how rare each of your achievements is.
 
 ![gamesync dashboard: download newer saves from another PC, restore a backup, see achievements, set up a new game](docs/demo.gif)
 
@@ -146,8 +148,10 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
   the right button for each case (Sync now, Download, Set up, Remove lock).
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
-  up first), what gamesync did on this PC, and the full achievement list with unlock dates.
-  Locked hidden achievements stay hidden.
+  up first), what gamesync did on this PC, and the full achievement list with unlock dates
+  and how many players have each one (rare ones in yellow). Locked hidden achievements stay hidden.
+- **Scores**: Metacritic, Steam reviews and the ProtonDB rating (how well the game runs on
+  Linux) on each game, each linking to its page. See [Game info](#game-info) below.
 - **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the
   game's Launch Options (Steam must be closed) and uploads its saves.
 - **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
@@ -155,8 +159,23 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
 
 The page runs on `127.0.0.1` only. It opens through a one-time link that `gamesync ui`
 creates; other websites and other devices can't use it. No fonts, scripts or trackers are
-loaded from the internet. The only outside request is achievement icons, fetched once from
-Steam's image server and cached in `~/.cache/gamesync`.
+loaded from the internet. The only outside requests are achievement icons (fetched once from
+Steam's image server) and [game info](#game-info), both cached in `~/.cache/gamesync`.
+
+### Game info
+
+When you open a game's details, gamesync looks up, using only the game's AppID:
+
+| What | From |
+|---|---|
+| Metacritic score | Steam's store (`store.steampowered.com`) |
+| Steam review score | Steam's store API (`api.steampowered.com`) |
+| ProtonDB rating (Native, Platinum, Gold…) | `protondb.com` |
+| How many players have each achievement | Steam's public stats (`api.steampowered.com`) |
+
+The answers are kept for 3 days, so a game is looked up at most a few times a week. Game
+cards only show what is already saved, and **nothing is looked up while you're playing**.
+To turn it off, press **Turn off** under the scores, or set `"game_info": false` in the config.
 
 **Fast sync:** the service keeps one rclone process connected (`rclone rcd`, local only,
 random password). `gamesync run`, `push`, `pull` and `status` use it automatically when it's
@@ -248,6 +267,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `ui_port` | (optional) dashboard port, default `47816` |
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
+| `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity) |
 | `setup_done` | `false` shows the welcome page again |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`

@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1603,18 +1603,21 @@ def achievement_schema(game: "Game") -> list[dict]:
         sid = int(get(stat, "id") or 0)
         for _, _, b in bits:
             disp = get(b, "display") or []
-            out.append({"stat": sid, "bit": int(get(b, "bit") or 0), "name": text(disp, "name"),
+            out.append({"stat": sid, "bit": int(get(b, "bit") or 0), "api": get(b, "name") or "",
+                        "name": text(disp, "name"),
                         "desc": text(disp, "desc"), "hidden": str(get(disp, "hidden") or "0") == "1",
                         "icon": get(disp, "icon") or "", "icon_gray": get(disp, "icon_gray") or ""})
     return out
 
 
-def achievements_view(schema: list[dict], stats: dict) -> list[dict]:
+def achievements_view(schema: list[dict], stats: dict, rarity: dict | None = None) -> list[dict]:
+    """rarity: {api name: % of players who have it}, from Steam (see game_info)."""
     out = []
     for a in schema:
         e = stats.get(a["stat"]) or {}
         unlocked = bool((_u32(e) >> a["bit"]) & 1) if e else False
-        out.append({**a, "unlocked": unlocked, "time": int((e.get("times") or {}).get(a["bit"], 0))})
+        out.append({**a, "unlocked": unlocked, "time": int((e.get("times") or {}).get(a["bit"], 0)),
+                    "percent": (rarity or {}).get(a.get("api"))})
     out.sort(key=lambda a: (not a["unlocked"], -a["time"] if a["unlocked"] else 0))
     return out
 
@@ -1773,6 +1776,9 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         "art": sorted(find_art(game.root, app)),
         "steam_art": steam_art_paths(game.root, app),
     }
+    # cards: only what is already saved on disk; details: fetch what's missing or old
+    info = game_info(app, cfg, fetch=detail)
+    report["info"] = {k: v for k, v in info.items() if k != "rarity"}
     if detail:
         shots = screenshots(game)
 
@@ -1785,7 +1791,9 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
             "backup_list": backups, "events": log_events(name),
             "current_shot": shot_before(meta.get("time") or now()),
             "shots": shots[:12],
-            "achievement_list": achievements_view(schema, merge_stats(loc_stats, c["stats"])),
+            "achievement_list": achievements_view(schema, merge_stats(loc_stats, c["stats"]),
+                                                  info.get("rarity")),
+            "info_enabled": cfg.get("game_info") is not False,
         })
     return report
 
@@ -2254,6 +2262,135 @@ def cached_icon(app: str, name: str) -> Path | None:
     return path
 
 
+# --------------------------------------------------------------------------- game info
+#
+# Scores and ratings shown in the dashboard: Metacritic + Steam reviews (Steam's store),
+# how well the game runs on Linux (ProtonDB) and how rare each achievement is (Steam).
+# Only the game's AppID is sent. Kept on disk for days; nothing is fetched while a game
+# runs (issue #1). Turn it all off with "game_info": false in config.json.
+
+INFO_TTL = 3 * 86400        # refresh the numbers every 3 days
+INFO_RETRY = 6 * 3600       # a source that failed is tried again after 6 hours
+INFO_SOURCES = ("steam", "reviews", "protondb", "rarity")
+PROTON_TIERS = ("native", "platinum", "gold", "silver", "bronze", "borked", "pending")
+_INFO_LOCKS: dict = {}
+_INFO_LOCKS_GUARD = threading.Lock()
+
+
+def fetch_json(url: str, timeout: float = 8):
+    req = urllib.request.Request(url, headers={"User-Agent": f"gamesync/{VERSION}",
+                                               "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read(4_000_000))
+
+
+def _info_steam(app: str) -> dict:
+    d = fetch_json(f"https://store.steampowered.com/api/appdetails?appids={app}"
+                   "&filters=metacritic&cc=us&l=english")
+    entry = (d or {}).get(app) or {}
+    if not entry.get("success"):
+        return {}
+    mc = (entry.get("data") or {}).get("metacritic") if isinstance(entry.get("data"), dict) else None
+    if not isinstance(mc, dict) or not isinstance(mc.get("score"), int):
+        return {}
+    url = str(mc.get("url") or "")
+    return {"metacritic": {"score": mc["score"],
+                           "url": url if url.startswith("https://www.metacritic.com/") else ""}}
+
+
+def _info_reviews(app: str) -> dict:
+    query = json.dumps({"ids": [{"appid": int(app)}],
+                        "context": {"language": "english", "country_code": "US"},
+                        "data_request": {"include_reviews": True}})
+    d = fetch_json("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json="
+                   + urllib.parse.quote(query))
+    items = ((d or {}).get("response") or {}).get("store_items") or []
+    s = ((items[0].get("reviews") or {}).get("summary_filtered") or {}) if items else {}
+    if not s.get("review_count"):
+        return {}
+    return {"label": str(s.get("review_score_label") or ""), "percent": int(s.get("percent_positive") or 0),
+            "count": int(s["review_count"]), "score": int(s.get("review_score") or 0)}
+
+
+def _info_protondb(app: str) -> dict:
+    try:
+        d = fetch_json(f"https://www.protondb.com/api/v1/reports/summaries/{app}.json")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:      # no reports for this game yet
+            return {}
+        raise
+    tier = str((d or {}).get("tier") or "")
+    if tier not in PROTON_TIERS:
+        return {}
+    trending = str(d.get("trendingTier") or "")
+    return {"tier": tier, "trending": trending if trending in PROTON_TIERS else "",
+            "reports": int(d.get("total") or 0), "confidence": str(d.get("confidence") or "")}
+
+
+def _info_rarity(app: str) -> dict:
+    d = fetch_json("https://api.steampowered.com/ISteamUserStats/"
+                   f"GetGlobalAchievementPercentagesForApp/v0002/?gameid={app}&format=json")
+    out = {}
+    for a in ((d or {}).get("achievementpercentages") or {}).get("achievements") or []:
+        try:
+            out[str(a["name"])] = round(float(a["percent"]), 1)
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+INFO_FETCH = {"steam": _info_steam, "reviews": _info_reviews,
+              "protondb": _info_protondb, "rarity": _info_rarity}
+
+
+def game_info(app: str, cfg: dict, fetch: bool = True) -> dict:
+    """{"metacritic", "reviews", "protondb", "rarity"} for a game (missing keys = unknown).
+
+    fetch=False only reads what is already on disk (used for the game cards, so a refresh
+    of the whole library never goes to the internet)."""
+    if cfg.get("game_info") is False or not app.isdigit():
+        return {}
+    path = CACHE_DIR / "info" / f"{app}.json"
+    with _INFO_LOCKS_GUARD:
+        lock = _INFO_LOCKS.setdefault(app, threading.Lock())
+    with lock:   # two requests for the same game share one download
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        t = now()
+
+        def stale(src):
+            e = saved.get(src)
+            return not isinstance(e, dict) or t - int(e.get("time", 0)) > (
+                INFO_RETRY if e.get("failed") else INFO_TTL)
+        todo = [s for s in INFO_SOURCES if stale(s)] if fetch and not games_running() else []
+        if todo:
+            def get(src):
+                try:
+                    return {"time": t, "data": INFO_FETCH[src](app)}
+                except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, IndexError):
+                    old = saved.get(src) if isinstance(saved.get(src), dict) else {}
+                    return {"time": t, "failed": True, "data": old.get("data") or {}}  # keep old numbers
+            for src, entry in zip(todo, parallel(*[lambda s=s: get(s) for s in todo])):
+                saved[src] = entry
+            try:
+                write_atomic(path, json.dumps(saved).encode())
+            except OSError:
+                pass
+
+    def data(src):
+        e = saved.get(src)
+        return e.get("data") or {} if isinstance(e, dict) else {}
+    out = {}
+    if data("steam").get("metacritic"):
+        out["metacritic"] = data("steam")["metacritic"]
+    for src in ("reviews", "protondb", "rarity"):
+        if data(src):
+            out[src] = data(src)
+    return out
+
+
 # --------------------------------------------------------------------------- dashboard: web server
 
 UI_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -2448,6 +2585,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 finally:
                     cache.drop()
                 return self._json(200, {"ok": True, "message": msg})
+            if path == "/api/settings/game-info":   # scores/ratings from Steam + ProtonDB
+                on = bool(body.get("on"))
+                save_config({"game_info": on})
+                cfg["game_info"] = on
+                cache.drop()
+                return self._json(200, {"ok": True, "message": "Game info turned " + ("on" if on else "off")})
             if path == "/api/welcome/skip":
                 save_config({"setup_done": True})
                 cfg["setup_done"] = True

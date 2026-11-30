@@ -158,6 +158,27 @@ LOCALCONFIG_HEAD = '"UserLocalConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\
 LOCALCONFIG_TAIL = '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'
 
 
+# made-up scores, saved where gamesync keeps the real ones, so the demo never asks
+# Steam/ProtonDB about games that don't exist
+INFO = {"900110": (88, "Overwhelmingly Positive", 96, 9, 48210, "platinum"),
+        "900220": (79, "Very Positive", 89, 8, 12650, "gold"),
+        "900330": (71, "Mostly Positive", 76, 6, 3120, "silver"),
+        "900440": (None, "Mixed", 64, 5, 845, "platinum")}
+
+
+def demo_info(app, g, count, t):
+    mc, label, pct, score, reviews, tier = INFO[app]
+    rarity = {f"ACH_{i:02d}": round(max(0.4, 92 * (0.8 ** i)), 1) for i in range(count)}
+    entry = lambda data: {"time": t + 10 * 86400, "data": data}   # stays fresh for the recording
+    info = {"steam": entry({"metacritic": {"score": mc, "url": ""}} if mc else {}),
+            "reviews": entry({"label": label, "percent": pct, "count": reviews, "score": score}),
+            "protondb": entry({"tier": tier, "trending": tier, "reports": reviews // 40, "confidence": "strong"}),
+            "rarity": entry(rarity)}
+    path = DEMO / "cache/gamesync/info" / f"{app}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(info))
+
+
 def build():
     if DEMO.exists():
         shutil.rmtree(DEMO)
@@ -205,7 +226,8 @@ def build():
             cache.mkdir(parents=True, exist_ok=True)
             icon(g, i).save(cache / ic, quality=90)
             icon(g, i, gray=True).save(cache / icg, quality=90)
-            bits.append((str(i), K.KV_NONE, [("bit", K.KV_INT, i), ("display", K.KV_NONE, [
+            bits.append((str(i), K.KV_NONE, [("bit", K.KV_INT, i), ("name", K.KV_STRING, f"ACH_{i:02d}"),
+                                             ("display", K.KV_NONE, [
                 ("name", K.KV_NONE, [("english", K.KV_STRING, name)]),
                 ("desc", K.KV_NONE, [("english", K.KV_STRING, f"Earned in {g['name']}")]),
                 ("hidden", K.KV_STRING, "0"), ("icon", K.KV_STRING, ic), ("icon_gray", K.KV_STRING, icg)])]))
@@ -214,6 +236,7 @@ def build():
             ("id", K.KV_INT, 1), ("bits", K.KV_NONE, bits)])])])]
         (steam / "appcache/stats").mkdir(parents=True, exist_ok=True)
         (steam / f"appcache/stats/UserGameStatsSchema_{app}.bin").write_bytes(K.kv_dump(schema))
+        demo_info(app, g, len(names), real_now)
 
         if g["story"] == "not-setup":   # played a little before gamesync
             t = real_now - 86400

@@ -208,6 +208,67 @@ function artBox(g, kind = "header") {
   return h("div.art",
     src ? h("img", { src, alt: "", loading: "lazy" }) : h("div.placeholder", initials(g.name)));
 }
+// ---------- game info: scores and ratings (Steam, Metacritic, ProtonDB)
+const TIER_NAME = { native: "Native", platinum: "Platinum", gold: "Gold", silver: "Silver",
+  bronze: "Bronze", borked: "Borked", pending: "Pending" };
+const mcTone = (s) => (s >= 75 ? "good" : s >= 50 ? "mixed" : "bad");
+const reviewTone = (score) => (score >= 6 ? "good" : score === 5 ? "mixed" : "bad");
+const compact = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+
+function artRatings(g) {   // small pills on the game card's picture
+  const i = g.info || {};
+  const pills = [];
+  if (i.metacritic) pills.push(h("span.pill.mc", { dataset: { tone: mcTone(i.metacritic.score) },
+    title: `Metacritic score: ${i.metacritic.score}` }, String(i.metacritic.score)));
+  if (i.protondb) pills.push(h("span.pill.tier", { dataset: { tier: i.protondb.tier },
+    title: `Runs on Linux: ${TIER_NAME[i.protondb.tier]} (ProtonDB)` }, TIER_NAME[i.protondb.tier]));
+  return pills.length ? h("div.art-rates", ...pills) : null;
+}
+
+async function setGameInfo(on, app) {
+  try { toast((await api("/api/settings/game-info", { on })).message); }
+  catch (e) { toast(e.message, true); return; }
+  if (app) openDetail(app, true);
+  refresh();
+}
+
+function ratings(g) {
+  if (!g.info_enabled) {
+    const on = h("button.linkish", { type: "button" }, "Show scores from Steam and ProtonDB");
+    on.addEventListener("click", () => setGameInfo(true, g.app));
+    return h("div.rates-foot", on);
+  }
+  const i = g.info || {};
+  const tile = (href, label, value, sub, title) => h(href ? "a.rate" : "div.rate",
+    href ? { href, target: "_blank", rel: "noopener noreferrer", title } : { title },
+    h("div.label", label), h("div.value", ...value), h("div.sub", sub));
+  const tiles = [];
+  if (i.metacritic) {
+    tiles.push(tile(i.metacritic.url, "Metacritic",
+      [h("span.score", { dataset: { tone: mcTone(i.metacritic.score) } }, String(i.metacritic.score))],
+      "critics", i.metacritic.url ? "Open on Metacritic" : "Metacritic score"));
+  }
+  if (i.reviews) {
+    tiles.push(tile(`https://store.steampowered.com/app/${g.app}/#app_reviews_hash`, "Steam",
+      [h("span.swatch", { dataset: { tone: reviewTone(i.reviews.score) } }), `${i.reviews.percent}%`],
+      `${compact(i.reviews.count)} reviews`,
+      `${i.reviews.label}: ${i.reviews.percent}% of ${i.reviews.count.toLocaleString()} reviews are positive`));
+  }
+  if (i.protondb) {
+    const p = i.protondb;
+    const trend = p.trending && p.trending !== p.tier ? ` · lately ${TIER_NAME[p.trending]}` : "";
+    tiles.push(tile(`https://www.protondb.com/app/${g.app}`, "ProtonDB",
+      [h("span.swatch", { dataset: { tier: p.tier } }), TIER_NAME[p.tier]],
+      `${plural(p.reports, "report")}${trend}`,
+      `How well it runs on Linux, from ${p.reports.toLocaleString()} player reports. Open on ProtonDB`));
+  }
+  const off = h("button.linkish", { type: "button" }, "Turn off");
+  off.addEventListener("click", () => setGameInfo(false, g.app));
+  return h("div.rates-block",
+    tiles.length ? h("div.rates", ...tiles) : h("div.rates-foot", "No scores found for this game."),
+    h("div.rates-foot", "From Steam, Metacritic and ProtonDB · ", off));
+}
+
 const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
 
 function renderGames(o) {
@@ -224,7 +285,7 @@ function renderGames(o) {
     const meta = g.state === "elsewhere" ? `Since ${when(g.lock?.time)}` :
       s.cloud_time ? `Synced ${when(s.cloud_time)} · ${s.cloud_host}` : "Not synced yet";
     const card = h("article.card", { tabindex: "0", "aria-label": `${g.name}, ${g.state_text}` },
-      h("div", { style: "position:relative" }, artBox(g), stateBadge(g)),
+      h("div", { style: "position:relative" }, artBox(g), stateBadge(g), artRatings(g)),
       h("div.card-body",
         h("h3.card-title", { title: g.name }, g.name),
         statTiles(g),
@@ -521,7 +582,7 @@ async function openDetail(app, keepTab = false) {
     g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
     h("div", "Save folder: ", h("code", s.folder)));
 
-  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), actions, info);
+  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), ratings(g), actions, info);
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
@@ -580,10 +641,14 @@ function achievements(g) {
   const all = g.achievement_list;
   if (!all.length) return [h("div.empty", "Steam has no achievement list for this game on this PC yet.")];
   const got = all.filter((a) => a.unlocked).length;
+  const pct = (p) => (p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
+  const rarest = all.filter((a) => a.unlocked && a.percent != null).sort((x, y) => x.percent - y.percent)[0];
   return [
     h("div.ach-summary", h("b", `${got} / ${all.length}`),
       h("div.bar", h("i", { style: `width:${Math.round(100 * got / all.length)}%` })),
       h("span.muted", `${Math.round(100 * got / all.length)}%`)),
+    rarest ? h("div.rarest", "Rarest you have: ", h("b", rarest.name),
+      ` · only ${pct(rarest.percent)} of players`) : null,
     h("div.achs", ...all.map((a) => {
       const secret = a.hidden && !a.unlocked;
       const ic = a.unlocked ? a.icon : secret ? null : a.icon_gray;   // no spoilers
@@ -592,7 +657,9 @@ function achievements(g) {
         h("div", { style: "min-width:0" },
           h("div.n", { title: secret ? "Hidden achievement" : a.name }, secret ? "Hidden achievement" : a.name),
           h("div.s" + (a.unlocked ? ".ok" : ""), { title: a.desc },
-            a.unlocked ? `Unlocked ${a.time ? when(a.time) : ""}` : (secret ? "Keep playing to find out" : a.desc || "Locked"))));
+            a.unlocked ? `Unlocked ${a.time ? when(a.time) : ""}` : (secret ? "Keep playing to find out" : a.desc || "Locked"))),
+        a.percent != null ? h("div.pct" + (a.percent < 10 ? ".rare" : ""),
+          { title: `${a.percent}% of players have this${a.percent < 10 ? " (rare)" : ""}` }, pct(a.percent)) : null);
     })),
   ];
 }

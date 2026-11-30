@@ -265,6 +265,51 @@ dialog::backdrop { background: rgba(3, 6, 9, 0.62); backdrop-filter: blur(3px); 
 .ach .s { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ach .s.ok { color: var(--ok); }
 
+.ach .pct { margin-left: auto; flex: none; padding-left: 4px; font-size: 12px; font-weight: 650; color: var(--faint); font-variant-numeric: tabular-nums; }
+.ach .pct.rare { color: var(--warn); }
+.rarest { font-size: 13px; color: var(--muted); }
+.rarest b { color: var(--text); font-weight: 640; }
+
+/* ---------- game info: scores and ratings. Brand colors sit on fixed dark/colored
+   backgrounds, so they read the same in light and dark mode. */
+.art-rates { position: absolute; top: 10px; right: 10px; z-index: 1; display: flex; gap: 6px; }
+.pill { padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 750; line-height: 1.2;
+  background: rgba(8, 12, 16, 0.72); color: #e6edf3; backdrop-filter: blur(8px); font-variant-numeric: tabular-nums; }
+.pill.mc[data-tone="good"] { color: #7ddc4a; }
+.pill.mc[data-tone="mixed"] { color: #ffcc33; }
+.pill.mc[data-tone="bad"] { color: #ff7a7a; }
+.pill.tier[data-tier="native"] { color: #4ade80; }
+.pill.tier[data-tier="platinum"] { color: #c9d8ea; }
+.pill.tier[data-tier="gold"] { color: #e3c74a; }
+.pill.tier[data-tier="silver"] { color: #bdbdbd; }
+.pill.tier[data-tier="bronze"] { color: #e0955a; }
+.pill.tier[data-tier="borked"] { color: #ff7a7a; }
+.rates-block { display: grid; gap: 6px; }
+.rates { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; }
+.rate { display: block; padding: 9px 10px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line-soft);
+  min-width: 0; color: inherit; text-decoration: none; }
+a.rate:hover { border-color: var(--line); }
+a.rate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rate .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rate .value { display: flex; align-items: center; gap: 7px; margin-top: 3px; font-size: 16px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rate .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.score { display: inline-grid; place-items: center; min-width: 30px; height: 26px; padding: 0 5px; border-radius: 6px; color: #111; font-size: 15px; font-weight: 800; }
+.score[data-tone="good"] { background: #66cc33; }
+.score[data-tone="mixed"] { background: #ffcc33; }
+.score[data-tone="bad"] { background: #ff6b6b; }
+.swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; background: var(--faint); }
+.swatch[data-tone="good"] { background: #66c0f4; }
+.swatch[data-tone="mixed"] { background: #b9a074; }
+.swatch[data-tone="bad"] { background: #c35c2c; }
+.swatch[data-tier="native"] { background: #22c55e; }
+.swatch[data-tier="platinum"] { background: #b4c7dc; }
+.swatch[data-tier="gold"] { background: #cfb53b; }
+.swatch[data-tier="silver"] { background: #a6a6a6; }
+.swatch[data-tier="bronze"] { background: #cd7f32; }
+.swatch[data-tier="borked"] { background: #ef4444; }
+.rates-foot { font-size: 12px; color: var(--faint); }
+.rates-foot .linkish { font-size: 12px; }
+
 /* ---------- confirm dialog */
 .confirm { width: min(460px, calc(100vw - 24px)); padding: 22px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 30px 80px rgba(0, 0, 0, .5); }
 .confirm h3 { font-size: 17px; margin-bottom: 8px; }

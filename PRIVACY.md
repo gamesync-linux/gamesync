@@ -17,7 +17,14 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
 - Your game saves, achievements and playtime go **only to your own cloud account**, directly
   from your computer.
 - Achievement icons are downloaded from Steam's public image server.
-- **Nothing is sent to the gamesync authors or to anyone else.** gamesync has no server, no
+- **Game info** (optional, on by default): to show scores and ratings, the dashboard asks
+  Steam (Metacritic and review scores, how many players have each achievement) and
+  [ProtonDB](https://www.protondb.com) (how well the game runs on Linux) about a game when
+  you open its details. Only the game's public AppID is sent: no account, name or save data.
+  Like any website, those services see your IP address. Answers are kept on your computer
+  for 3 days, and nothing is asked while a game is running. Turn it off with **Turn off**
+  under the scores in the dashboard, or `"game_info": false` in `~/.config/gamesync/config.json`.
+- **Nothing is sent to the gamesync authors or to anyone else** besides the services above. gamesync has no server, no
   analytics, no tracking and no ads. The sign-in token from your cloud provider stays on your
   computer (in rclone's settings file).
 

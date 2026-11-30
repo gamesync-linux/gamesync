@@ -27,6 +27,13 @@ _TEST_STATE = Path(tempfile.mkdtemp(prefix="gamesync-test-"))
 gs.STATE_DIR, gs.LOG_FILE = _TEST_STATE, _TEST_STATE / "gamesync.log"
 gs.SERVICE_FILE = _TEST_STATE / "service.json"
 gs._RC.update(client=None, checked=True)    # never talk to a real running service
+gs.CACHE_DIR = _TEST_STATE / "cache"         # never write into the real cache
+
+
+def _offline(app):
+    raise OSError("tests never go online")
+for _src in gs.INFO_FETCH:                    # game info: no Steam/ProtonDB requests in tests
+    gs.INFO_FETCH[_src] = _offline
 
 T0, T1, T2, T24, T27 = 1795737625, 1795796971, 1795798169, 1795793719, 1795795397
 
@@ -724,6 +731,16 @@ class DashboardServerTests(FakeSteamCase):
         self.assertEqual(status, 200)
         self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
 
+    def test_game_info_switch(self):
+        with mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"):
+            self.assertEqual(self.req("GET", "/api/games/42")[1]["info_enabled"], True)
+            self.assertEqual(self.req("POST", "/api/settings/game-info", {"on": False})[0], 200)
+            self.assertIs(json.loads((self.tmp / "cfg.json").read_text())["game_info"], False)
+            g = self.req("GET", "/api/games/42")[1]
+            self.assertEqual((g["info_enabled"], g["info"]), (False, {}))
+            self.req("POST", "/api/settings/game-info", {"on": True})
+            self.assertEqual(self.req("GET", "/api/games/42")[1]["info_enabled"], True)
+
     def test_login_code_is_single_use(self):
         code = self.req("POST", "/api/login-code", {})[1]["code"]
         status, _, r = self.req("GET", f"/login?code={code}", token=None)
@@ -758,6 +775,100 @@ class DashboardServerTests(FakeSteamCase):
         self.assertEqual((game.saves / "slot.save").read_text(), "level 1")
         self.assertEqual(gs.cloud_meta(game)["rev"], 3)
         self.assertEqual(self.req("POST", "/api/games/42/restore", {"backup": "../x"})[0], 409)
+
+
+class GameInfoTests(unittest.TestCase):
+    """Scores and ratings: cached on disk, never fetched while playing, can be turned off."""
+
+    def setUp(self):
+        self.saved_cache = gs.CACHE_DIR
+        gs.CACHE_DIR = Path(tempfile.mkdtemp())
+        self.calls = []
+
+        def src(name, data):
+            def f(app):
+                self.calls.append(name)
+                if isinstance(data, Exception):
+                    raise data
+                return data
+            return f
+        self.fetchers = {
+            "steam": src("steam", {"metacritic": {"score": 84, "url": "https://www.metacritic.com/game/x"}}),
+            "reviews": src("reviews", {"label": "Very Positive", "percent": 91, "count": 40161, "score": 8}),
+            "protondb": src("protondb", {"tier": "platinum", "trending": "gold", "reports": 282, "confidence": "strong"}),
+            "rarity": src("rarity", {"ACH_A": 94.2, "ACH_B": 3.1}),
+        }
+        self.patch = mock.patch.dict(gs.INFO_FETCH, self.fetchers)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        shutil.rmtree(gs.CACHE_DIR, ignore_errors=True)
+        gs.CACHE_DIR = self.saved_cache
+
+    def test_fetches_once_then_uses_the_disk(self):
+        with mock.patch.object(gs, "games_running", return_value=[]):
+            info = gs.game_info("42", {})
+            self.assertEqual(info["metacritic"]["score"], 84)
+            self.assertEqual(info["protondb"]["tier"], "platinum")
+            self.assertEqual(info["rarity"]["ACH_B"], 3.1)
+            self.assertEqual(sorted(self.calls), ["protondb", "rarity", "reviews", "steam"])
+            self.calls.clear()
+            self.assertEqual(gs.game_info("42", {}), info)
+            self.assertEqual(self.calls, [])
+
+    def test_cards_and_playing_never_fetch(self):
+        with mock.patch.object(gs, "games_running", return_value=[]):
+            self.assertEqual(gs.game_info("42", {}, fetch=False), {})
+        with mock.patch.object(gs, "games_running", return_value=["7"]):
+            self.assertEqual(gs.game_info("42", {}), {})
+        self.assertEqual(self.calls, [])
+
+    def test_turned_off(self):
+        self.assertEqual(gs.game_info("42", {"game_info": False}), {})
+        self.assertEqual(self.calls, [])
+
+    def test_failed_source_keeps_old_numbers_and_retries_later(self):
+        with mock.patch.object(gs, "games_running", return_value=[]):
+            gs.game_info("42", {})
+            path = gs.CACHE_DIR / "info" / "42.json"
+            saved = json.loads(path.read_text())
+            for e in saved.values():
+                e["time"] -= gs.INFO_TTL + 1          # everything is old now
+            path.write_text(json.dumps(saved))
+            gs.INFO_FETCH["protondb"] = lambda app: (_ for _ in ()).throw(OSError("offline"))
+            info = gs.game_info("42", {})
+            self.assertEqual(info["protondb"]["tier"], "platinum")   # old numbers kept
+            self.assertTrue(json.loads(path.read_text())["protondb"]["failed"])
+            self.calls.clear()
+            gs.game_info("42", {})
+            self.assertEqual(self.calls, [])            # not retried right away
+
+    def test_achievement_rarity_by_api_name(self):
+        schema = [{"stat": 1, "bit": 0, "api": "ACH_A", "name": "A"},
+                  {"stat": 1, "bit": 1, "api": "ACH_B", "name": "B"},
+                  {"stat": 1, "bit": 2, "api": "", "name": "C"}]
+        view = gs.achievements_view(schema, {1: {"type": gs.KV_INT, "data": 0b10, "times": {1: 5}}},
+                                    {"ACH_A": 94.2, "ACH_B": 3.1})
+        by = {a["name"]: a for a in view}
+        self.assertEqual(by["B"]["percent"], 3.1)
+        self.assertTrue(by["B"]["unlocked"])
+        self.assertEqual(by["A"]["percent"], 94.2)
+        self.assertIsNone(by["C"]["percent"])
+
+    def test_parsers_ignore_odd_answers(self):
+        with mock.patch.object(gs, "fetch_json", return_value={"42": {"success": True, "data": {
+                "metacritic": {"score": 84, "url": "javascript:alert(1)"}}}}):
+            self.assertEqual(gs._info_steam("42"), {"metacritic": {"score": 84, "url": ""}})
+        with mock.patch.object(gs, "fetch_json", return_value={"42": {"success": False}}):
+            self.assertEqual(gs._info_steam("42"), {})
+        with mock.patch.object(gs, "fetch_json", return_value={"tier": "<b>x</b>"}):
+            self.assertEqual(gs._info_protondb("42"), {})
+        with mock.patch.object(gs, "fetch_json", return_value={"response": {"store_items": [{}]}}):
+            self.assertEqual(gs._info_reviews("42"), {})
+        with mock.patch.object(gs, "fetch_json", return_value={"achievementpercentages": {
+                "achievements": [{"name": "A", "percent": "12.34"}, {"name": "B", "percent": "x"}]}}):
+            self.assertEqual(gs._info_rarity("42"), {"A": 12.3})
 
 
 @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
