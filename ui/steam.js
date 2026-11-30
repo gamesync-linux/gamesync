@@ -28,6 +28,8 @@
   var busy = {};              // app -> action running
   var notes = {};             // app -> {text, level} after an action
   var focusApp = null;        // game to highlight when the panel opens from the badge
+  var expanded = {};          // app -> true when "More" is open
+  var details = {};           // app -> {data, at, loading, error}: the game's full report
 
   function log() {
     try { console.log.apply(console, ["[gamesync]"].concat([].slice.call(arguments))); } catch (e) {}
@@ -197,6 +199,7 @@
       ".gs-check{margin:4px 14px 8px;padding:9px 11px;border-radius:6px;background:rgba(251,191,36,.08);",
       "border-left:3px solid var(--gs-warn);}",
       ".gs-check.error{background:rgba(248,113,113,.08);border-left-color:var(--gs-err);}",
+      ".gs-check.update{background:rgba(94,234,212,.08);border-left-color:var(--gs-accent);}",
       ".gs-check b{display:block;font-size:12.5px;}",
       ".gs-check span{display:block;margin-top:3px;font-size:12px;color:var(--gs-muted);line-height:1.4;}",
       ".gs-empty{padding:18px 14px;color:var(--gs-muted);line-height:1.5;}",
@@ -216,6 +219,30 @@
       "#" + BADGE_ID + ".gs-plain .gs-badge-label{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#dcdedf;}",
       "#" + BADGE_ID + ".gs-plain .gs-badge-value{font-size:12px;color:#8b929a;}",
       ".gs-game.gs-focus{background:rgba(94,234,212,.07);box-shadow:inset 3px 0 0 var(--gs-accent);}",
+      // scores and "More"
+      ".gs-facts{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px;}",
+      ".gs-fact{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:4px;",
+      "background:var(--gs-bg3);font-size:11.5px;color:var(--gs-text);white-space:nowrap;}",
+      ".gs-mc{display:inline-block;min-width:22px;padding:0 3px;border-radius:3px;text-align:center;",
+      "color:#111;font-weight:800;}",
+      ".gs-mc.good{background:#66cc33;}.gs-mc.mixed{background:#ffcc33;}.gs-mc.bad{background:#ff6b6b;}",
+      ".gs-sw{width:9px;height:9px;border-radius:2px;background:var(--gs-faint);}",
+      ".gs-sw.good{background:#66c0f4;}.gs-sw.mixed{background:#b9a074;}.gs-sw.bad{background:#c35c2c;}",
+      ".gs-sw.native{background:#22c55e;}.gs-sw.platinum{background:#b4c7dc;}.gs-sw.gold{background:#cfb53b;}",
+      ".gs-sw.silver{background:#a6a6a6;}.gs-sw.bronze{background:#cd7f32;}.gs-sw.borked{background:#ef4444;}",
+      ".gs-more{margin-top:9px;padding:10px 11px;border-radius:6px;background:var(--gs-bg2);display:grid;gap:9px;",
+      "grid-template-columns:minmax(0,1fr);}",
+      ".gs-more>div{min-width:0;}",
+      ".gs-k{font-size:10.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--gs-faint);",
+      "margin-bottom:4px;}",
+      ".gs-line{display:flex;justify-content:space-between;gap:10px;font-size:12px;line-height:1.5;}",
+      ".gs-line span{min-width:0;color:var(--gs-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
+      ".gs-line b{flex:none;}",
+      ".gs-line b{font-weight:700;white-space:nowrap;}",
+      ".gs-line .gs-me{color:var(--gs-accent);font-weight:700;}",
+      ".gs-bar{height:4px;margin:4px 0;border-radius:3px;background:var(--gs-bg3);overflow:hidden;}",
+      ".gs-bar i{display:block;height:100%;border-radius:3px;background:var(--gs-accent);}",
+      ".gs-dim{color:var(--gs-faint);}",
       // toasts
       "#" + TOASTS_ID + "{position:fixed;right:18px;bottom:18px;z-index:99991;display:flex;flex-direction:column;",
       "gap:8px;pointer-events:none;}",
@@ -410,7 +437,9 @@
       e.stopPropagation();
       focusApp = app;
       if (panelOpen()) closePanel();
+      expanded[app] = true;   // opened from this game's page: show its details right away
       openPanel();
+      loadDetail(app);
     }
     b.addEventListener("click", open);
     b.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") open(e); });
@@ -557,6 +586,105 @@
     });
   }
 
+  var TIER = { native: "Native", platinum: "Platinum", gold: "Gold", silver: "Silver",
+    bronze: "Bronze", borked: "Borked", pending: "Pending" };
+  function mcTone(n) { return n >= 75 ? "good" : n >= 50 ? "mixed" : "bad"; }
+  function reviewTone(n) { return n >= 6 ? "good" : n === 5 ? "mixed" : "bad"; }
+  function pct(p) { return (p < 10 ? p.toFixed(1) : String(Math.round(p))) + "%"; }
+
+  function fact(parts, title) {
+    var f = h("span", "gs-fact");
+    if (title) f.title = title;
+    parts.forEach(function (x) { f.appendChild(typeof x === "string" ? document.createTextNode(x) : x); });
+    return f;
+  }
+
+  // Metacritic, Steam reviews, ProtonDB and "usually play" as small chips
+  function facts(info) {
+    info = info || {};
+    var out = h("div", "gs-facts");
+    if (info.metacritic) out.appendChild(fact([h("span", "gs-mc " + mcTone(info.metacritic.score),
+      String(info.metacritic.score))], "Metacritic score"));
+    if (info.reviews) out.appendChild(fact([h("span", "gs-sw " + reviewTone(info.reviews.score)),
+      info.reviews.percent + "%"], "Steam reviews: " + info.reviews.label + " (" + info.reviews.count + " reviews)"));
+    if (info.protondb && TIER[info.protondb.tier]) out.appendChild(fact([h("span", "gs-sw " + info.protondb.tier),
+      TIER[info.protondb.tier]], "How well it runs on Linux (ProtonDB)"));
+    if (info.usual && info.usual.median) out.appendChild(fact(["~" + hours(info.usual.median)],
+      "How long players usually play it (SteamSpy)"));
+    return out.children.length ? out : null;
+  }
+
+  function line(left, right, leftCls) {
+    var l = h("div", "gs-line");
+    var sp = h("span", leftCls || null, left);
+    sp.title = left;   // full text when it's cut short
+    l.appendChild(sp);
+    l.appendChild(h("b", null, right));
+    return l;
+  }
+
+  function loadDetail(app) {
+    var d = details[app];
+    if (d && (d.loading || Date.now() - d.at < 60000)) return;
+    details[app] = { data: d && d.data, at: Date.now(), loading: true };
+    call("GET", "/api/games/" + app).then(function (r) {
+      details[app] = { data: r, at: Date.now() };
+    }).catch(function (e) {
+      details[app] = { data: d && d.data, at: Date.now(), error: e.message };
+    }).then(render);
+  }
+
+  // the "More" part of a game: playtime by PC, usual playtime, easiest achievements left
+  function moreBlock(g) {
+    var box = h("div", "gs-more");
+    var d = details[g.app] || {};
+    var r = d.data;
+    if (!r) {
+      box.appendChild(h("div", "gs-dim", d.error ? "Couldn't load: " + d.error : "Loading…"));
+      return box;
+    }
+    var p = r.playtime || {};
+    var mine = Math.max(p.local || 0, p.cloud || 0);
+    var u = (r.info || {}).usual;
+    if (u && u.median) {
+      var sec = h("div");
+      sec.appendChild(h("div", "gs-k", "Players usually play"));
+      sec.appendChild(line("You: " + hours(mine), "~" + hours(u.median)));
+      var bar = h("div", "gs-bar"), fill = h("i");
+      fill.style.width = Math.min(100, Math.round(100 * mine / u.median)) + "%";
+      bar.appendChild(fill);
+      sec.appendChild(bar);
+      sec.title = "Median playtime of people who own it on Steam (SteamSpy estimate). Not the same as time to beat.";
+      box.appendChild(sec);
+    }
+    if ((p.pcs || []).length) {
+      var pcs = h("div");
+      pcs.appendChild(h("div", "gs-k", "Playtime by PC"));
+      p.pcs.forEach(function (pc) {
+        var name = pc.name + (pc.this_pc ? " (this PC)" : "") +
+          [pc.device, pc.os].filter(Boolean).map(function (x) { return " · " + x; }).join("");
+        pcs.appendChild(line(name, hours(pc.minutes), pc.this_pc ? "gs-me" : null));
+      });
+      if (p.untracked) pcs.appendChild(line("Not tracked (earlier)", hours(p.untracked), "gs-dim"));
+      box.appendChild(pcs);
+    }
+    var next = (r.achievement_list || []).filter(function (a) {
+      return !a.unlocked && !a.hidden && a.percent != null;
+    }).sort(function (x, y) { return y.percent - x.percent; }).slice(0, 3);
+    if (next.length) {
+      var ach = h("div");
+      ach.appendChild(h("div", "gs-k", "Easiest achievements left"));
+      next.forEach(function (a) {
+        var l = line(a.name, pct(a.percent) + " have it");
+        l.title = a.desc || "";
+        ach.appendChild(l);
+      });
+      box.appendChild(ach);
+    }
+    if (!box.children.length) box.appendChild(h("div", "gs-dim", "Nothing more to show for this game yet."));
+    return box;
+  }
+
   function gameRow(g) {
     var row = h("div", "gs-game" + (focusApp && String(focusApp) === String(g.app) ? " gs-focus" : ""));
     row.setAttribute("data-app", g.app);
@@ -580,6 +708,8 @@
     var m = h("div", "gs-meta", meta.join(" · "));
     if (line2.length) { m.appendChild(document.createElement("br")); m.appendChild(document.createTextNode(line2.join(" · "))); }
     info.appendChild(m);
+    var f = facts(g.info);
+    if (f) info.appendChild(f);
 
     var actions = h("div", "gs-actions");
     var running = busy[g.app];
@@ -597,7 +727,18 @@
       button("Upload now", "push", g.state === "changed" || g.state === "not-uploaded");
       if (s.cloud_rev) button("Download", "pull", g.state === "cloud-newer");
     }
-    if (actions.children.length) info.appendChild(actions);
+    var open = !!expanded[g.app];
+    var more = h("button", "gs-btn", open ? "Less ▴" : "More ▾");
+    more.type = "button";
+    more.setAttribute("aria-expanded", String(open));
+    more.addEventListener("click", function () {
+      expanded[g.app] = !expanded[g.app];
+      if (expanded[g.app]) loadDetail(g.app);
+      render();
+    });
+    actions.appendChild(more);
+    info.appendChild(actions);
+    if (open) info.appendChild(moreBlock(g));
     if (playing) info.appendChild(h("div", "gs-note", "Syncs by itself when you close the game."));
     var n = notes[g.app];
     if (n) info.appendChild(h("div", "gs-note " + n.level, n.text));
@@ -608,6 +749,8 @@
   function render() {
     var panel = document.getElementById(PANEL_ID);
     if (!panel) return;
+    var oldBody = panel.querySelector(".gs-body");
+    var keepScroll = oldBody ? oldBody.scrollTop : 0;
     panel.textContent = "";
     var o = overall(last);
 
@@ -640,6 +783,15 @@
     } else if (!last) {
       body.appendChild(h("div", "gs-empty", "Loading your games…"));
     } else {
+      var up = last.update;
+      if (up && up.available) {
+        var ub = h("div", "gs-check update");
+        ub.appendChild(h("b", null, "gamesync " + up.latest + " is available"));
+        ub.appendChild(h("span", null, up.how === "auto" ? "Open the dashboard and press Update now."
+          : up.how === "git" ? "Update with git pull in " + up.dir + "."
+          : "Run the install command again to update."));
+        body.appendChild(ub);
+      }
       var problems = (last.checks || []).filter(function (c) { return c.level === "warn" || c.level === "error"; });
       problems.forEach(function (c) {
         var box = h("div", "gs-check" + (c.level === "error" ? " error" : ""));
@@ -673,6 +825,7 @@
     });
     foot.appendChild(dash);
     panel.appendChild(foot);
+    body.scrollTop = keepScroll;
     if (focusApp) {
       var f = body.querySelector(".gs-focus");
       if (f && f.scrollIntoView) f.scrollIntoView({ block: "nearest" });

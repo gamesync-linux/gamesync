@@ -34,6 +34,8 @@ def _offline(app):
     raise OSError("tests never go online")
 for _src in gs.INFO_FETCH:                    # game info: no Steam/ProtonDB requests in tests
     gs.INFO_FETCH[_src] = _offline
+_real_latest_version = gs.latest_version
+gs.latest_version = lambda: _offline(None)    # update checks: never ask GitHub in tests
 
 T0, T1, T2, T24, T27 = 1795737625, 1795796971, 1795798169, 1795793719, 1795795397
 
@@ -531,6 +533,92 @@ class PlaytimeFollowTests(FakeSteamCase):
         self.assertTrue((gs.STATE_DIR / "playtime-follow/42").exists())
 
 
+class UpdateTests(unittest.TestCase):
+    """Once-a-day check for a new version on GitHub, and updating from the dashboard."""
+
+    def setUp(self):
+        self.old_state = gs.STATE_DIR
+        gs.STATE_DIR = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(gs.STATE_DIR, ignore_errors=True)
+        gs.STATE_DIR = self.old_state
+
+    def fake_get(self, data):
+        r = mock.MagicMock()
+        r.__enter__.return_value.read.return_value = data
+        return mock.patch.object(gs.urllib.request, "urlopen", return_value=r)
+
+    def test_versions(self):
+        self.assertGreater(gs.version_tuple("0.10.0"), gs.version_tuple("0.9.9"))
+        self.assertEqual(gs.version_tuple("junk"), ())
+        self.assertEqual(gs.version_tuple(gs.VERSION) > (), True)
+        with self.fake_get(b'#!/usr/bin/env python3\nVERSION = "1.2.3"\nrest') as get:
+            self.assertEqual(_real_latest_version(), "1.2.3")
+            self.assertEqual(get.call_args[0][0].get_header("Range"), "bytes=0-8191")
+        with self.fake_get(b"<html>rate limited</html>"), self.assertRaises(ValueError):
+            _real_latest_version()
+        # the real file keeps VERSION near the top, so the small download finds it
+        head = (HERE.parent / "gamesync").read_bytes()[:8192]
+        self.assertRegex(head.decode("utf-8", "replace"), r'(?m)^VERSION = "\d+\.\d+\.\d+"$')
+
+    def test_checks_once_a_day(self):
+        cfg = {}
+        with mock.patch.object(gs, "latest_version", return_value="99.0.0") as latest, \
+             mock.patch.object(gs, "games_running", return_value=[]):
+            self.assertTrue(gs.update_check_tick(cfg))
+            self.assertFalse(gs.update_check_tick(cfg))           # not again today
+            self.assertEqual(latest.call_count, 1)
+            u = gs.update_status(cfg)
+            self.assertEqual((u["latest"], u["available"], u["how"]), ("99.0.0", True, "git"))
+            with mock.patch.object(gs, "now", return_value=gs.now() + gs.UPDATE_EVERY + 1):
+                self.assertTrue(gs.update_check_tick(cfg))
+            self.assertFalse(gs.update_check_tick({"update_check": False}, force=True))
+            self.assertFalse(gs.update_status({"update_check": False})["available"])
+        with mock.patch.object(gs, "latest_version", return_value=gs.VERSION):
+            gs.update_check_tick(cfg, force=True)
+            self.assertFalse(gs.update_status(cfg)["available"])  # same version: nothing to do
+
+    def test_no_check_while_playing_and_retry_after_failure(self):
+        with mock.patch.object(gs, "games_running", return_value=["42"]), \
+             mock.patch.object(gs, "latest_version", return_value="99.0.0") as latest:
+            self.assertFalse(gs.update_check_tick({}))
+            latest.assert_not_called()
+        with mock.patch.object(gs, "games_running", return_value=[]), \
+             mock.patch.object(gs, "latest_version", side_effect=OSError("offline")):
+            self.assertTrue(gs.update_check_tick({}))
+        self.assertTrue(gs._read_update()["failed"])
+        with mock.patch.object(gs, "games_running", return_value=[]), \
+             mock.patch.object(gs, "latest_version", return_value="99.0.0"), \
+             mock.patch.object(gs, "now", return_value=gs.now() + gs.UPDATE_RETRY + 1):
+            self.assertTrue(gs.update_check_tick({}))              # retried after 6 h, not 24 h
+        self.assertEqual(gs._read_update(), {"checked": gs._read_update()["checked"], "latest": "99.0.0"})
+
+    def test_update_runs_the_installer_and_hands_over_the_login(self):
+        token = "t" * 43
+        with mock.patch.object(gs, "install_kind", return_value="git"), self.assertRaises(gs.GameSyncError):
+            gs.start_update(token)
+        script = b'#!/usr/bin/env bash\nREPO="gamesync-linux/gamesync"\n'
+        with mock.patch.object(gs, "install_kind", return_value="auto"), self.fake_get(script), \
+             mock.patch.object(gs.shutil, "which", return_value="/usr/bin/systemd-run"), \
+             mock.patch.object(gs.subprocess, "Popen") as popen:
+            gs.start_update(token)
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd[:3], ["systemd-run", "--user", "--collect"])
+        self.assertIn("--setenv=GAMESYNC_NO_PACKAGES=1", cmd)
+        self.assertEqual(cmd[-2], str(gs.STATE_DIR / "update/get.sh"))
+        self.assertEqual((gs.STATE_DIR / "update/get.sh").read_bytes(), script)
+        handover = gs.STATE_DIR / "update/handover.json"
+        self.assertEqual(handover.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(gs.take_handover_token(), token)
+        self.assertIsNone(gs.take_handover_token())               # used once
+        with mock.patch.object(gs, "install_kind", return_value="auto"), self.fake_get(b"<html>"), \
+             self.assertRaises(gs.GameSyncError):
+            gs.start_update(token)                                # a broken download never runs
+        handover.write_text(json.dumps({"token": token, "until": gs.now() - 1}))
+        self.assertIsNone(gs.take_handover_token())               # too old
+
+
 class CloudRedirectGuardTests(FakeSteamCase):
     """Steam's file for app 42 has unlocks 0 and 2; CloudRedirect's copy only has 0."""
 
@@ -862,6 +950,23 @@ class DashboardServerTests(FakeSteamCase):
             self.assertEqual((g["info_enabled"], g["info"]), (False, {}))
             self.req("POST", "/api/settings/game-info", {"on": True})
             self.assertEqual(self.req("GET", "/api/games/42")[1]["info_enabled"], True)
+
+    def test_update_settings(self):
+        with mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"), \
+             mock.patch.object(gs, "latest_version", return_value="99.0.0"):
+            u = self.req("GET", "/api/overview")[1]["update"]
+            self.assertEqual(u["current"], gs.VERSION)
+            r = self.req("POST", "/api/update/check", {})[1]
+            self.assertTrue(r["update"]["available"])
+            self.assertIn("99.0.0", r["message"])
+            self.req("POST", "/api/settings/update-check", {"on": False})
+            self.assertIs(json.loads((self.tmp / "cfg.json").read_text())["update_check"], False)
+            u = self.req("GET", "/api/overview")[1]["update"]
+            self.assertEqual((u["enabled"], u["available"]), (False, False))
+            self.req("POST", "/api/settings/update-check", {"on": True})
+        # a git checkout can't update itself from the page
+        status, r, _ = self.req("POST", "/api/update", {})
+        self.assertNotEqual(status, 200)
 
     def test_login_code_is_single_use(self):
         code = self.req("POST", "/api/login-code", {})[1]["code"]

@@ -64,7 +64,8 @@ No. It can only see the files it creates itself (a folder called `GameSync`). No
 sent anywhere except your own cloud. See the [privacy policy](PRIVACY.md).
 
 **How do I update?**
-Run the install line again. Your settings are kept.
+The dashboard tells you when a new version is out (it checks GitHub once a day) and has an
+**Update now** button. You can also run the install line again. Your settings are kept.
 
 **I played on two PCs and something looks wrong.**
 Open the dashboard, click the game, and use **Restore** on a backup. Your current saves are
@@ -150,7 +151,9 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   the right button for each case (Sync now, Download, Set up, Remove lock).
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
   up first), what gamesync did on this PC, and the full achievement list with unlock dates
-  and how many players have each one (rare ones in yellow). Locked hidden achievements stay hidden.
+  and how many players have each one (rare ones in yellow). Sort it by recent, most common or
+  rarest, and see the **easiest achievements left** (the locked ones most players have).
+  Locked hidden achievements stay hidden.
 - **Playtime by PC**: how long you played on each PC, with its type and system (Desktop ·
   Omarchy, Steam Deck · SteamOS…). Counted from v0.7.0 on, for games started through
   `gamesync run`; earlier time shows as "Not tracked". `gamesync status` shows it too.
@@ -199,7 +202,9 @@ Lumen's moon, if you use Lumen). Its dot shows the status at a glance: green whe
 everything is in sync, yellow when something needs a look, red for a problem.
 
 - **Click it** for a panel with your synced games: last upload, achievements, playtime,
-  and **Upload now** / **Download** buttons. **Open dashboard** opens the full page.
+  scores, and **Upload now** / **Download** buttons. **More** shows how long players usually
+  play it, your playtime by PC and the easiest achievements left. **Open dashboard** opens
+  the full page.
 - **On a synced game's library page**, a GAMESYNC item sits next to Play Time and
   Achievements ("In sync · uploaded 5 min ago"). Its icon turns yellow or red when the game
   needs a look; click it to open the panel on that game.
@@ -278,6 +283,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
 | `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
+| `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `setup_done` | `false` shows the welcome page again |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`

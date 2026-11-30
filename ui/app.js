@@ -165,9 +165,78 @@ function renderChips(o) {
     h("span.chip", o.remote || "No cloud yet"));
 }
 
+// ---------- updates
+let updating = false;
+
+function updateBanner(o) {
+  const u = o.update;
+  if (!u || !u.available) return null;
+  const how = u.how === "auto" ? null : u.how === "git"
+    ? h("span", "Update with ", h("code", "git pull"), " in ", h("code", u.dir))
+    : h("span", "Run the install command again to update.");
+  const kids = [h("span.icon", icon("up")),
+    h("div.text", h("strong", `gamesync ${u.latest} is available`),
+      h("span", `You have ${u.current}. `,
+        h("a", { href: u.changes, target: "_blank", rel: "noopener noreferrer" }, "See what's new"),
+        how ? " · " : "", how))];
+  if (u.how === "auto") {
+    const b = h("button.btn.small.primary", { type: "button" }, updating ? "Updating…" : "Update now");
+    b.disabled = updating;
+    b.addEventListener("click", () => runUpdate(b, u.current));
+    kids.push(b);
+  }
+  const off = h("button.linkish", { type: "button", title: "Stop checking GitHub for new versions" }, "Turn off");
+  off.addEventListener("click", () => setUpdateCheck(false));
+  kids.push(off);
+  return h("div.alert.update", ...kids);
+}
+
+async function runUpdate(btn, from) {
+  const r = await run(btn, () => api("/api/update", {}));
+  if (!r) return;
+  updating = true;
+  btn.disabled = true;
+  btn.textContent = "Updating…";
+  toast(r.message);
+  const until = Date.now() + 180000;
+  while (Date.now() < until) {   // the service restarts with the new version
+    await new Promise((ok) => setTimeout(ok, 3000));
+    try {
+      const res = await fetch("/api/overview", { credentials: "same-origin" });
+      if (res.ok && (await res.json()).version !== from) { location.reload(); return; }
+    } catch (e) { /* restarting */ }
+  }
+  updating = false;
+  toast("The update didn't finish. Details: ~/.local/state/gamesync/update/update.log", true);
+  refresh();
+}
+
+async function setUpdateCheck(on) {
+  const r = await run(null, () => api("/api/settings/update-check", { on }));
+  if (r) toast(r.message);
+  refresh();
+}
+
+function updateFoot(o) {
+  const u = o.update;
+  if (!u) return null;
+  if (!u.enabled) {
+    const on = h("button.linkish", { type: "button" }, "Turn on update checks");
+    on.addEventListener("click", () => setUpdateCheck(true));
+    return h("span", on);
+  }
+  const b = h("button.linkish", { type: "button" }, "Check for updates");
+  b.addEventListener("click", async () => {
+    const r = await run(b, () => api("/api/update/check", {}));
+    if (r) { toast(r.message); refresh(); }
+  });
+  return h("span", b);
+}
+
 function renderAlerts(o) {
   const items = o.checks.filter((c) => c.level === "warn" || c.level === "error");
-  $("#alerts").replaceChildren(...items.map((c) => {
+  const banner = updateBanner(o);
+  $("#alerts").replaceChildren(...(banner ? [banner] : []), ...items.map((c) => {
     const kids = [h("span.icon", icon(c.level === "error" ? "error" : "warn")),
       h("div.text", h("strong", c.title), h("span", c.detail))];
     if (c.fix) {
@@ -361,7 +430,7 @@ function renderChecks(o) {
   $("#checks").replaceChildren(...o.checks.map((c) =>
     h("div.check", { dataset: { level: c.level } }, h("span.ico", icon(ic[c.level])),
       h("div", h("div.t", c.title), h("div.d", c.detail)))));
-  $("#foot").replaceChildren(h("span", `gamesync ${o.version}`), h("span", `Cloud folder: ${o.remote}`),
+  $("#foot").replaceChildren(...[h("span", `gamesync ${o.version}`), updateFoot(o)].filter(Boolean), h("span", `Cloud folder: ${o.remote}`),
     h("span", "Log: ~/.local/state/gamesync/gamesync.log"));
 }
 
@@ -682,30 +751,64 @@ function timeline(g) {
   return list;
 }
 
+let achSort = "recent";
+const ACH_SORTS = [["recent", "Recent"], ["common", "Most common"], ["rare", "Rarest"]];
+const achPct = (p) => (p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
+
+function achRow(g, a) {
+  const secret = a.hidden && !a.unlocked;
+  const ic = a.unlocked ? a.icon : secret ? null : a.icon_gray;   // no spoilers
+  return h("div.ach" + (a.unlocked ? "" : ".locked"),
+    ic ? h("img", { src: `/api/games/${g.app}/icon/${ic}`, alt: "", loading: "lazy" }) : h("div.noicon", "?"),
+    h("div", { style: "min-width:0" },
+      h("div.n", { title: secret ? "Hidden achievement" : a.name }, secret ? "Hidden achievement" : a.name),
+      h("div.s" + (a.unlocked ? ".ok" : ""), { title: a.desc },
+        a.unlocked ? `Unlocked ${a.time ? when(a.time) : ""}` : (secret ? "Keep playing to find out" : a.desc || "Locked"))),
+    a.percent != null ? h("div.pct" + (a.percent < 10 ? ".rare" : ""),
+      { title: `${a.percent}% of players have this${a.percent < 10 ? " (rare)" : ""}` }, achPct(a.percent)) : null);
+}
+
+function sortedAchs(all) {
+  if (achSort === "recent") return all;   // the server's order: newest unlocks first, then locked
+  const dir = achSort === "common" ? -1 : 1;
+  return [...all].sort((x, y) => (x.percent == null) - (y.percent == null) || dir * (x.percent - y.percent));
+}
+
 function achievements(g) {
   const all = g.achievement_list;
   if (!all.length) return [h("div.empty", "Steam has no achievement list for this game on this PC yet.")];
   const got = all.filter((a) => a.unlocked).length;
-  const pct = (p) => (p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
+  const hasPct = all.some((a) => a.percent != null);
   const rarest = all.filter((a) => a.unlocked && a.percent != null).sort((x, y) => x.percent - y.percent)[0];
+  // the locked ones most players have: a good "what to go for next" list (hidden ones left out: no spoilers)
+  const next = all.filter((a) => !a.unlocked && !a.hidden && a.percent != null)
+    .sort((x, y) => y.percent - x.percent).slice(0, 3);
+  const list = h("div.achs");
+  const fill = () => list.replaceChildren(...sortedAchs(all).map((a) => achRow(g, a)));
+  fill();
+  let sorter = null;
+  if (hasPct) {
+    sorter = h("div.tabs.small", { role: "group", "aria-label": "Sort achievements" });
+    for (const [id, label] of ACH_SORTS) {
+      const b = h("button.tab", { type: "button", "aria-pressed": String(achSort === id) }, label);
+      b.addEventListener("click", () => {
+        achSort = id;
+        for (const x of sorter.children) x.setAttribute("aria-pressed", String(x === b));
+        fill();
+      });
+      sorter.append(b);
+    }
+  }
   return [
     h("div.ach-summary", h("b", `${got} / ${all.length}`),
       h("div.bar", h("i", { style: `width:${Math.round(100 * got / all.length)}%` })),
       h("span.muted", `${Math.round(100 * got / all.length)}%`)),
     rarest ? h("div.rarest", "Rarest you have: ", h("b", rarest.name),
-      ` · only ${pct(rarest.percent)} of players`) : null,
-    h("div.achs", ...all.map((a) => {
-      const secret = a.hidden && !a.unlocked;
-      const ic = a.unlocked ? a.icon : secret ? null : a.icon_gray;   // no spoilers
-      return h("div.ach" + (a.unlocked ? "" : ".locked"),
-        ic ? h("img", { src: `/api/games/${g.app}/icon/${ic}`, alt: "", loading: "lazy" }) : h("div.noicon", "?"),
-        h("div", { style: "min-width:0" },
-          h("div.n", { title: secret ? "Hidden achievement" : a.name }, secret ? "Hidden achievement" : a.name),
-          h("div.s" + (a.unlocked ? ".ok" : ""), { title: a.desc },
-            a.unlocked ? `Unlocked ${a.time ? when(a.time) : ""}` : (secret ? "Keep playing to find out" : a.desc || "Locked"))),
-        a.percent != null ? h("div.pct" + (a.percent < 10 ? ".rare" : ""),
-          { title: `${a.percent}% of players have this${a.percent < 10 ? " (rare)" : ""}` }, pct(a.percent)) : null);
-    })),
+      ` · only ${achPct(rarest.percent)} of players`) : null,
+    next.length ? h("div.next-achs", h("div.sub-head", "Easiest left"),
+      h("div.achs", ...next.map((a) => achRow(g, a)))) : null,
+    h("div.ach-head", h("div.sub-head", "All achievements"), sorter),
+    list,
   ];
 }
 

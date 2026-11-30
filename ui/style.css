@@ -142,6 +142,10 @@ main { max-width: 1240px; margin: 0 auto; padding: 24px 16px 40px; display: grid
 .alert .text { flex: 1; min-width: 0; }
 .alert .text strong { display: block; }
 .alert .text span { color: var(--muted); font-size: 13.5px; }
+.alert.update { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.alert.update .icon { color: var(--accent); }
+.alert.update a { color: var(--accent); }
+.alert code { font-size: 12.5px; }
 
 /* ---------- game cards */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 18px; }
@@ -268,6 +272,13 @@ dialog::backdrop { background: rgba(3, 6, 9, 0.62); backdrop-filter: blur(3px); 
 .ach .pct { margin-left: auto; flex: none; padding-left: 4px; font-size: 12px; font-weight: 650; color: var(--faint); font-variant-numeric: tabular-nums; }
 .ach .pct.rare { color: var(--warn); }
 .rarest { font-size: 13px; color: var(--muted); }
+.next-achs { display: grid; gap: 8px; }
+.next-achs .sub-head, .ach-head .sub-head { margin-top: 4px; }
+.next-achs .ach.locked { opacity: .85; }
+.ach-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.tabs.small { padding: 3px; }
+.tabs.small .tab { padding: 4px 10px; font-size: 12.5px; }
+.tab[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
 .rarest b { color: var(--text); font-weight: 640; }
 
 /* ---------- playtime per PC */

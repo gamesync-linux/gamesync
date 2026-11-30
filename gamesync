@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -2075,6 +2075,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
+            "update": update_status(cfg),
             # the welcome wizard: no cloud yet, or a new install that hasn't picked games
             "welcome": not cfg.get("remote") or cfg.get("setup_done") is False}
 
@@ -2581,6 +2582,141 @@ def game_info(app: str, cfg: dict, fetch: bool = True) -> dict:
     return out
 
 
+# --------------------------------------------------------------------------- updates
+#
+# The service checks once a day if a newer gamesync is on GitHub (one small request; turn
+# it off with "update_check": false). Installs made by get.sh can update from the dashboard:
+# it runs get.sh again, which downloads the new version and restarts the service.
+
+REPO_RAW = "https://raw.githubusercontent.com/gamesync-linux/gamesync/main"
+CHANGES_URL = "https://github.com/gamesync-linux/gamesync/commits/main"
+UPDATE_EVERY = 86400        # look for a new version once a day
+UPDATE_RETRY = 6 * 3600     # after a failed check, try again in 6 hours
+HANDOVER_TTL = 300          # the updated service keeps the old login for this long
+
+
+def _update_dir() -> Path:
+    return STATE_DIR / "update"
+
+
+def version_tuple(v: str) -> tuple:
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def latest_version() -> str:
+    """The VERSION line of gamesync on GitHub (only the start of the file is downloaded)."""
+    req = urllib.request.Request(f"{REPO_RAW}/gamesync", headers={
+        "User-Agent": f"gamesync/{VERSION}", "Range": "bytes=0-8191"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        text = r.read(1_000_000).decode("utf-8", "replace")
+    m = re.search(r'^VERSION = "(\d+\.\d+\.\d+)"$', text, re.M)
+    if not m:
+        raise ValueError("no version found")
+    return m.group(1)
+
+
+def install_kind() -> str:
+    """"auto": installed by get.sh (the dashboard can update it), "git": a git clone
+    (update with git pull), "manual": anything else (run the installer again)."""
+    here = Path(__file__).resolve().parent
+    if here == (DATA_DIR / "app").resolve():
+        return "auto"
+    return "git" if (here / ".git").exists() else "manual"
+
+
+def _read_update() -> dict:
+    try:
+        d = json.loads((_update_dir() / "status.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_check_tick(cfg: dict, force: bool = False) -> bool:
+    """Look for a new version if it's time. Returns True if it looked."""
+    if cfg.get("update_check") is False:
+        return False
+    d, t = _read_update(), now()
+    wait = UPDATE_RETRY if d.get("failed") else UPDATE_EVERY
+    if not force and (t - int(d.get("checked", 0)) < wait or games_running()):
+        return False
+    try:
+        d = {"checked": t, "latest": latest_version()}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        d = {**d, "checked": t, "failed": True}
+        log(f"update check failed: {exc}", echo=False)
+    try:
+        _update_dir().mkdir(parents=True, exist_ok=True)
+        write_atomic(_update_dir() / "status.json", json.dumps(d).encode())
+    except OSError:
+        pass
+    return True
+
+
+def update_status(cfg: dict) -> dict:
+    d = _read_update()
+    enabled = cfg.get("update_check") is not False
+    latest = str(d.get("latest") or "")
+    kind = install_kind()
+    return {"current": VERSION, "latest": latest, "enabled": enabled, "checked": int(d.get("checked", 0)),
+            "available": enabled and version_tuple(latest) > version_tuple(VERSION),
+            "how": kind, "dir": str(Path(__file__).resolve().parent) if kind == "git" else "",
+            "changes": CHANGES_URL}
+
+
+def start_update(token: str) -> str:
+    """Run the installer again in the background (it restarts this service when done)."""
+    if install_kind() != "auto":
+        raise GameSyncError("This copy of gamesync wasn't installed by the installer, so it "
+                            "can't update itself. Run the install command again.")
+    req = urllib.request.Request(f"{REPO_RAW}/get.sh", headers={"User-Agent": f"gamesync/{VERSION}"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            script = r.read(1_000_000)
+    except (urllib.error.URLError, OSError) as exc:
+        raise GameSyncError(f"Couldn't download the update: {exc}") from None
+    if not script.startswith(b"#!/usr/bin/env bash") or b'REPO="gamesync-linux/gamesync"' not in script:
+        raise GameSyncError("The update download looks wrong; try again later")
+    folder = _update_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    get_sh, out = folder / "get.sh", folder / "update.log"
+    write_atomic(get_sh, script)
+    # the new service takes over this login, so the open dashboard keeps working
+    handover = folder / "handover.json"
+    write_atomic(handover, json.dumps({"token": token, "until": now() + HANDOVER_TTL}).encode())
+    os.chmod(handover, 0o600)
+    cmd = ["bash", "-c", 'bash "$1" >"$2" 2>&1', "gamesync-update", str(get_sh), str(out)]
+    env = {**os.environ, "GAMESYNC_NO_OPEN": "1", "GAMESYNC_NO_PACKAGES": "1"}
+    if shutil.which("systemd-run"):
+        # its own unit, so restarting gamesync.service doesn't stop the update halfway
+        cmd = ["systemd-run", "--user", "--collect", "--quiet", f"--unit=gamesync-update-{now()}",
+               "--setenv=GAMESYNC_NO_OPEN=1", "--setenv=GAMESYNC_NO_PACKAGES=1", *cmd]
+    try:
+        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        handover.unlink(missing_ok=True)
+        raise GameSyncError(f"Couldn't start the update: {exc}") from None
+    log("updating gamesync (running the installer again)")
+    return "Updating… the page reloads by itself in about a minute"
+
+
+def take_handover_token() -> str | None:
+    """Login token left by the service that started an update (used once, then deleted)."""
+    path = _update_dir() / "handover.json"
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    finally:
+        path.unlink(missing_ok=True)
+    token = d.get("token") if isinstance(d, dict) else None
+    if isinstance(token, str) and len(token) >= 32 and now() <= int(d.get("until", 0)):
+        return token
+    return None
+
+
 # --------------------------------------------------------------------------- dashboard: web server
 
 UI_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -2781,6 +2917,22 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 cfg["game_info"] = on
                 cache.drop()
                 return self._json(200, {"ok": True, "message": "Game info turned " + ("on" if on else "off")})
+            if path == "/api/update":
+                return self._json(200, {"ok": True, "message": start_update(self.server.token)})
+            if path == "/api/settings/update-check":
+                on = bool(body.get("on"))
+                save_config({"update_check": on})
+                cfg["update_check"] = on
+                if on:
+                    update_check_tick(cfg, force=True)
+                return self._json(200, {"ok": True, "message": "Update checks turned " + ("on" if on else "off")})
+            if path == "/api/update/check":
+                update_check_tick(cfg, force=True)
+                st = update_status(cfg)
+                return self._json(200, {"ok": True, "update": st, "message":
+                                        f"gamesync {st['latest']} is available" if st["available"]
+                                        else "You have the latest version" if st["latest"]
+                                        else "Couldn't check right now"})
             if path == "/api/welcome/skip":
                 save_config({"setup_done": True})
                 cfg["setup_done"] = True
@@ -3199,7 +3351,7 @@ def cmd_serve(args, cfg) -> int:
     rcd, rc = start_rcd()
     _RC.update(client=rc, checked=True)
     try:
-        httpd = DashboardServer(("127.0.0.1", port), cfg, secrets.token_urlsafe(32))
+        httpd = DashboardServer(("127.0.0.1", port), cfg, take_handover_token() or secrets.token_urlsafe(32))
     except OSError as exc:
         rcd.terminate()
         raise GameSyncError(f"port {port} is in use ({exc.strerror}); set \"ui_port\" in {CONFIG_FILE}") from None
@@ -3255,6 +3407,16 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(5)
     threading.Thread(target=playtime_follow, daemon=True).start()
+
+    def update_checker():   # once a day: is there a newer gamesync?
+        time.sleep(60)
+        while True:
+            try:
+                update_check_tick(cfg)
+            except Exception as exc:   # never let it die
+                log(f"update check: {type(exc).__name__}: {exc}", echo=False)
+            time.sleep(3600)
+    threading.Thread(target=update_checker, daemon=True).start()
 
     if cfg.get("steam_button", True):   # the gamesync button inside Steam
         enable_steam_debug_port(cfg)

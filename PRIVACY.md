@@ -27,6 +27,11 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   Like any website, those services see your IP address. Answers are kept on your computer
   for 3 days, and nothing is asked while a game is running. Turn it off with **Turn off**
   under the scores in the dashboard, or `"game_info": false` in `~/.config/gamesync/config.json`.
+- **Update check** (optional, on by default): once a day the background service downloads the
+  first few kilobytes of gamesync from GitHub (`raw.githubusercontent.com`) to see if there is
+  a newer version. Nothing about you or your games is sent; GitHub sees your IP address.
+  Nothing is checked while a game is running. Turn it off with **Turn off** on the update
+  notice, or `"update_check": false` in `~/.config/gamesync/config.json`.
 - **Nothing is sent to the gamesync authors or to anyone else** besides the services above. gamesync has no server, no
   analytics, no tracking and no ads. The sign-in token from your cloud provider stays on your
   computer (in rclone's settings file).
