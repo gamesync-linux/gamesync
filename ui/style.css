@@ -430,3 +430,52 @@ body.wizard #main, body.wizard #foot { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- play history: one series (minutes per day), so one hue and no legend */
+.play { display: grid; gap: 12px; min-width: 0; }
+.play-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.play-main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
+.play.per-game .play-main { grid-template-columns: minmax(0, 1fr); }
+.pchart { padding: 12px 14px 10px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-soft); min-width: 0; }
+.pchart-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
+.pchart-head .ptop { color: var(--faint); font-variant-numeric: tabular-nums; }
+.pplot { position: relative; height: 128px; display: flex; align-items: flex-end; gap: 2px; margin-top: 8px; border-bottom: 1px solid var(--line); }
+.pgrid { position: absolute; left: 0; right: 0; top: 0; border-top: 1px dashed var(--line-soft); pointer-events: none; }
+.pcol { flex: 1 1 0; min-width: 0; height: 100%; display: flex; align-items: flex-end; justify-content: center; border-radius: 4px 4px 0 0; outline: none; }
+.pcol[tabindex]:hover, .pcol:focus-visible { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.pcol:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.pcol i { display: block; width: 100%; max-width: 24px; background: var(--accent); border-radius: 4px 4px 0 0; }
+.paxis { display: flex; justify-content: space-between; margin-top: 5px; font-size: 11.5px; color: var(--faint); }
+.ptip { position: absolute; z-index: 5; top: -6px; transform: translate(-50%, -100%); min-width: 160px; max-width: 260px;
+  padding: 8px 10px; border-radius: 8px; background: var(--surface-3); border: 1px solid var(--line); box-shadow: var(--shadow);
+  font-size: 12px; pointer-events: none; }
+.ptip-head { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.ptip-head b { font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.ptip-head span { color: var(--muted); }
+.prow { display: flex; justify-content: space-between; gap: 12px; margin-top: 3px; color: var(--muted); }
+.prow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow b { color: var(--text); font-variant-numeric: tabular-nums; }
+.sess-box { display: grid; gap: 6px; min-width: 0; }
+.sess-box .sub-head { margin-top: 0; }
+.sess-box .linkish { justify-self: start; font-size: 12.5px; }
+.sessions { display: grid; gap: 2px; }
+.sess { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) auto; gap: 12px; align-items: baseline;
+  padding: 6px 10px; border-radius: 8px; font-size: 13px; color: var(--muted); }
+.sessions.per-game .sess { grid-template-columns: auto minmax(0, 1fr) auto; }
+.sess:hover { background: var(--surface-2); }
+.sess time { color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sess .sg { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess .sp { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess b { color: var(--text); font-variant-numeric: tabular-nums; text-align: right; }
+@media (max-width: 900px) {
+  .play-main { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .play-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sess { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "g d" "t p"; row-gap: 2px; padding: 8px 4px;
+    border-radius: 0; border-bottom: 1px solid var(--line-soft); }
+  .sessions.per-game .sess { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "t d" "p p"; }
+  .sess .sg { grid-area: g; } .sess b { grid-area: d; } .sess time { grid-area: t; font-size: 12px; }
+  .sess .sp { grid-area: p; font-size: 12px; text-align: right; }
+  .sessions.per-game .sess .sp { text-align: left; }
+}

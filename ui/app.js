@@ -383,6 +383,103 @@ function pcPlaytime(g) {
   return h("div.pcs", h("div.label", "Playtime by PC"), ...rows);
 }
 
+// ---------- play history (sessions started through gamesync)
+const fmtDayLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
+const dateOf = (iso) => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
+const dur = (min) => (min < 60 ? `${Math.round(min)} min` : hours(min));
+
+function playStats(hist, perGame) {
+  const diff = hist.week - hist.prev_week;
+  const weekSub = hist.prev_week ? `${diff >= 0 ? "+" : "−"}${dur(Math.abs(diff))} vs last week`
+    : hist.week ? "first week counted" : "nothing this week";
+  const L = hist.longest;
+  const tile = (label, value, sub, title) => h("div.stat", title ? { title } : null,
+    h("div.label", label), h("div.value", value), h("div.sub", sub));
+  return h("div.stats.play-stats",
+    tile("This week", dur(hist.week), weekSub),
+    tile("Streak", plural(hist.streak, "day"),
+      hist.streak ? (hist.played_today ? "played today" : "play today to keep it") : "no days in a row yet",
+      "Days in a row with at least one session"),
+    tile("Sessions", String(hist.week_sessions), "this week"),
+    tile("Longest session", L ? dur(Math.floor(L.seconds / 60)) : "—",
+      L ? (perGame ? fmtDate.format(new Date(L.start * 1000)) : `${L.name} · ${fmtDate.format(new Date(L.start * 1000))}`) : "last 30 days",
+      L ? `${L.name}, ${fmtFull.format(new Date(L.start * 1000))}${L.pc ? ` on ${L.pc}` : ""}` : null));
+}
+
+// one series (minutes per day), so no legend: the title names it
+function playChart(hist, title) {
+  const days = hist.days;
+  const top = Math.max(1, Math.ceil(Math.max(...days.map((d) => d.minutes)) / 60)) * 60;   // whole hours
+  const tip = h("div.ptip", { role: "status" });
+  tip.hidden = true;
+  const plot = h("div.pplot", h("div.pgrid"));
+  for (const d of days) {
+    const day = fmtDayLong.format(dateOf(d.date));
+    const games = d.games.map((g) => `${g.name} ${dur(g.minutes)}`).join(", ");
+    const col = h("div.pcol", {
+      tabindex: d.minutes ? "0" : null,
+      "aria-label": `${day}: ${d.minutes ? dur(d.minutes) : "not played"}${games && d.games.length > 1 ? ` (${games})` : ""}`,
+    }, d.minutes ? h("i", { style: `height:${Math.max(3, 100 * d.minutes / top)}%` }) : null);
+    const show = () => {
+      tip.replaceChildren(h("div.ptip-head", h("b", d.minutes ? dur(d.minutes) : "Not played"), h("span", day)),
+        ...(d.games.length > 1 ? d.games.map((g) => h("div.prow", h("span", g.name), h("b", dur(g.minutes))))
+          : d.games.map((g) => h("div.prow", h("span", g.name)))));
+      tip.hidden = false;
+      const x = col.offsetLeft + col.offsetWidth / 2;
+      tip.style.left = `${Math.min(Math.max(x, 90), plot.clientWidth - 90)}px`;
+    };
+    const hide = () => { tip.hidden = true; };
+    col.addEventListener("pointerenter", show);
+    col.addEventListener("pointerleave", hide);
+    col.addEventListener("focus", show);
+    col.addEventListener("blur", hide);
+    plot.append(col);
+  }
+  plot.append(tip);
+  return h("div.pchart",
+    h("div.pchart-head", h("span", title), h("span.ptop", `${top / 60} h`)),
+    plot,
+    h("div.paxis", h("span", fmtDate.format(dateOf(days[0].date))), h("span", "Today")));
+}
+
+function sessionList(hist, perGame) {
+  const all = hist.recent;
+  if (!all.length) return null;
+  const list = h("div.sessions" + (perGame ? ".per-game" : ""));
+  let open = false;
+  const more = all.length > 6 ? h("button.linkish", { type: "button" }) : null;
+  const fill = () => {
+    list.replaceChildren(...all.slice(0, open ? all.length : 6).map((r) => h("div.sess",
+      h("time", { title: fmtFull.format(new Date(r.start * 1000)) },
+        `${fmtDayLong.format(new Date(r.start * 1000))}, ${fmtTime.format(new Date(r.start * 1000))}`),
+      perGame ? null : h("span.sg", { title: r.name }, r.name),
+      h("span.sp", r.pc ? `${r.pc}${r.device ? ` · ${r.device}` : ""}` : ""),
+      h("b", dur(Math.floor(r.seconds / 60))))));
+    if (more) more.textContent = open ? "Show fewer" : `Show all ${all.length}`;
+  };
+  if (more) more.addEventListener("click", () => { open = !open; fill(); });
+  fill();
+  return h("div.sess-box", h("div.sub-head", "Recent sessions"), list, more);
+}
+
+function playView(hist, perGame) {
+  if (!hist || !hist.since) {
+    return h("div.empty", perGame
+      ? "No sessions yet. Play it through gamesync (Launch Options) and each session shows up here."
+      : "Play a game through gamesync and your sessions, daily playtime and streaks show up here.");
+  }
+  return h("div.play" + (perGame ? ".per-game" : ""),
+    playStats(hist, perGame),
+    h("div.play-main", playChart(hist, "Playtime per day · last 30 days"), sessionList(hist, perGame)));
+}
+
+function renderPlay(o) {
+  const hist = o.history;
+  $("#play-block").hidden = !o.games.length;
+  $("#play-sub").textContent = hist && hist.since ? `Counted since ${fmtDate.format(new Date(hist.since * 1000))}, for games started through gamesync` : "";
+  $("#play").replaceChildren(playView(hist, false));
+}
+
 const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
 
 function renderGames(o) {
@@ -439,7 +536,7 @@ async function refresh(force = false) {
     if (force) await api("/api/refresh", {});
     overview = await api("/api/overview");
     lastLoad = Date.now();
-    renderChips(overview); renderAlerts(overview); renderGames(overview); renderOthers(overview); renderChecks(overview);
+    renderChips(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
     tick();
   } catch (e) {
@@ -700,13 +797,14 @@ async function openDetail(app, keepTab = false) {
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
-  const tabDefs = [["timeline", `Saves & history`], ["achievements", `Achievements ${g.achievements.total ? `(${Math.max(g.achievements.local, g.achievements.cloud)}/${g.achievements.total})` : ""}`]];
+  const tabDefs = [["timeline", `Saves & history`], ["achievements", `Achievements ${g.achievements.total ? `(${Math.max(g.achievements.local, g.achievements.cloud)}/${g.achievements.total})` : ""}`],
+    ["play", "Play history"]];
   for (const [id, label] of tabDefs) {
     const t = h("button.tab", { type: "button", role: "tab", "aria-selected": String(detailTab === id) }, label);
     t.addEventListener("click", () => { detailTab = id; openDetail(app, true); });
     tabs.append(t);
   }
-  panel.append(...(detailTab === "timeline" ? timeline(g) : achievements(g)));
+  panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)] : achievements(g)));
   dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
 }
 

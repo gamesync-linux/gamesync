@@ -118,7 +118,8 @@ What is stored in the cloud, per game:
 <remote>/<APPID>/
   saves/           copy of Steam's cloud-save folder for the game (userdata/<account>/<APPID>/remote)
   stats.bin        achievements (Steam's own format)
-  playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played}}
+  playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played},
+                    "sessions": [{start, seconds, pc}, ... the newest 1000]}
   meta.json        save revision, which PC uploaded it, when
   lock.json        only while the game is running somewhere
   backups/<date>-rev<N>/  previous saves (last 5 kept by default)
@@ -154,6 +155,10 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   and how many players have each one (rare ones in yellow). Sort it by recent, most common or
   rarest, and see the **easiest achievements left** (the locked ones most players have).
   Locked hidden achievements stay hidden.
+- **Your play**: how much you played this week (and compared with last week), your streak of
+  days in a row, a bar chart of the last 30 days (hover a day to see which games), and your
+  recent sessions with the PC they were on. Each game has the same in its **Play history**
+  tab. Counted from v0.10.0 on, for games started through `gamesync run`.
 - **Playtime by PC**: how long you played on each PC, with its type and system (Desktop ·
   Omarchy, Steam Deck · SteamOS…). Counted from v0.7.0 on, for games started through
   `gamesync run`; earlier time shows as "Not tracked". `gamesync status` shows it too.

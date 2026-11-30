@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -80,7 +81,8 @@ class Browser:
              f"--window-size={W},{H}", "--force-device-scale-factor=1", "--hide-scrollbars",
              "--no-first-run", "--no-default-browser-check", "--disable-extensions",
              "--force-color-profile=srgb", "--blink-settings=preferredColorScheme=0", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)   # its own process group, so close() can stop all its helpers
         for _ in range(50):
             try:
                 with urllib.request.urlopen("http://127.0.0.1:9334/json/list", timeout=1) as r:
@@ -140,7 +142,14 @@ class Browser:
         self.rec.join()
 
     def close(self):
-        self.proc.terminate()
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            self.proc.wait(timeout=5)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         shutil.rmtree(self.profile, ignore_errors=True)
 
 

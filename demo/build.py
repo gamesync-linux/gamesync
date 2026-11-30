@@ -188,6 +188,27 @@ def demo_info(app, g, count, t):
     path.write_text(json.dumps(info))
 
 
+def demo_history(gs, game, real_now):
+    """A believable play history: evening sessions over the last 4 weeks on both PCs."""
+    rng = random.Random(f"history-{game.app}")
+    pcs = [DEMO_PCS[HOST]["id"], DEMO_PCS["laptop"]["id"]]
+    day0 = gs._dt.datetime.fromtimestamp(real_now).replace(hour=0, minute=0, second=0, microsecond=0)
+    sessions = []
+    for back in range(27, -1, -1):
+        if rng.random() > (0.55 if back < 8 else 0.3):
+            continue
+        start = day0 - gs._dt.timedelta(days=back, hours=-rng.choice([12, 17, 19, 20, 21]),
+                                        minutes=-rng.randrange(0, 50, 5))
+        ts = int(start.timestamp())
+        if ts >= real_now - 3 * 3600:
+            continue
+        secs = rng.randrange(25, 170, 5) * 60
+        sessions.append({"start": ts, "seconds": secs, "pc": pcs[0] if rng.random() < 0.7 else pcs[1]})
+    cld = game.remote.read_json(*game.r("playtime.json")) or {}
+    cld["sessions"] = sessions
+    game.remote.write_json(cld, *game.r("playtime.json"))
+
+
 def build():
     if DEMO.exists():
         shutil.rmtree(DEMO)
@@ -299,6 +320,8 @@ def build():
                 gs.do_action(app, "push", {}, cfg)
             if n >= 2:   # the first sessions were "before gamesync counted per PC"
                 gs.push_session_playtime(game, before, t - (minutes - before) * 60, t, {})
+
+        demo_history(gs, game, real_now)
 
         if g["story"] == "cloud-newer":   # the laptop played after this PC's last sync
             seen = game.state().get("rev")

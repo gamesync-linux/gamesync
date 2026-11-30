@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1235,6 +1235,93 @@ def add_pc_session(pcs, seconds: int, played_at: int) -> dict:
     return pcs
 
 
+SESSIONS_KEEP = 1000        # play history: newest sessions kept per game in playtime.json
+SESSION_MIN = 60            # shorter runs (a crash at start, a quick launcher check) aren't listed
+
+
+def game_sessions(cld: dict) -> list[dict]:
+    """The play history in playtime.json: [{"start", "seconds", "pc"}], oldest first."""
+    log = cld.get("sessions") if isinstance(cld, dict) else None
+    out = []
+    if isinstance(log, list):
+        for e in log:
+            try:
+                start, secs = int(e["start"]), int(e["seconds"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if start > 0 and 0 < secs <= 7 * 86400:
+                out.append({"start": start, "seconds": secs, "pc": str(e.get("pc") or "")})
+    elif isinstance(cld, dict) and isinstance(cld.get("pcs"), dict):
+        # older playtime.json (v0.7): a PC with exactly one session tells us that session
+        for pid, e in cld["pcs"].items():
+            if isinstance(e, dict) and int(e.get("sessions", 0)) == 1 and int(e.get("seconds", 0)) >= SESSION_MIN:
+                out.append({"start": int(e.get("last_played", 0)), "seconds": int(e["seconds"]), "pc": pid})
+        out = [x for x in out if x["start"] > 0]
+    out.sort(key=lambda x: x["start"])
+    return out
+
+
+def _day(ts: int) -> _dt.date:
+    return _dt.datetime.fromtimestamp(ts).date()
+
+
+def play_history(games: list, days: int = 30, t: int | None = None) -> dict:
+    """Totals for the dashboard from [(app, name, playtime.json)], in this PC's time zone.
+    A session that runs past midnight is split between the two days."""
+    t = now() if t is None else t
+    today = _day(t)
+    first = today - _dt.timedelta(days=days - 1)
+    per_day: dict = {}                    # date -> {app: seconds}
+    played_days: set = set()
+    recent, since = [], 0
+    for app, name, cld in games:
+        pcs = (cld or {}).get("pcs") or {}
+        for ses in game_sessions(cld or {}):
+            start, end = ses["start"], ses["start"] + ses["seconds"]
+            since = min(since or start, start)
+            pc = pcs.get(ses["pc"]) if isinstance(pcs.get(ses["pc"]), dict) else {}
+            recent.append({"app": app, "name": name, "start": start, "seconds": ses["seconds"],
+                           "pc": str(pc.get("name") or ""), "device": str(pc.get("device") or "")})
+            cur = start
+            while cur < end:
+                d = _day(cur)
+                nxt = int(_dt.datetime.combine(d + _dt.timedelta(days=1), _dt.time()).timestamp())
+                chunk = min(end, nxt) - cur
+                played_days.add(d)
+                if first <= d <= today:
+                    bucket = per_day.setdefault(d, {})
+                    bucket[app] = bucket.get(app, 0) + chunk
+                cur = min(end, nxt)
+    names = {app: name for app, name, _ in games}
+    out_days = []
+    for i in range(days):
+        d = first + _dt.timedelta(days=i)
+        b = per_day.get(d, {})
+        out_days.append({"date": d.isoformat(), "minutes": sum(b.values()) // 60,
+                         "games": sorted(({"app": a, "name": names.get(a, a), "minutes": sec // 60}
+                                          for a, sec in b.items()), key=lambda g: -g["minutes"])})
+
+    def total(lo, hi):   # seconds from `lo` to `hi` days ago (0 = today)
+        return sum(sum(per_day.get(today - _dt.timedelta(days=k), {}).values()) for k in range(lo, hi + 1))
+    week_games: dict = {}
+    for k in range(7):
+        for a, sec in per_day.get(today - _dt.timedelta(days=k), {}).items():
+            week_games[a] = week_games.get(a, 0) + sec
+    top = max(week_games.items(), key=lambda x: x[1]) if week_games else None
+    streak, d = 0, today if today in played_days else today - _dt.timedelta(days=1)
+    while d in played_days:
+        streak += 1
+        d -= _dt.timedelta(days=1)
+    recent.sort(key=lambda r: -r["start"])
+    window = [r for r in recent if _day(r["start"]) >= first]
+    longest = max(window, key=lambda r: r["seconds"]) if window else None
+    return {"days": out_days, "week": total(0, 6) // 60, "prev_week": total(7, 13) // 60,
+            "week_sessions": sum(1 for r in recent if _day(r["start"]) > today - _dt.timedelta(days=7)),
+            "streak": streak, "played_today": today in played_days,
+            "top": {"app": top[0], "name": names.get(top[0], top[0]), "minutes": top[1] // 60} if top else None,
+            "longest": longest, "recent": recent[:20], "since": since}
+
+
 def playtime_by_pc(cld: dict, total_minutes: int) -> dict:
     """For the dashboard: {"pcs": [...most played first], "untracked": minutes}."""
     me = this_pc()["id"]
@@ -1277,9 +1364,13 @@ def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict
     """
     cld = cloud_playtime(game) or cld or {}   # fresh copy: another PC may have written since
     minutes = max(base + (end - start) // 60, int(cld.get("minutes", 0)))
+    sessions = game_sessions(cld)   # before "pcs" changes: an old file's first session comes from it
+    if end - start >= SESSION_MIN:
+        sessions.append({"start": start, "seconds": end - start, "pc": this_pc()["id"]})
     new = {**cld, "minutes": minutes, "last_played": max(start, int(cld.get("last_played", 0))),
            "host": socket.gethostname(), "time": now(),
-           "pcs": add_pc_session(cld.get("pcs"), end - start, start)}
+           "pcs": add_pc_session(cld.get("pcs"), end - start, start),
+           "sessions": sessions[-SESSIONS_KEEP:]}
     game.remote.write_json(new, *game.r("playtime.json"))
     log(f"{game.name}: uploaded playtime ({minutes} min)")
     return minutes
@@ -1956,6 +2047,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
             "achievement_list": achievements_view(schema, merge_stats(loc_stats, c["stats"]),
                                                   info.get("rarity")),
             "info_enabled": cfg.get("game_info") is not False,
+            "history": play_history([(app, name, c["playtime"])]),
         })
     return report
 
@@ -2072,10 +2164,17 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
                                                 for a in apps]) if apps else [])
     others = [{"app": a, "name": n, "art": sorted(find_art(root, a))}
               for a, n in sorted(installed.items(), key=lambda x: x[1].lower()) if a not in apps]
+    played = []
+    for g in games:   # the cloud copies were just read for the reports, so these come from the cache
+        try:
+            snap = cache.get(g["app"], lambda a=g["app"]: cloud_snapshot(Game(a, cfg)))
+            played.append((g["app"], g["name"], snap.get("playtime") or {}))
+        except GameSyncError:
+            pass
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
-            "update": update_status(cfg),
+            "update": update_status(cfg), "history": play_history(played),
             # the welcome wizard: no cloud yet, or a new install that hasn't picked games
             "welcome": not cfg.get("remote") or cfg.get("setup_done") is False}
 

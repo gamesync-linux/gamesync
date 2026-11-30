@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import http.client
+import datetime as _dt
 import json
 import os
 import threading
@@ -531,6 +532,64 @@ class PlaytimeFollowTests(FakeSteamCase):
             self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
         self.assertEqual(push.call_count, 1)
         self.assertTrue((gs.STATE_DIR / "playtime-follow/42").exists())
+
+
+class PlayHistoryTests(unittest.TestCase):
+    """Each gamesync session is kept in playtime.json and summed per day in local time."""
+
+    @staticmethod
+    def at(days_ago, hour, minute=0, today=None):
+        today = today or _dt.date(2026, 11, 30)
+        d = today - _dt.timedelta(days=days_ago)
+        return int(_dt.datetime(d.year, d.month, d.day, hour, minute).timestamp())
+
+    def test_sessions_are_logged(self):
+        g = FakeGame(FakeRemote())
+        me = gs.this_pc()["id"]
+        old = {"minutes": 600, "pcs": {"deck": {"name": "deck", "seconds": 3292, "sessions": 1, "last_played": 500},
+                                       "lap": {"name": "lap", "seconds": 9000, "sessions": 3, "last_played": 700}}}
+        g.remote.write_json(old, "42", "playtime.json")
+        gs.push_session_playtime(g, base=600, start=1000, end=1000 + 1800, cld={})
+        gs.push_session_playtime(g, base=630, start=5000, end=5000 + 20, cld={})     # a 20 s crash: not listed
+        log = g.remote.files["42/playtime.json"]["sessions"]
+        # the old file's one-session PC is kept as a session; the 3-session one can't be split
+        self.assertEqual(log, [{"start": 500, "seconds": 3292, "pc": "deck"},
+                               {"start": 1000, "seconds": 1800, "pc": me}])
+        self.assertEqual(g.remote.files["42/playtime.json"]["pcs"][me]["sessions"], 2)   # still counted per PC
+        with mock.patch.object(gs, "SESSIONS_KEEP", 2):
+            gs.push_session_playtime(g, base=700, start=9000, end=9000 + 600, cld={})
+        self.assertEqual([x["start"] for x in g.remote.files["42/playtime.json"]["sessions"]], [1000, 9000])
+        self.assertEqual(gs.game_sessions({"sessions": [{"start": "x"}, {"start": 5, "seconds": -1}, "junk"]}), [])
+
+    def test_history_totals(self):
+        t = self.at(0, 20)
+        game_a = {"pcs": {"p1": {"name": "desk", "device": "Desktop"}}, "sessions": [
+            {"start": self.at(0, 18), "seconds": 3600, "pc": "p1"},            # today 1 h
+            {"start": self.at(1, 23, 30), "seconds": 3600, "pc": "p1"},        # yesterday 23:30 -> 30 + 30 min
+            {"start": self.at(3, 10), "seconds": 1200, "pc": "p1"},            # 3 days ago (breaks the streak)
+            {"start": self.at(9, 10), "seconds": 7200, "pc": "p1"},            # last week
+            {"start": self.at(40, 10), "seconds": 9000, "pc": "p1"}]}          # outside the 30 days
+        game_b = {"sessions": [{"start": self.at(0, 12), "seconds": 1800, "pc": "gone"}]}
+        h = gs.play_history([("1", "Alpha", game_a), ("2", "Beta", game_b)], t=t)
+        self.assertEqual(len(h["days"]), 30)
+        self.assertEqual(h["days"][-1]["date"], "2026-11-30")
+        self.assertEqual(h["days"][-1]["minutes"], 60 + 30 + 30)               # incl. the half after midnight
+        self.assertEqual([g["name"] for g in h["days"][-1]["games"]], ["Alpha", "Beta"])
+        self.assertEqual(h["days"][-2]["minutes"], 30)
+        self.assertEqual(h["week"], 60 + 30 + 30 + 30 + 20)
+        self.assertEqual(h["prev_week"], 120)
+        self.assertEqual(h["week_sessions"], 4)
+        self.assertEqual((h["streak"], h["played_today"]), (2, True))
+        self.assertEqual(h["top"], {"app": "1", "name": "Alpha", "minutes": 140})
+        self.assertEqual((h["longest"]["seconds"], h["longest"]["pc"]), (7200, "desk"))
+        self.assertEqual(h["recent"][0]["name"], "Alpha")                      # newest first
+        self.assertEqual(h["recent"][1]["pc"], "")                             # unknown PC: no name
+        self.assertEqual(h["since"], self.at(40, 10))
+        # a day without play keeps yesterday's streak alive until tomorrow
+        h2 = gs.play_history([("1", "Alpha", game_a)], t=self.at(-1, 20))
+        self.assertEqual((h2["streak"], h2["played_today"]), (2, False))
+        empty = gs.play_history([])
+        self.assertEqual((empty["since"], empty["week"], empty["longest"], empty["top"]), (0, 0, None, None))
 
 
 class UpdateTests(unittest.TestCase):
