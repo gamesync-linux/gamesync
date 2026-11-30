@@ -10,7 +10,7 @@ brings them back on your other PC.
   how long you played on each one ("21 h on Desktop · Omarchy, 7 h on Steam Deck").
 - 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
 - ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
-  (ProtonDB), and how rare each of your achievements is.
+  (ProtonDB), how rare each of your achievements is, and how long players usually play it.
 
 ![gamesync dashboard: download newer saves from another PC, restore a backup, see achievements, set up a new game](docs/demo.gif)
 
@@ -155,7 +155,8 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   Omarchy, Steam Deck · SteamOS…). Counted from v0.7.0 on, for games started through
   `gamesync run`; earlier time shows as "Not tracked". `gamesync status` shows it too.
 - **Scores**: Metacritic, Steam reviews and the ProtonDB rating (how well the game runs on
-  Linux) on each game, each linking to its page. See [Game info](#game-info) below.
+  Linux) on each game, each linking to its page, plus how long players usually play it next
+  to your own time. See [Game info](#game-info) below.
 - **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the
   game's Launch Options (Steam must be closed) and uploads its saves.
 - **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
@@ -176,10 +177,15 @@ When you open a game's details, gamesync looks up, using only the game's AppID:
 | Steam review score | Steam's store API (`api.steampowered.com`) |
 | ProtonDB rating (Native, Platinum, Gold…) | `protondb.com` |
 | How many players have each achievement | Steam's public stats (`api.steampowered.com`) |
+| How long players usually play it | [SteamSpy](https://steamspy.com) (`steamspy.com`) |
 
 The answers are kept for 3 days, so a game is looked up at most a few times a week. Game
 cards only show what is already saved, and **nothing is looked up while you're playing**.
 To turn it off, press **Turn off** under the scores, or set `"game_info": false` in the config.
+
+"Players usually play" is the median playtime of people who own the game on Steam
+(SteamSpy's estimate). It is not the same as time to beat: it counts everyone, including
+people who stopped early, and can be rough for new or little-known games.
 
 **Fast sync:** the service keeps one rclone process connected (`rclone rcd`, local only,
 random password). `gamesync run`, `push`, `pull` and `status` use it automatically when it's
@@ -271,7 +277,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `ui_port` | (optional) dashboard port, default `47816` |
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
-| `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity) |
+| `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
 | `setup_done` | `false` shows the welcome page again |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`

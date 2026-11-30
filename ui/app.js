@@ -237,7 +237,7 @@ async function setGameInfo(on, app) {
 
 function ratings(g) {
   if (!g.info_enabled) {
-    const on = h("button.linkish", { type: "button" }, "Show scores from Steam and ProtonDB");
+    const on = h("button.linkish", { type: "button" }, "Show scores from Steam, ProtonDB and SteamSpy");
     on.addEventListener("click", () => setGameInfo(true, g.app));
     return h("div.rates-foot", on);
   }
@@ -267,9 +267,29 @@ function ratings(g) {
   }
   const off = h("button.linkish", { type: "button" }, "Turn off");
   off.addEventListener("click", () => setGameInfo(false, g.app));
+  const usual = usualPlay(g);
   return h("div.rates-block",
-    tiles.length ? h("div.rates", ...tiles) : h("div.rates-foot", "No scores found for this game."),
-    h("div.rates-foot", "From Steam, Metacritic and ProtonDB · ", off));
+    tiles.length || usual ? null : h("div.rates-foot", "No scores found for this game."),
+    tiles.length ? h("div.rates", ...tiles) : null,
+    usual,
+    h("div.rates-foot", "From Steam, Metacritic, ProtonDB and SteamSpy · ", off));
+}
+
+// how long Steam owners usually play it (SteamSpy), next to your own playtime
+function usualPlay(g) {
+  const u = (g.info || {}).usual;
+  if (!u || !u.median) return null;
+  const mine = Math.max(g.playtime.local, g.playtime.cloud);
+  const pct = Math.min(100, Math.round(100 * mine / u.median));
+  const note = mine >= u.median ? "You've played more than most players" :
+    mine ? `You're at ${pct}% of that` : "You haven't played it yet";
+  const title = `Median playtime of people who own it on Steam` +
+    (u.average ? `, average ${hours(u.average)}` : "") + (u.owners ? `, ${u.owners} owners` : "") +
+    ". Estimates from SteamSpy. Not the same as time to beat: it counts everyone, including people who stopped early.";
+  return h("a.usual", { href: `https://steamspy.com/app/${g.app}`, target: "_blank", rel: "noopener noreferrer", title },
+    h("div.usual-head", h("span.label", "Players usually play"), h("b", `~${hours(u.median)}`)),
+    h("div.bar", h("i", { style: `width:${Math.max(mine ? 2 : 0, pct)}%` })),
+    h("div.usual-sub", h("span", note), h("span", `You: ${hours(mine)}`)));
 }
 
 // ---------- playtime per PC

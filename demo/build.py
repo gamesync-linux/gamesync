@@ -171,6 +171,9 @@ INFO = {"900110": (88, "Overwhelmingly Positive", 96, 9, 48210, "platinum"),
         "900440": (None, "Mixed", 64, 5, 845, "platinum")}
 
 
+USUAL = {"900110": 1980, "900220": 840, "900330": 1260, "900440": 2400}   # minutes
+
+
 def demo_info(app, g, count, t):
     mc, label, pct, score, reviews, tier = INFO[app]
     rarity = {f"ACH_{i:02d}": round(max(0.4, 92 * (0.8 ** i)), 1) for i in range(count)}
@@ -178,7 +181,8 @@ def demo_info(app, g, count, t):
     info = {"steam": entry({"metacritic": {"score": mc, "url": ""}} if mc else {}),
             "reviews": entry({"label": label, "percent": pct, "count": reviews, "score": score}),
             "protondb": entry({"tier": tier, "trending": tier, "reports": reviews // 40, "confidence": "strong"}),
-            "rarity": entry(rarity)}
+            "rarity": entry(rarity),
+            "steamspy": entry({"median": USUAL[app], "average": USUAL[app] + 70, "owners": "1,000,000 .. 2,000,000"})}
     path = DEMO / "cache/gamesync/info" / f"{app}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(info))

@@ -20,9 +20,10 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   a one-way hash of the PC's machine ID (the machine ID itself is never sent).
 - Achievement icons are downloaded from Steam's public image server.
 - **Game info** (optional, on by default): to show scores and ratings, the dashboard asks
-  Steam (Metacritic and review scores, how many players have each achievement) and
-  [ProtonDB](https://www.protondb.com) (how well the game runs on Linux) about a game when
-  you open its details. Only the game's public AppID is sent: no account, name or save data.
+  Steam (Metacritic and review scores, how many players have each achievement),
+  [ProtonDB](https://www.protondb.com) (how well the game runs on Linux) and
+  [SteamSpy](https://steamspy.com) (how long players usually play it) about a game when you
+  open its details. Only the game's public AppID is sent: no account, name or save data.
   Like any website, those services see your IP address. Answers are kept on your computer
   for 3 days, and nothing is asked while a game is running. Turn it off with **Turn off**
   under the scores in the dashboard, or `"game_info": false` in `~/.config/gamesync/config.json`.

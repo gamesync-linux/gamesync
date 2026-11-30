@@ -919,6 +919,7 @@ class GameInfoTests(unittest.TestCase):
             "reviews": src("reviews", {"label": "Very Positive", "percent": 91, "count": 40161, "score": 8}),
             "protondb": src("protondb", {"tier": "platinum", "trending": "gold", "reports": 282, "confidence": "strong"}),
             "rarity": src("rarity", {"ACH_A": 94.2, "ACH_B": 3.1}),
+            "steamspy": src("steamspy", {"median": 934, "average": 956, "owners": "0 .. 20,000"}),
         }
         self.patch = mock.patch.dict(gs.INFO_FETCH, self.fetchers)
         self.patch.start()
@@ -928,13 +929,29 @@ class GameInfoTests(unittest.TestCase):
         shutil.rmtree(gs.CACHE_DIR, ignore_errors=True)
         gs.CACHE_DIR = self.saved_cache
 
+    def test_steamspy_answer(self):
+        real = gs._info_steamspy
+        ok = {"appid": 620, "name": "Portal 2", "median_forever": 486, "average_forever": 835,
+              "owners": "10,000,000 .. 20,000,000"}
+        unknown = {"appid": 999, "name": None, "median_forever": 0, "average_forever": 0, "owners": "0 .. 20,000"}
+        gs._SPY["last"] = 0.0
+        with mock.patch.object(gs, "SPY_GAP", 0), mock.patch.object(gs, "fetch_json", return_value=ok) as f:
+            self.assertEqual(real("620"), {"median": 486, "average": 835, "owners": "10,000,000 .. 20,000,000"})
+            self.assertIn("appid=620", f.call_args[0][0])
+            self.assertEqual(real("621"), {})                       # answer for another game
+            f.return_value = unknown
+            self.assertEqual(real("999"), {})                       # SteamSpy doesn't know it
+            f.return_value = {**ok, "median_forever": 0, "owners": "<b>"}
+            self.assertEqual(real("620"), {"median": 835, "average": 835, "owners": ""})
+
     def test_fetches_once_then_uses_the_disk(self):
         with mock.patch.object(gs, "games_running", return_value=[]):
             info = gs.game_info("42", {})
             self.assertEqual(info["metacritic"]["score"], 84)
             self.assertEqual(info["protondb"]["tier"], "platinum")
             self.assertEqual(info["rarity"]["ACH_B"], 3.1)
-            self.assertEqual(sorted(self.calls), ["protondb", "rarity", "reviews", "steam"])
+            self.assertEqual(info["usual"]["median"], 934)
+            self.assertEqual(sorted(self.calls), ["protondb", "rarity", "reviews", "steam", "steamspy"])
             self.calls.clear()
             self.assertEqual(gs.game_info("42", {}), info)
             self.assertEqual(self.calls, [])
