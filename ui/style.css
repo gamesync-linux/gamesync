@@ -1,4 +1,5 @@
 /* gamesync dashboard. No external fonts or images: works offline. */
+/* Dark (the default) */
 :root {
   --bg: #0a0e13;
   --bg-glow: rgba(56, 189, 248, 0.07);
@@ -28,32 +29,121 @@
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f3f6f9;
-    --bg-glow: rgba(13, 148, 136, 0.07);
-    --surface: #ffffff;
-    --surface-2: #f6f8fa;
-    --surface-3: #eef2f6;
-    --line: #dde4eb;
-    --line-soft: #e9eef3;
-    --text: #0f1720;
-    --muted: #556270;
-    --faint: #8794a1;
-    --accent: #0d9488;
-    --accent-2: #0284c7;
-    --accent-ink: #ffffff;
-    --ok: #15803d;
-    --warn: #b45309;
-    --info: #1d4ed8;
-    --err: #dc2626;
-    --ok-bg: rgba(22, 163, 74, 0.1);
-    --warn-bg: rgba(217, 119, 6, 0.12);
-    --info-bg: rgba(37, 99, 235, 0.1);
-    --err-bg: rgba(220, 38, 38, 0.1);
-    --shadow: 0 10px 30px rgba(15, 23, 32, 0.1);
-    color-scheme: light;
-  }
+/* Themes: theme.js sets <html data-theme="dark|light|steam|catppuccin|catppuccin-latte|oled"> ("Auto" picks dark or light
+   from the system). Every colour in the page comes from these variables. */
+:root[data-theme="light"] {
+  --bg: #f3f6f9;
+  --bg-glow: rgba(13, 148, 136, 0.07);
+  --surface: #ffffff;
+  --surface-2: #f6f8fa;
+  --surface-3: #eef2f6;
+  --line: #dde4eb;
+  --line-soft: #e9eef3;
+  --text: #0f1720;
+  --muted: #556270;
+  --faint: #8794a1;
+  --accent: #0d9488;
+  --accent-2: #0284c7;
+  --accent-ink: #ffffff;
+  --ok: #15803d;
+  --warn: #b45309;
+  --info: #1d4ed8;
+  --err: #dc2626;
+  --ok-bg: rgba(22, 163, 74, 0.1);
+  --warn-bg: rgba(217, 119, 6, 0.12);
+  --info-bg: rgba(37, 99, 235, 0.1);
+  --err-bg: rgba(220, 38, 38, 0.1);
+  --shadow: 0 10px 30px rgba(15, 23, 32, 0.1);
+  color-scheme: light;
+}
+
+/* Steam: the Steam client's own blue-grey and blue */
+:root[data-theme="steam"] {
+  --bg: #171a21;
+  --bg-glow: rgba(102, 192, 244, 0.06);
+  --surface: #1b2028;
+  --surface-2: #212833;
+  --surface-3: #2a3240;
+  --line: #2f3a49;
+  --line-soft: #252d39;
+  --text: #dcdedf;
+  --muted: #8f98a0;
+  --faint: #626c76;
+  --accent: #66c0f4;
+  --accent-2: #1a9fff;
+  --accent-ink: #0b1a28;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
+
+/* Catppuccin Mocha (catppuccin.com): dark, with mauve and blue */
+:root[data-theme="catppuccin"] {
+  --bg: #11111b;
+  --bg-glow: rgba(203, 166, 247, 0.06);
+  --surface: #1e1e2e;
+  --surface-2: #252537;
+  --surface-3: #313244;
+  --line: #45475a;
+  --line-soft: #313244;
+  --text: #cdd6f4;
+  --muted: #a6adc8;
+  --faint: #7f849c;
+  --accent: #cba6f7;
+  --accent-2: #89b4fa;
+  --accent-ink: #1e1e2e;
+  --ok: #a6e3a1;
+  --warn: #f9e2af;
+  --info: #89b4fa;
+  --err: #f38ba8;
+  --ok-bg: rgba(166, 227, 161, 0.12);
+  --warn-bg: rgba(249, 226, 175, 0.12);
+  --info-bg: rgba(137, 180, 250, 0.13);
+  --err-bg: rgba(243, 139, 168, 0.13);
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
+
+/* Catppuccin Latte: the light flavour */
+:root[data-theme="catppuccin-latte"] {
+  --bg: #dce0e8;
+  --bg-glow: rgba(136, 57, 239, 0.06);
+  --surface: #eff1f5;
+  --surface-2: #e6e9ef;
+  --surface-3: #ccd0da;
+  --line: #bcc0cc;
+  --line-soft: #ccd0da;
+  --text: #4c4f69;
+  --muted: #6c6f85;
+  --faint: #8c8fa1;
+  --accent: #8839ef;
+  --accent-2: #1e66f5;
+  --accent-ink: #ffffff;
+  --ok: #40a02b;
+  --warn: #df8e1d;
+  --info: #1e66f5;
+  --err: #d20f39;
+  --ok-bg: rgba(64, 160, 43, 0.12);
+  --warn-bg: rgba(223, 142, 29, 0.14);
+  --info-bg: rgba(30, 102, 245, 0.1);
+  --err-bg: rgba(210, 15, 57, 0.1);
+  --shadow: 0 10px 30px rgba(76, 79, 105, 0.12);
+  color-scheme: light;
+}
+
+/* OLED: pure black background (saves power on OLED screens) */
+:root[data-theme="oled"] {
+  --bg: #000000;
+  --bg-glow: rgba(0, 0, 0, 0);
+  --surface: #0a0a0a;
+  --surface-2: #111111;
+  --surface-3: #1a1a1a;
+  --line: #262626;
+  --line-soft: #171717;
+  --text: #f2f2f2;
+  --muted: #9b9b9b;
+  --faint: #6b6b6b;
+  --shadow: none;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -496,3 +586,9 @@ body.wizard #main, body.wizard #foot { display: none; }
 .xactions { display: flex; align-items: center; gap: 12px; }
 .rates-foot a { color: var(--accent); }
 .lang .linkish.on { color: var(--text); font-weight: 650; cursor: default; }
+
+/* ---------- theme menu (footer) */
+.theme-pick { display: inline-flex; align-items: center; gap: 6px; }
+.theme-pick select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; cursor: pointer; }
+.theme-pick select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

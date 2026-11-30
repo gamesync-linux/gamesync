@@ -1231,6 +1231,7 @@ class DashboardServerTests(FakeSteamCase):
             self.assertEqual(self.req("POST", "/api/settings/lang", {"lang": "xx"})[0], 400)
         status, _, r = self.req("GET", "/i18n.js")
         self.assertEqual(status, 200)
+        self.assertEqual(self.req("GET", "/theme.js")[0], 200)
 
     def test_login_code_is_single_use(self):
         code = self.req("POST", "/api/login-code", {})[1]["code"]

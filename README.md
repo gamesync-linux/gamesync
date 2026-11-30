@@ -157,6 +157,8 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   and how many players have each one (rare ones in yellow). Sort it by recent, most common or
   rarest, and see the **easiest achievements left** (the locked ones most players have).
   Locked hidden achievements stay hidden.
+- **Theme**: Auto (follows your system's dark or light mode), Dark, Light, Steam (Steam's own
+  blue-grey), Catppuccin Mocha, Catppuccin Latte or OLED (pure black). Pick it at the bottom of the page; each browser remembers it.
 - **Language**: English or Brazilian Portuguese. It follows your browser's language; switch
   with **English · Português** at the bottom of the page (the panel inside Steam follows too).
 - **Your play**: how much you played this week (and compared with last week), your streak of

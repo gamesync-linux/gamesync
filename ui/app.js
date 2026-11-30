@@ -193,6 +193,18 @@ function langSwitch() {
   return box;
 }
 
+// ---------- theme menu (theme.js applies it; each browser keeps its own choice)
+const THEME_NAMES = { auto: "Auto", dark: "Dark", light: "Light", steam: "Steam", catppuccin: "Catppuccin Mocha",
+  "catppuccin-latte": "Catppuccin Latte", oled: "OLED (pure black)" };
+function themePick() {
+  if (!window.gsTheme) return null;
+  const sel = h("select", { "aria-label": "Theme" },
+    ...gsTheme.themes.map((t) => h("option", { value: t }, THEME_NAMES[t] || t)));
+  sel.value = gsTheme.get();
+  sel.addEventListener("change", () => gsTheme.set(sel.value));
+  return h("label.theme-pick", h("span", "Theme"), sel);
+}
+
 // the fixed text in index.html
 function translatePage() {
   if (LANG === "en") return;
@@ -566,7 +578,7 @@ function renderChecks(o) {
   $("#checks").replaceChildren(...o.checks.map((c) =>
     h("div.check", { dataset: { level: c.level } }, h("span.ico", icon(ic[c.level])),
       h("div", h("div.t", c.title), h("div.d", c.detail)))));
-  $("#foot").replaceChildren(...[h("span", `gamesync ${o.version}`), updateFoot(o), langSwitch()].filter(Boolean), h("span", `Cloud folder: ${o.remote}`),
+  $("#foot").replaceChildren(...[h("span", `gamesync ${o.version}`), updateFoot(o), langSwitch(), themePick()].filter(Boolean), h("span", `Cloud folder: ${o.remote}`),
     h("span", "Log: ~/.local/state/gamesync/gamesync.log"));
 }
 
