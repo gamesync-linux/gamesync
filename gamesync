@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -106,6 +106,41 @@ def log(msg: str, *, echo: bool = True) -> None:
         pass
 
 
+def _running_dir() -> Path:
+    return STATE_DIR / "running"
+
+
+def mark_running(app: str, on: bool) -> None:
+    """`gamesync run` leaves <state>/running/<app> (its pid) while the game is open."""
+    path = _running_dir() / app
+    try:
+        if on:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(os.getpid()))
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def games_running() -> list[str]:
+    """AppIDs of games started through gamesync that are open on this PC right now."""
+    apps = []
+    try:
+        entries = list(_running_dir().iterdir())
+    except OSError:
+        return apps
+    for f in entries:
+        try:
+            os.kill(int(f.read_text().strip()), 0)
+            apps.append(f.name)
+        except ProcessLookupError:
+            f.unlink(missing_ok=True)   # left behind by a crash
+        except (OSError, ValueError):
+            pass
+    return apps
+
+
 def notify(title: str, body: str, urgent: bool = False) -> None:
     """Desktop notification (games run without a terminal, so this is how we talk)."""
     log(f"{title}: {body}", echo=True)
@@ -125,8 +160,9 @@ def parallel(*fns):
     Each rclone call costs ~2-3 s (mostly start-up and Drive lookups), so doing the
     independent ones together is what keeps the wait around the game short.
     An exception in any step is raised after all of them finish.
+    At most 8 run at once, so a big library can't start dozens of rclone calls.
     """
-    with ThreadPoolExecutor(max_workers=len(fns)) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(fns), 8))) as ex:
         futures = [ex.submit(f) for f in fns]
     return [f.result() for f in futures]
 
@@ -279,16 +315,39 @@ def service_info() -> dict | None:
         return None
 
 
-_RC = {"client": None, "checked": False}
+_RC = {"client": None, "checked": False, "retry_at": 0.0}
+RC_RETRY_AFTER = 30   # seconds to wait before trying the rclone server again after a hiccup
 
 
 def rc_client() -> Rc | None:
-    if not _RC["checked"]:
-        _RC["checked"] = True
+    retry = _RC["client"] is None and _RC["retry_at"] and time.monotonic() >= _RC["retry_at"]
+    if not _RC["checked"] or retry:
+        _RC.update(checked=True, retry_at=0.0, client=None)
         info = service_info() if os.environ.get("GAMESYNC_NO_RC") != "1" else None
         if info and info.get("rc_url"):
             _RC["client"] = Rc(info["rc_url"], info["rc_user"], info["rc_pass"])
     return _RC["client"]
+
+
+# Without the rclone server every cloud step starts a new rclone process (~85 MB, a lot of
+# CPU at start-up). Never run more than a few at once: games stutter otherwise (issue #1).
+RCLONE_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _low_priority() -> None:
+    """Run rclone below the game: lowest CPU priority, lowest disk priority."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    try:   # ioprio_set(IOPRIO_WHO_PROCESS, self, best-effort class, level 7)
+        import ctypes
+        import platform
+        nr = {"x86_64": 251, "aarch64": 30, "i686": 289, "i386": 289}.get(platform.machine())
+        if nr:
+            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, 0, (2 << 13) | 7)
+    except (OSError, AttributeError):
+        pass
 
 
 _NO_RC = object()
@@ -322,7 +381,9 @@ class Remote:
         try:
             return fn(rc)
         except RcDown:
-            _RC["client"] = None   # service went away: use plain rclone from now on
+            # server unreachable: use plain rclone for a while, then try the server again
+            # (giving up for good turned every later step into a new rclone process, issue #1)
+            _RC.update(client=None, retry_at=time.monotonic() + RC_RETRY_AFTER)
             return _NO_RC
 
     def _dry(self, what: str) -> bool:
@@ -335,7 +396,8 @@ class Remote:
         cmd = [rclone_bin() or "rclone", *args]
         if write and self._dry(shlex.join(args)):
             return b""
-        res = subprocess.run(cmd, input=data, capture_output=True)
+        with RCLONE_SLOTS:
+            res = subprocess.run(cmd, input=data, capture_output=True, preexec_fn=_low_priority)
         if res.returncode != 0:
             err = res.stderr.decode(errors="replace").strip().splitlines()
             err = [e for e in err if "client_id" not in e]  # rclone's shared client_id notice
@@ -1213,16 +1275,20 @@ def cmd_run(args, cfg) -> int:
                 pass
 
     start = now()
-    proc = subprocess.Popen(argv)
+    mark_running(app, True)   # the service reads the cloud less while this is here
+    try:
+        proc = subprocess.Popen(argv)
 
-    def forward(sig, _frame):
-        try:
-            proc.send_signal(sig)
-        except ProcessLookupError:
-            pass
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, forward)
-    code = proc.wait()
+        def forward(sig, _frame):
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                pass
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, forward)
+        code = proc.wait()
+    finally:
+        mark_running(app, False)
     end = now()
     log(f"{game.name}: game exited (code {code}) after {(end - start) // 60} min", echo=False)
 
@@ -1582,18 +1648,49 @@ def log_events(name: str, limit: int = 40) -> list[dict]:
 class CloudCache:
     """Short-lived cache of cloud reads so the dashboard stays snappy."""
 
+    # While a game runs, the dashboard and the Steam panel keep asking; read the cloud
+    # much less often then (a manual Refresh still reads it right away).
+    PLAYING_TTL = 300
+
     def __init__(self, ttl: float = 20):
         self.ttl, self.data, self.lock = ttl, {}, threading.Lock()
+        self.pending: dict = {}   # key -> [Event, result, error] of a read in progress
+
+    def _fresh(self, hit) -> bool:
+        if not hit:
+            return False
+        age = time.monotonic() - hit[0]
+        return age < self.ttl or (age < self.PLAYING_TTL and games_running())
 
     def get(self, key, fn):
+        """Cached value, or fn(). Callers asking for the same key at the same time share
+        one read instead of each starting their own (issue #1)."""
         with self.lock:
             hit = self.data.get(key)
-            if hit and time.monotonic() - hit[0] < self.ttl:
+            if self._fresh(hit):
                 return hit[1]
-        value = fn()
-        with self.lock:
-            self.data[key] = (time.monotonic(), value)
-        return value
+            slot = self.pending.get(key)
+            owner = slot is None
+            if owner:
+                slot = self.pending[key] = [threading.Event(), None, None]
+        if not owner:
+            slot[0].wait()
+            if slot[2] is not None:
+                raise slot[2]
+            return slot[1]
+        try:
+            slot[1] = fn()
+            with self.lock:
+                self.data[key] = (time.monotonic(), slot[1])
+            return slot[1]
+        except BaseException as exc:
+            slot[2] = exc
+            raise
+        finally:
+            with self.lock:
+                if self.pending.get(key) is slot:
+                    del self.pending[key]
+            slot[0].set()
 
     def drop(self, key=None) -> None:
         with self.lock:
@@ -2718,7 +2815,9 @@ def ping_service(port: int) -> bool:
 
 
 def _die_with_parent() -> None:
-    """Make rclone stop if the service is killed (Linux prctl PR_SET_PDEATHSIG)."""
+    """Make rclone stop if the service is killed (Linux prctl PR_SET_PDEATHSIG).
+    Also runs it at low priority so it never competes with a game."""
+    _low_priority()
     try:
         import ctypes
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)

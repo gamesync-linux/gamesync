@@ -200,6 +200,81 @@ class HelperTests(unittest.TestCase):
         with self.assertRaises(gs.GameSyncError):
             gs.parallel(lambda: 1, boom)
 
+    def test_parallel_runs_at_most_8_at_once(self):
+        lock, now_, peak = threading.Lock(), [0], [0]
+        def step():
+            with lock:
+                now_[0] += 1
+                peak[0] = max(peak[0], now_[0])
+            time.sleep(0.05)
+            with lock:
+                now_[0] -= 1
+        gs.parallel(*[step] * 30)
+        self.assertLessEqual(peak[0], 8)
+
+    def test_cache_shares_one_read_between_callers(self):
+        """issue #1: dashboard + Steam panel refreshing together must not each read the cloud."""
+        cache, calls = gs.CloudCache(), []
+        def slow():
+            calls.append(1)
+            time.sleep(0.2)
+            return "v"
+        out = gs.parallel(*[lambda: cache.get("k", slow)] * 6)
+        self.assertEqual(out, ["v"] * 6)
+        self.assertEqual(len(calls), 1)
+
+    def test_cache_shares_errors_and_retries_later(self):
+        cache, calls = gs.CloudCache(), []
+        def bad():
+            calls.append(1)
+            time.sleep(0.1)
+            raise gs.GameSyncError("offline")
+        with self.assertRaises(gs.GameSyncError):
+            gs.parallel(*[lambda: cache.get("k", bad)] * 4)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(cache.get("k", lambda: "ok"), "ok")   # errors aren't cached
+
+    def test_cache_keeps_values_longer_while_playing(self):
+        cache = gs.CloudCache(ttl=0)
+        cache.get("k", lambda: 1)
+        with mock.patch.object(gs, "games_running", return_value=["42"]):
+            self.assertEqual(cache.get("k", lambda: 2), 1)
+        with mock.patch.object(gs, "games_running", return_value=[]):
+            self.assertEqual(cache.get("k", lambda: 3), 3)
+
+    def test_running_marker(self):
+        gs.mark_running("42", True)
+        self.assertEqual(gs.games_running(), ["42"])
+        gs.mark_running("42", False)
+        self.assertEqual(gs.games_running(), [])
+        (gs.STATE_DIR / "running").mkdir(exist_ok=True)
+        (gs.STATE_DIR / "running" / "43").write_text("999999999")   # crashed wrapper
+        self.assertEqual(gs.games_running(), [])
+        self.assertFalse((gs.STATE_DIR / "running" / "43").exists())
+
+    def test_rclone_server_hiccup_is_retried_later(self):
+        """issue #1: one failed call used to switch to slow rclone processes for good."""
+        class DownRc:
+            def get(self, *a):
+                raise gs.RcDown("refused")
+        saved = dict(gs._RC)
+        try:
+            gs._RC.update(client=DownRc(), checked=True, retry_at=0.0)
+            r = gs.Remote("/nonexistent-gamesync-test")
+            with mock.patch.object(r, "_run", return_value=b"x") as run:
+                self.assertEqual(r.cat("a"), b"x")      # fell back to plain rclone
+                run.assert_called_once()
+            self.assertIsNone(gs._RC["client"])
+            self.assertGreater(gs._RC["retry_at"], 0)
+            info = {"rc_url": "http://127.0.0.1:1", "rc_user": "u", "rc_pass": "p"}
+            with mock.patch.object(gs, "service_info", return_value=info):
+                self.assertIsNone(gs.rc_client())       # still waiting
+                gs._RC["retry_at"] = time.monotonic() - 1
+                self.assertIsInstance(gs.rc_client(), gs.Rc)   # tries the server again
+        finally:
+            gs._RC.clear()
+            gs._RC.update(saved)
+
     def test_session_playtime_adds_measured_minutes(self):
         g = FakeGame(FakeRemote())
         gs.push_session_playtime(g, base=165, start=1000, end=1000 + 120 * 60 + 59, cld={"minutes": 165})
