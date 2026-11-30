@@ -3,6 +3,14 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
+// ---------- language (translations live in i18n.js; English is the text in this file)
+const LANG_KEY = "gamesync-lang";
+function storedLang() { try { return localStorage.getItem(LANG_KEY) || "auto"; } catch (e) { return "auto"; } }
+const LANG = window.gsI18n ? gsI18n.pick(storedLang()) : "en";
+const T = (s) => (window.gsI18n ? gsI18n.t(LANG, s) : s);
+const LOCALE = window.gsI18n ? gsI18n.locale(LANG) : undefined;
+document.documentElement.lang = LANG === "pt" ? "pt-BR" : "en";
+
 // h("div.card", {onclick}, child, "text") -> element. Text is always set with
 // textContent, never as HTML, so game names and log lines can't inject markup.
 function h(spec, attrs, ...kids) {
@@ -17,13 +25,13 @@ function h(spec, attrs, ...kids) {
     if (v == null || v === false) continue;
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
     else if (k === "dataset") Object.assign(el.dataset, v);
-    else if (k === "text") el.textContent = v;
+    else if (k === "text") el.textContent = T(v);
     else if (k === "style") el.style.cssText = v;   // CSSOM: allowed by the page's CSP
-    else el.setAttribute(k, v === true ? "" : v);
+    else el.setAttribute(k, v === true ? "" : (k === "title" || k === "aria-label") ? T(v) : v);
   }
   for (const kid of kids.flat()) {
     if (kid == null || kid === false) continue;
-    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    el.append(kid instanceof Node ? kid : document.createTextNode(typeof kid === "string" ? T(kid) : String(kid)));
   }
   return el;
 }
@@ -55,9 +63,9 @@ function icon(name) {
 }
 
 // ---------- formatting
-const fmtDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
-const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
-const fmtFull = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const fmtDate = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short" });
+const fmtTime = new Intl.DateTimeFormat(LOCALE, { hour: "2-digit", minute: "2-digit" });
+const fmtFull = new Intl.DateTimeFormat(LOCALE, { dateStyle: "medium", timeStyle: "short" });
 function when(ts) {
   if (!ts) return "never";
   const d = new Date(ts * 1000), diff = (Date.now() - d) / 1000;
@@ -68,7 +76,8 @@ function when(ts) {
   if (d >= today - 86400000) return `yesterday ${fmtTime.format(d)}`;
   return `${fmtDate.format(d)} ${fmtTime.format(d)}`;
 }
-const hours = (min) => (min >= 600 ? `${Math.round(min / 60)} h` : `${(min / 60).toFixed(1)} h`);
+const decimal = (x) => (LANG === "pt" ? x.replace(".", ",") : x);
+const hours = (min) => (min >= 600 ? `${Math.round(min / 60)} h` : `${decimal((min / 60).toFixed(1))} h`);
 const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
@@ -144,7 +153,7 @@ function primaryAction(g, steamRunning) {
   const btn = h("button.btn.small" + (action === "unlock" ? ".danger" : ".primary"), { type: "button" }, icon(ic), label);
   if (action === "setup" && steamRunning) {
     btn.disabled = true;
-    btn.title = "Close Steam first: Steam rewrites Launch Options when it exits";
+    btn.title = T("Close Steam first: Steam rewrites Launch Options when it exits");
   }
   btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
@@ -164,6 +173,36 @@ function renderChips(o) {
     h("span.chip" + (o.fast ? ".ok" : ".info"), o.fast ? "⚡ Fast sync" : "Normal sync"),
     h("span.chip", o.remote || "No cloud yet"));
 }
+
+// ---------- language switch (saved in the config, so the panel inside Steam follows it)
+function langSwitch() {
+  if (!window.gsI18n) return null;
+  const box = h("span.lang", { "aria-label": "Language" });
+  gsI18n.choices.forEach(([code, name], i) => {
+    if (i) box.append(" · ");
+    const b = h("button.linkish" + (code === LANG ? ".on" : ""), { type: "button", "aria-pressed": String(code === LANG) });
+    b.textContent = name;   // each language's own name, never translated
+    b.addEventListener("click", async () => {
+      if (code === LANG) return;
+      try { await api("/api/settings/lang", { lang: code }); } catch (e) { /* still switch this page */ }
+      try { localStorage.setItem(LANG_KEY, code); } catch (e) { /* private window */ }
+      location.reload();
+    });
+    box.append(b);
+  });
+  return box;
+}
+
+// the fixed text in index.html
+function translatePage() {
+  if (LANG === "en") return;
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) n.nodeValue = T(n.nodeValue);
+  document.querySelectorAll("[title],[aria-label]").forEach((el) => {
+    for (const a of ["title", "aria-label"]) if (el.hasAttribute(a)) el.setAttribute(a, T(el.getAttribute(a)));
+  });
+}
+translatePage();
 
 // ---------- updates
 let updating = false;
@@ -196,7 +235,7 @@ async function runUpdate(btn, from) {
   if (!r) return;
   updating = true;
   btn.disabled = true;
-  btn.textContent = "Updating…";
+  btn.textContent = T("Updating…");
   toast(r.message);
   const until = Date.now() + 180000;
   while (Date.now() < until) {   // the service restarts with the new version
@@ -384,7 +423,7 @@ function pcPlaytime(g) {
 }
 
 // ---------- play history (sessions started through gamesync)
-const fmtDayLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
+const fmtDayLong = new Intl.DateTimeFormat(LOCALE, { weekday: "short", day: "numeric", month: "short" });
 const dateOf = (iso) => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
 const dur = (min) => (min < 60 ? `${Math.round(min)} min` : hours(min));
 
@@ -455,7 +494,7 @@ function sessionList(hist, perGame) {
       perGame ? null : h("span.sg", { title: r.name }, r.name),
       h("span.sp", r.pc ? `${r.pc}${r.device ? ` · ${r.device}` : ""}` : ""),
       h("b", dur(Math.floor(r.seconds / 60))))));
-    if (more) more.textContent = open ? "Show fewer" : `Show all ${all.length}`;
+    if (more) more.textContent = T(open ? "Show fewer" : `Show all ${all.length}`);
   };
   if (more) more.addEventListener("click", () => { open = !open; fill(); });
   fill();
@@ -476,7 +515,7 @@ function playView(hist, perGame) {
 function renderPlay(o) {
   const hist = o.history;
   $("#play-block").hidden = !o.games.length;
-  $("#play-sub").textContent = hist && hist.since ? `Counted since ${fmtDate.format(new Date(hist.since * 1000))}, for games started through gamesync` : "";
+  $("#play-sub").textContent = hist && hist.since ? T(`Counted since ${fmtDate.format(new Date(hist.since * 1000))}, for games started through gamesync`) : "";
   $("#play").replaceChildren(playView(hist, false));
 }
 
@@ -484,7 +523,7 @@ const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0
 
 function renderGames(o) {
   const grid = $("#grid");
-  $("#games-count").textContent = o.games.length ? plural(o.games.length, "game") : "";
+  $("#games-count").textContent = o.games.length ? T(plural(o.games.length, "game")) : "";
   if (!o.games.length) {
     grid.replaceChildren(h("div.empty",
       h("div", "No games synced yet. Pick one below and press Set up, or run:"),
@@ -512,7 +551,7 @@ function renderOthers(o) {
   $("#others").replaceChildren(...o.others.map((g) => {
     const src = art(g.app, "header", g.art);
     const b = h("button.btn.small", { type: "button" }, icon("wrench"), "Set up");
-    if (o.steam_running) { b.disabled = true; b.title = "Close Steam first: Steam rewrites Launch Options when it exits"; }
+    if (o.steam_running) { b.disabled = true; b.title = T("Close Steam first: Steam rewrites Launch Options when it exits"); }
     b.addEventListener("click", () => act(g.app, "setup", {}, b));
     return h("div.other",
       h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
@@ -522,12 +561,12 @@ function renderOthers(o) {
 
 function renderChecks(o) {
   const ok = o.checks.filter((c) => c.level === "ok").length;
-  $("#checks-summary").textContent = `${ok} of ${o.checks.length} OK`;
+  $("#checks-summary").textContent = T(`${ok} of ${o.checks.length} OK`);
   const ic = { ok: "check", warn: "warn", error: "error", info: "info" };
   $("#checks").replaceChildren(...o.checks.map((c) =>
     h("div.check", { dataset: { level: c.level } }, h("span.ico", icon(ic[c.level])),
       h("div", h("div.t", c.title), h("div.d", c.detail)))));
-  $("#foot").replaceChildren(...[h("span", `gamesync ${o.version}`), updateFoot(o)].filter(Boolean), h("span", `Cloud folder: ${o.remote}`),
+  $("#foot").replaceChildren(...[h("span", `gamesync ${o.version}`), updateFoot(o), langSwitch()].filter(Boolean), h("span", `Cloud folder: ${o.remote}`),
     h("span", "Log: ~/.local/state/gamesync/gamesync.log"));
 }
 
@@ -536,17 +575,21 @@ async function refresh(force = false) {
     if (force) await api("/api/refresh", {});
     overview = await api("/api/overview");
     lastLoad = Date.now();
+    if (overview.lang && overview.lang !== storedLang()) {
+      try { localStorage.setItem(LANG_KEY, overview.lang); } catch (e) { /* private window */ }
+      if (gsI18n.pick(overview.lang) !== LANG) { location.reload(); return; }
+    }
     renderChips(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
     tick();
   } catch (e) {
-    if (e.message !== "Not signed in") $("#updated").textContent = "Offline — retrying";
+    if (e.message !== "Not signed in") $("#updated").textContent = T("Offline — retrying");
   }
 }
 function tick() {
   if (!lastLoad) return;
   const s = Math.round((Date.now() - lastLoad) / 1000);
-  $("#updated").textContent = s < 5 ? "Updated just now" : `Updated ${s < 60 ? s + " s" : Math.floor(s / 60) + " min"} ago`;
+  $("#updated").textContent = T(s < 5 ? "Updated just now" : `Updated ${s < 60 ? s + " s" : Math.floor(s / 60) + " min"} ago`);
 }
 
 // ---------- welcome wizard: connect a cloud, then pick games
@@ -759,7 +802,7 @@ async function openDetail(app, keepTab = false) {
   const steamOpen = overview?.steam_running;
   const btn = (label, ic, action, opts = {}) => {
     const b = h("button.btn" + (opts.cls || ""), { type: "button" }, icon(ic), label);
-    if (opts.disabled) { b.disabled = true; b.title = opts.disabled; }
+    if (opts.disabled) { b.disabled = true; b.title = T(opts.disabled); }
     b.addEventListener("click", async () => {
       if (opts.confirm && !(await confirmBox(...opts.confirm))) return;
       act(app, action, opts.body || {}, b);
@@ -910,7 +953,7 @@ function timeline(g) {
         `Your current saves (rev ${s.cloud_rev}) are backed up first, so you can go back.`, "Restore");
       if (ok) act(g.app, "restore", { backup: b.name }, restore);
     });
-    if (g.state === "playing" || g.lock) { restore.disabled = true; restore.title = "Close the game first"; }
+    if (g.state === "playing" || g.lock) { restore.disabled = true; restore.title = T("Close the game first"); }
     const same = b.rev && b.rev === s.cloud_rev;   // copy of what is already current
     out.push(h("div.tl",
       h("div.shot", shotImg(g, b.shot)),
@@ -930,7 +973,7 @@ function timeline(g) {
 
 let achSort = "recent";
 const ACH_SORTS = [["recent", "Recent"], ["common", "Most common"], ["rare", "Rarest"]];
-const achPct = (p) => (p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
+const achPct = (p) => (p < 10 ? decimal(p.toFixed(1)) : Math.round(p)) + "%";
 
 function achRow(g, a) {
   const secret = a.hidden && !a.unlocked;

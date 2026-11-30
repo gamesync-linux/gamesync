@@ -45,7 +45,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -2207,6 +2207,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
             "update": update_status(cfg), "history": play_history(played),
+            "lang": cfg.get("lang") if cfg.get("lang") in ("en", "pt") else "auto",
             # the welcome wizard: no cloud yet, or a new install that hasn't picked games
             "welcome": not cfg.get("remote") or cfg.get("setup_done") is False}
 
@@ -3359,6 +3360,7 @@ def take_handover_token() -> str | None:
 
 UI_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
             "/icon.svg": ("icon.svg", "image/svg+xml")}
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; "
@@ -3555,6 +3557,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 cfg["game_info"] = on
                 cache.drop()
                 return self._json(200, {"ok": True, "message": "Game info turned " + ("on" if on else "off")})
+            if path == "/api/settings/lang":   # dashboard and Steam panel language
+                lang = str(body.get("lang", "auto"))
+                if lang not in ("auto", "en", "pt"):
+                    return self._json(400, {"error": "Unknown language"})
+                save_config({"lang": lang})
+                cfg["lang"] = lang
+                return self._json(200, {"ok": True, "message": "Language: " + {"en": "English", "pt": "Português"}.get(lang, "auto")})
             if path == "/api/settings/save-finder":   # Ludusavi's list of save folders
                 on = bool(body.get("on"))
                 save_config({"save_finder": on})
@@ -3730,6 +3739,9 @@ class CdpSocket:
 def steam_js() -> tuple[str, str]:
     """(script, version). The version is a hash, so editing steam.js re-injects it."""
     src = (ui_dir() / "steam.js").read_text(encoding="utf-8")
+    i18n = ui_dir() / "i18n.js"   # translations, shared with the dashboard
+    if i18n.exists():
+        src = i18n.read_text(encoding="utf-8") + "\n" + src
     ver = hashlib.sha1(src.encode()).hexdigest()[:12]
     return f"window.__gamesyncSteamVersion={json.dumps(ver)};\n{src}", ver
 

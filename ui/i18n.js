@@ -1,0 +1,584 @@
+/* gamesync translations, used by the dashboard (app.js) and the panel inside Steam (steam.js).
+ *
+ * Keys are the English text exactly as it appears; {name} marks a part that changes (a number,
+ * a game, a PC...; {n} and {m} only match numbers). That part is translated too when it is itself in the list, so "Synced
+ * {when}" + "today {time}" gives "Sincronizado hoje 14:05". Text that isn't listed (game names,
+ * folders, error details from rclone) stays as it is.
+ *
+ * To add a language: copy the PT block, translate the right-hand side, add it to LANGS.
+ */
+(function (root) {
+  "use strict";
+
+  var PT = {
+    // ---------- times and amounts
+    "never": "nunca",
+    "just now": "agora mesmo",
+    "{n} min ago": "há {n} min",
+    "{n} h ago": "há {n} h",
+    "{n} d ago": "há {n} d",
+    "today {t}": "hoje {t}",
+    "yesterday {t}": "ontem {t}",
+    "{n} file": "{n} arquivo",
+    "{n} files": "{n} arquivos",
+    "{n} file · {s}": "{n} arq. · {s}",
+    "{n} files · {s}": "{n} arq. · {s}",
+    "{n} game": "{n} jogo",
+    "{n} games": "{n} jogos",
+    "{n} session": "{n} sessão",
+    "{n} sessions": "{n} sessões",
+    "{n} report": "{n} relato",
+    "{n} reports": "{n} relatos",
+    "{n} reports · lately {t}": "{n} relatos · recentemente {t}",
+    "{n} report · lately {t}": "{n} relato · recentemente {t}",
+    "{n} folder": "{n} pasta",
+    "{n} folders": "{n} pastas",
+    "{n} day": "{n} dia",
+    "{n} days": "{n} dias",
+    "{n} reviews": "{n} análises",
+    "{n} more save folder": "mais {n} pasta de saves",
+    "{n} more save folders": "mais {n} pastas de saves",
+
+    // ---------- page frame
+    "Loading…": "Carregando…",
+    "Refresh now": "Atualizar agora",
+    "Your games": "Seus jogos",
+    "Your play": "Suas jogatinas",
+    "Other installed games": "Outros jogos instalados",
+    "Not synced yet. Set up adds gamesync to the game's Launch Options.":
+      "Ainda não sincronizados. Configurar adiciona o gamesync às opções de inicialização do jogo.",
+    "System": "Sistema",
+    "Game details": "Detalhes do jogo",
+    "Open the dashboard from your terminal": "Abra o painel pelo terminal",
+    "For your safety the dashboard only opens through a one-time link. Run:":
+      "Por segurança, o painel só abre por um link de uso único. Rode:",
+    "Not signed in": "Sessão não iniciada",
+    "Offline — retrying": "Sem conexão — tentando de novo",
+    "Updated just now": "Atualizado agora mesmo",
+    "Updated {n} s ago": "Atualizado há {n} s",
+    "Updated {n} min ago": "Atualizado há {n} min",
+    "{n} of {m} OK": "{n} de {m} OK",
+    "Cloud folder: {r}": "Pasta na nuvem: {r}",
+    "Language": "Idioma",
+    "Cancel": "Cancelar",
+    "Close": "Fechar",
+    "Done": "Pronto",
+    "Steam open": "Steam aberto",
+    "Steam closed": "Steam fechado",
+    "⚡ Fast sync": "⚡ Sincronização rápida",
+    "Normal sync": "Sincronização normal",
+    "No cloud yet": "Nenhuma nuvem ainda",
+
+    // ---------- updates
+    "gamesync {v} is available": "gamesync {v} está disponível",
+    "You have {v}.": "Você tem a {v}.",
+    "See what's new": "Veja as novidades",
+    "Update with": "Atualize com",
+    "in": "em",
+    "Run the install command again to update.": "Rode o comando de instalação de novo para atualizar.",
+    "Updating…": "Atualizando…",
+    "Update now": "Atualizar agora",
+    "Stop checking GitHub for new versions": "Parar de procurar novas versões no GitHub",
+    "Turn off": "Desligar",
+    "The update didn't finish. Details: {p}": "A atualização não terminou. Detalhes: {p}",
+    "Turn on update checks": "Ligar a busca por atualizações",
+    "Check for updates": "Procurar atualizações",
+    "You have the latest version": "Você tem a versão mais recente",
+    "Couldn't check right now": "Não deu para verificar agora",
+    "Update checks turned on": "Busca por atualizações ligada",
+    "Update checks turned off": "Busca por atualizações desligada",
+    "Updating… the page reloads by itself in about a minute":
+      "Atualizando… a página recarrega sozinha em cerca de um minuto",
+    "This copy of gamesync wasn't installed by the installer, so it can't update itself. Run the install command again.":
+      "Esta cópia do gamesync não foi instalada pelo instalador, então não consegue se atualizar. Rode o comando de instalação de novo.",
+    "Couldn't download the update: {e}": "Não deu para baixar a atualização: {e}",
+    "The update download looks wrong; try again later": "O download da atualização parece errado; tente mais tarde",
+    "Couldn't start the update: {e}": "Não deu para iniciar a atualização: {e}",
+
+    // ---------- game cards and states
+    "In sync": "Sincronizado",
+    "Playing on this PC": "Jogando neste PC",
+    "Open on another PC": "Aberto em outro PC",
+    "Open on {h}": "Aberto em {h}",
+    "Newer saves in cloud": "Saves mais novos na nuvem",
+    "Changes not uploaded": "Mudanças não enviadas",
+    "Not in cloud yet": "Ainda não está na nuvem",
+    "Launch Options not set": "Opções de inicialização não definidas",
+    "Not installed here": "Não instalado aqui",
+    "Cloud error": "Erro na nuvem",
+    "Sync now": "Sincronizar",
+    "Upload": "Enviar",
+    "Download": "Baixar",
+    "Set up": "Configurar",
+    "Remove lock": "Remover trava",
+    "Remove the lock?": "Remover a trava?",
+    "another PC": "outro PC",
+    "{g} is marked as open on {h} since {w}.\nOnly remove the lock if that PC crashed or is off. Otherwise its progress could be overwritten.":
+      "{g} está marcado como aberto em {h} desde {w}.\nSó remova a trava se aquele PC travou ou está desligado. Senão, o progresso dele pode ser sobrescrito.",
+    "Close Steam first: Steam rewrites Launch Options when it exits":
+      "Feche o Steam primeiro: o Steam reescreve as opções de inicialização quando fecha",
+    "No games synced yet. Pick one below and press Set up, or run:":
+      "Nenhum jogo sincronizado ainda. Escolha um abaixo e clique em Configurar, ou rode:",
+    "Since {w}": "Desde {w}",
+    "Since {n} min ago": "Há {n} min",
+    "Since just now": "Agora mesmo",
+    "Synced {w} · {h}": "Sincronizado {w} · {h}",
+    "Not synced yet": "Ainda não sincronizado",
+    "Saves": "Saves",
+    "Achievements": "Conquistas",
+    "Achievements ({x})": "Conquistas ({x})",
+    "Playtime": "Jogado",
+    "of {n}": "de {n}",
+    "{n} in cloud": "{n} na nuvem",
+    "cloud {h}": "nuvem: {h}",
+    "no local saves": "nenhum save local",
+    "unlocked": "desbloqueadas",
+
+    // ---------- scores
+    "Metacritic score": "Nota no Metacritic",
+    "Metacritic score: {n}": "Nota no Metacritic: {n}",
+    "Runs on Linux: {t} (ProtonDB)": "Roda no Linux: {t} (ProtonDB)",
+    "Show scores from Steam, ProtonDB and SteamSpy": "Mostrar notas do Steam, ProtonDB e SteamSpy",
+    "Open on Metacritic": "Abrir no Metacritic",
+    "critics": "críticos",
+    "{l}: {p}% of {n} reviews are positive": "{l}: {p}% de {n} análises são positivas",
+    "How well it runs on Linux, from {n} player reports. Open on ProtonDB":
+      "Quão bem roda no Linux, segundo {n} relatos de jogadores. Abrir no ProtonDB",
+    "No scores found for this game.": "Nenhuma nota encontrada para este jogo.",
+    "From Steam, Metacritic, ProtonDB and SteamSpy ·": "Do Steam, Metacritic, ProtonDB e SteamSpy ·",
+    "Game info turned on": "Informações dos jogos ligadas",
+    "Game info turned off": "Informações dos jogos desligadas",
+    "Overwhelmingly Positive": "Extremamente positivas",
+    "Very Positive": "Muito positivas",
+    "Positive": "Positivas",
+    "Mostly Positive": "Ligeiramente positivas",
+    "Mixed": "Neutras",
+    "Mostly Negative": "Ligeiramente negativas",
+    "Negative": "Negativas",
+    "Very Negative": "Muito negativas",
+    "Overwhelmingly Negative": "Extremamente negativas",
+    "Players usually play": "Os jogadores costumam jogar",
+    "You: {h}": "Você: {h}",
+    "You've played more than most players": "Você jogou mais que a maioria dos jogadores",
+    "You're at {p}% of that": "Você está em {p}% disso",
+    "You haven't played it yet": "Você ainda não jogou",
+    "Median playtime of people who own it on Steam, average {a}, {o} owners. Estimates from SteamSpy. Not the same as time to beat: it counts everyone, including people who stopped early.":
+      "Tempo de jogo mediano de quem tem o jogo no Steam, média de {a}, {o} donos. Estimativas do SteamSpy. Não é o mesmo que tempo para zerar: conta todo mundo, inclusive quem parou cedo.",
+    "Median playtime of people who own it on Steam, average {a}. Estimates from SteamSpy. Not the same as time to beat: it counts everyone, including people who stopped early.":
+      "Tempo de jogo mediano de quem tem o jogo no Steam, média de {a}. Estimativas do SteamSpy. Não é o mesmo que tempo para zerar: conta todo mundo, inclusive quem parou cedo.",
+    "Median playtime of people who own it on Steam. Estimates from SteamSpy. Not the same as time to beat: it counts everyone, including people who stopped early.":
+      "Tempo de jogo mediano de quem tem o jogo no Steam. Estimativas do SteamSpy. Não é o mesmo que tempo para zerar: conta todo mundo, inclusive quem parou cedo.",
+
+    // ---------- playtime by PC
+    "Playtime by PC": "Tempo de jogo por PC",
+    "this PC": "este PC",
+    "Laptop": "Notebook",
+    "Handheld": "Portátil",
+    "{n} session · last played {w}": "{n} sessão · jogou por último {w}",
+    "{n} sessions · last played {w}": "{n} sessões · jogou por último {w}",
+    "Not tracked": "Não registrado",
+    "earlier, before gamesync counted per PC": "antes, quando o gamesync ainda não contava por PC",
+    "Played before this version of gamesync, or without gamesync in the Launch Options":
+      "Jogado antes desta versão do gamesync, ou sem o gamesync nas opções de inicialização",
+
+    // ---------- play history
+    "+{d} vs last week": "+{d} em relação à semana passada",
+    "−{d} vs last week": "−{d} em relação à semana passada",
+    "first week counted": "primeira semana contada",
+    "nothing this week": "nada nesta semana",
+    "This week": "Esta semana",
+    "Streak": "Sequência",
+    "played today": "jogou hoje",
+    "play today to keep it": "jogue hoje para manter",
+    "no days in a row yet": "nenhum dia seguido ainda",
+    "Days in a row with at least one session": "Dias seguidos com pelo menos uma sessão",
+    "Sessions": "Sessões",
+    "this week": "nesta semana",
+    "Longest session": "Sessão mais longa",
+    "last 30 days": "últimos 30 dias",
+    "{d}: not played": "{d}: não jogou",
+    "Not played": "Não jogou",
+    "Today": "Hoje",
+    "Show fewer": "Mostrar menos",
+    "Show all {n}": "Mostrar todas as {n}",
+    "Recent sessions": "Sessões recentes",
+    "No sessions yet. Play it through gamesync (Launch Options) and each session shows up here.":
+      "Nenhuma sessão ainda. Jogue pelo gamesync (opções de inicialização) e cada sessão aparece aqui.",
+    "Play a game through gamesync and your sessions, daily playtime and streaks show up here.":
+      "Jogue algo pelo gamesync e suas sessões, tempo por dia e sequências aparecem aqui.",
+    "Playtime per day · last 30 days": "Tempo de jogo por dia · últimos 30 dias",
+    "Counted since {d}, for games started through gamesync": "Contado desde {d}, para jogos abertos pelo gamesync",
+
+    // ---------- game details
+    "Close the game first": "Feche o jogo primeiro",
+    "The game is running on this PC": "O jogo está aberto neste PC",
+    "Download from the cloud?": "Baixar da nuvem?",
+    "This PC has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.":
+      "Este PC tem mudanças nos saves que não estão na nuvem. Elas ganham um backup neste PC primeiro e depois são substituídas pelos saves da nuvem.",
+    "Set up Launch Options": "Configurar opções de inicialização",
+    "Locked by {h} since {w}. Only do this if that PC crashed or is off.":
+      "Travado por {h} desde {w}. Só faça isso se aquele PC travou ou está desligado.",
+    "Status:": "Status:",
+    "Cloud:": "Nuvem:",
+    "nothing yet": "nada ainda",
+    "· {w} from {h}": "· {w} de {h}",
+    "This PC last saw:": "Este PC viu por último:",
+    "Launch Options:": "Opções de inicialização:",
+    "Needs:": "Precisa de:",
+    "Save folder:": "Pasta de saves:",
+    "empty": "vazio",
+    "Saves & history": "Saves e histórico",
+    "Play history": "Histórico de jogo",
+    "Current saves · rev {n}": "Saves atuais · rev {n}",
+    "in cloud": "na nuvem",
+    "{d} · from {h}": "{d} · de {h}",
+    "Restore": "Restaurar",
+    "Restore these saves?": "Restaurar estes saves?",
+    "Saves backed up {d} (rev {r}) become the current saves on all your PCs.\n\nYour current saves (rev {c}) are backed up first, so you can go back.":
+      "Os saves do backup de {d} (rev {r}) viram os saves atuais em todos os seus PCs.\n\nSeus saves atuais (rev {c}) ganham um backup antes, então dá para voltar.",
+    "Saves backed up {d} become the current saves on all your PCs.\n\nYour current saves (rev {c}) are backed up first, so you can go back.":
+      "Os saves do backup de {d} viram os saves atuais em todos os seus PCs.\n\nSeus saves atuais (rev {c}) ganham um backup antes, então dá para voltar.",
+    "Backup of rev {n}": "Backup da rev {n}",
+    "same as current": "igual ao atual",
+    "No saves in the cloud yet.": "Nenhum save na nuvem ainda.",
+    "No saves in the cloud yet": "Nenhum save na nuvem ainda",
+    "Activity on this PC": "Atividade neste PC",
+
+    // ---------- other save folders
+    "Other save folders": "Outras pastas de saves",
+    "Sync these too": "Sincronizar estas também",
+    "Turn on the save finder": "Ligar o localizador de saves",
+    "The save finder is off.": "O localizador de saves está desligado.",
+    "Looking up where this game keeps its saves…": "Procurando onde este jogo guarda os saves…",
+    "not on this PC yet · comes with the next download": "ainda não está neste PC · vem no próximo download",
+    "too broad to sync safely": "ampla demais para sincronizar com segurança",
+    "too big (over 2,000 files or 500 MB)": "grande demais (mais de 2.000 arquivos ou 500 MB)",
+    "inside another folder in this list": "dentro de outra pasta desta lista",
+    "This game also keeps something in the Windows registry. gamesync can't sync that part.":
+      "Este jogo também guarda algo no registro do Windows. O gamesync não consegue sincronizar essa parte.",
+    "Save changes": "Salvar mudanças",
+    "Sync these folders too?": "Sincronizar estas pastas também?",
+    "gamesync will upload {x} now and keep it in step on all your PCs, with backups like your other saves.":
+      "O gamesync vai enviar {x} agora e mantê-la igual em todos os seus PCs, com backups como seus outros saves.",
+    "gamesync will upload {x} now and keep them in step on all your PCs, with backups like your other saves.":
+      "O gamesync vai enviar {x} agora e mantê-las iguais em todos os seus PCs, com backups como seus outros saves.",
+    "Sync them": "Sincronizar",
+    "Stop syncing these": "Parar de sincronizar estas",
+    "Stop syncing these folders?": "Parar de sincronizar estas pastas?",
+    "They stay on this PC and in the cloud. gamesync just stops keeping them in step.":
+      "Elas continuam neste PC e na nuvem. O gamesync só deixa de mantê-las iguais.",
+    "Stop syncing": "Parar de sincronizar",
+    "Save locations from": "Locais de saves do",
+    "(PCGamingWiki) · only saves, not settings ·": "(PCGamingWiki) · só saves, não configurações ·",
+    "Syncing {x}": "Sincronizando {x}",
+    "Other save folders: off": "Outras pastas de saves: desligadas",
+    "Save finder turned on": "Localizador de saves ligado",
+    "Save finder turned off": "Localizador de saves desligado",
+    "Not a save folder gamesync can sync: {p}": "Não é uma pasta de saves que o gamesync pode sincronizar: {p}",
+
+    // ---------- achievements
+    "Recent": "Recentes",
+    "Most common": "Mais comuns",
+    "Rarest": "Mais raras",
+    "Sort achievements": "Ordenar conquistas",
+    "Hidden achievement": "Conquista oculta",
+    "Unlocked": "Desbloqueada",
+    "Unlocked {w}": "Desbloqueada {w}",
+    "Keep playing to find out": "Continue jogando para descobrir",
+    "Locked": "Bloqueada",
+    "{p}% of players have this": "{p}% dos jogadores têm esta",
+    "{p}% of players have this (rare)": "{p}% dos jogadores têm esta (rara)",
+    "Steam has no achievement list for this game on this PC yet.":
+      "O Steam ainda não tem a lista de conquistas deste jogo neste PC.",
+    "Rarest you have:": "A mais rara que você tem:",
+    "· only {p} of players": "· só {p} dos jogadores",
+    "Easiest left": "Mais fáceis que faltam",
+    "All achievements": "Todas as conquistas",
+
+    // ---------- welcome wizard
+    "You're all set": "Tudo pronto",
+    "Welcome to gamesync": "Bem-vindo ao gamesync",
+    "Keep your game saves, achievements and playtime the same on every PC. Two quick steps:":
+      "Deixe seus saves, conquistas e tempo de jogo iguais em todos os PCs. Dois passos rápidos:",
+    "Connect a cloud": "Conectar uma nuvem",
+    "Pick your games": "Escolher seus jogos",
+    "One thing is missing": "Falta uma coisa",
+    "rclone (the program gamesync uses to talk to the cloud) isn't installed. Run the gamesync installer again; it installs it for you.":
+      "O rclone (o programa que o gamesync usa para falar com a nuvem) não está instalado. Rode o instalador do gamesync de novo; ele instala para você.",
+    "Signed in!": "Conectado!",
+    "Sign in to {c}": "Entrar em {c}",
+    "Finishing the connection to {c}… this takes a few seconds.": "Terminando a conexão com {c}… leva alguns segundos.",
+    "A browser tab opened for you to sign in to {c}. Sign in, allow access, then come back here.":
+      "Uma aba do navegador abriu para você entrar em {c}. Entre, permita o acesso e volte aqui.",
+    "No tab?": "Nenhuma aba?",
+    "Open the sign-in page": "Abrir a página de login",
+    "This page moves on by itself when you're done.": "Esta página avança sozinha quando você terminar.",
+    "Where should gamesync keep your saves?": "Onde o gamesync deve guardar seus saves?",
+    "Pick a cloud you already have. A browser tab opens so you can sign in. Your saves go into a folder called GameSync there; they're small, so the free space is plenty.":
+      "Escolha uma nuvem que você já tem. Uma aba do navegador abre para você entrar. Seus saves vão para uma pasta chamada GameSync lá; são pequenos, então o espaço grátis sobra.",
+    "That didn't work: {e}": "Não deu certo: {e}",
+    "Sign in with Google": "Entrar com Google",
+    "Sign in with Microsoft": "Entrar com Microsoft",
+    "Sign in with Dropbox": "Entrar com Dropbox",
+    "Sign in": "Entrar",
+    "Recommended": "Recomendado",
+    "Or use a cloud that's already connected on this PC:": "Ou use uma nuvem que já está conectada neste PC:",
+    "Use this": "Usar esta",
+    "{c} connected": "{c} conectado",
+    "Using {r}": "Usando {r}",
+    "Pick the games to sync": "Escolha os jogos para sincronizar",
+    "gamesync adds itself to each game's Launch Options in Steam. Then it brings your latest saves right before the game starts, and uploads them right after it closes.":
+      "O gamesync se adiciona às opções de inicialização de cada jogo no Steam. Aí ele traz seus saves mais recentes logo antes do jogo abrir e envia logo depois que ele fecha.",
+    "No installed Steam games found. Install a game in Steam, then come back.":
+      "Nenhum jogo do Steam instalado. Instale um jogo no Steam e volte.",
+    "Pick at least one game": "Escolha pelo menos um jogo",
+    "Close Steam and set up {x}": "Fechar o Steam e configurar {x}",
+    "Set up {x}": "Configurar {x}",
+    "Already synced": "Já sincronizado",
+    "Select all": "Selecionar todos",
+    "Skip for now": "Pular por enquanto",
+    "Finish": "Concluir",
+    "All your installed games are already synced.": "Todos os seus jogos instalados já estão sincronizados.",
+    "{x} to pick from": "{x} para escolher",
+    "Steam needs to be closed to change Launch Options. It closes for a moment and opens again by itself.":
+      "O Steam precisa estar fechado para mudar as opções de inicialização. Ele fecha por um momento e abre de novo sozinho.",
+    "Go to the dashboard": "Ir para o painel",
+    "Done!": "Pronto!",
+    "Play as usual.": "Jogue normalmente.",
+    "gamesync brings your latest saves before a game starts and uploads them when it closes.":
+      "O gamesync traz seus saves mais recentes antes de um jogo abrir e envia quando ele fecha.",
+    "On your other PC:": "No seu outro PC:",
+    "install gamesync, sign in to the same cloud account and pick the same games.":
+      "instale o gamesync, entre na mesma conta de nuvem e escolha os mesmos jogos.",
+    "Something wrong?": "Algo errado?",
+    "The dashboard shows what's going on and keeps backups of your saves.":
+      "O painel mostra o que está acontecendo e guarda backups dos seus saves.",
+
+    // ---------- system checks (from the service)
+    "No cloud connected": "Nenhuma nuvem conectada",
+    "Connect Google Drive, OneDrive or Dropbox to start syncing": "Conecte Google Drive, OneDrive ou Dropbox para começar a sincronizar",
+    "Cloud connected": "Nuvem conectada",
+    "Can't reach the cloud": "Não dá para alcançar a nuvem",
+    "Fast sync engine": "Sincronização rápida",
+    "Fast sync engine off": "Sincronização rápida desligada",
+    "rclone stays connected, so each step takes a fraction of a second":
+      "o rclone fica conectado, então cada passo leva uma fração de segundo",
+    "Start the gamesync service for faster syncing": "Inicie o serviço do gamesync para sincronizar mais rápido",
+    "Steam found": "Steam encontrado",
+    "{r} · account {a}": "{r} · conta {a}",
+    "Steam not found": "Steam não encontrado",
+    "Steam can find gamesync": "O Steam encontra o gamesync",
+    "gamesync not in PATH": "gamesync não está no PATH",
+    "Launch Options can use 'gamesync run %command%'": "As opções de inicialização podem usar 'gamesync run %command%'",
+    "Install with ./install.sh so Steam finds the command": "Instale com ./install.sh para o Steam achar o comando",
+    "\"Steam (gamesync)\" launcher installed": "Atalho \"Steam (gamesync)\" instalado",
+    "No \"Steam (gamesync)\" launcher": "Sem o atalho \"Steam (gamesync)\"",
+    "Brings playtime and achievements from your other PCs into Steam when it starts":
+      "Traz o tempo de jogo e as conquistas dos seus outros PCs para o Steam quando ele abre",
+    "CloudRedirect's achievements sync is off": "A sincronização de conquistas do CloudRedirect está desligada",
+    "Games played through SLSsteam get their achievements from CloudRedirect. With this off, Steam can't load them and the library shows none.":
+      "Jogos rodados pelo SLSsteam pegam as conquistas do CloudRedirect. Com isso desligado, o Steam não consegue carregá-las e a biblioteca não mostra nenhuma.",
+    "Turn it on": "Ligar",
+    "CloudRedirect's copy is missing {n} achievement": "Falta {n} conquista na cópia do CloudRedirect",
+    "CloudRedirect's copy is missing {n} achievements": "Faltam {n} conquistas na cópia do CloudRedirect",
+    "When Steam starts, CloudRedirect writes its copy over Steam's file, so these would be lost. The gamesync service fixes this on its own within seconds.":
+      "Quando o Steam abre, o CloudRedirect escreve a cópia dele por cima do arquivo do Steam, e estas se perderiam. O serviço do gamesync corrige isso sozinho em segundos.",
+    "Update it now": "Atualizar agora",
+    "CloudRedirect's achievements are up to date": "As conquistas do CloudRedirect estão em dia",
+    "gamesync copies new unlocks into CloudRedirect, so it can't erase them when Steam starts":
+      "O gamesync copia novos desbloqueios para o CloudRedirect, então ele não consegue apagá-los quando o Steam abre",
+    "CloudRedirect's achievements sync is on. Restart Steam to load your achievements.":
+      "A sincronização de conquistas do CloudRedirect está ligada. Reinicie o Steam para carregar suas conquistas.",
+    "gamesync button is in Steam": "O botão do gamesync está no Steam",
+    "Look for \"gamesync\" in Steam's top menu": "Procure \"gamesync\" no menu de cima do Steam",
+    "gamesync button shows when Steam is open": "O botão do gamesync aparece quando o Steam está aberto",
+    "Adding the gamesync button to Steam…": "Adicionando o botão do gamesync ao Steam…",
+    "Can't add the gamesync button to Steam": "Não dá para adicionar o botão do gamesync ao Steam",
+    "Couldn't create {f} in the Steam folder": "Não deu para criar {f} na pasta do Steam",
+    "Restart Steam to show the gamesync button": "Reinicie o Steam para mostrar o botão do gamesync",
+    "Steam only opens the connection the button uses when it starts": "O Steam só abre a conexão que o botão usa quando inicia",
+    "Restart Steam": "Reiniciar o Steam",
+    "Steam is opening again. The gamesync button shows a few seconds after it's open.":
+      "O Steam está abrindo de novo. O botão do gamesync aparece alguns segundos depois.",
+
+    // ---------- results of actions and "Activity on this PC" (from the service's log)
+    "no saves in the cloud yet": "nenhum save na nuvem ainda",
+    "saves already up to date (rev {n})": "saves já atualizados (rev {n})",
+    "downloaded saves (rev {n}, from {h})": "saves baixados (rev {n}, de {h})",
+    "no local saves in {p}": "nenhum save local em {p}",
+    "saves unchanged, nothing to upload": "saves sem mudanças, nada para enviar",
+    "uploaded saves (rev {n})": "saves enviados (rev {n})",
+    "uploaded achievements ({n} unlocked)": "conquistas enviadas ({n} desbloqueadas)",
+    "restored achievements ({n} unlocked)": "conquistas restauradas ({n} desbloqueadas)",
+    "uploaded playtime ({n} min)": "tempo de jogo enviado ({n} min)",
+    "restored playtime ({a} -> {b} min)": "tempo de jogo restaurado ({a} -> {b} min)",
+    "couldn't upload Steam's playtime yet: {e}": "ainda não deu para enviar o tempo de jogo do Steam: {e}",
+    "game exited (code {c}) after {n} min": "o jogo fechou (código {c}) depois de {n} min",
+    "backup during play failed, retrying: {e}": "o backup durante o jogo falhou, tentando de novo: {e}",
+    "couldn't update CloudRedirect's copy: {e}": "não deu para atualizar a cópia do CloudRedirect: {e}",
+    "sync after the game took {n} s": "a sincronização depois do jogo levou {n} s",
+    "updated CloudRedirect's copy of the achievements": "cópia das conquistas do CloudRedirect atualizada",
+    "updated CloudRedirect's copy of the achievements (+{n})": "cópia das conquistas do CloudRedirect atualizada (+{n})",
+    "updated CloudRedirect cloud stats": "estatísticas do CloudRedirect na nuvem atualizadas",
+    "cloud stats.bin unreadable, ignoring": "stats.bin da nuvem ilegível, ignorando",
+    "local stats file unreadable, ignoring": "arquivo de estatísticas local ilegível, ignorando",
+    "Steam is open, so playtime and achievements will be restored the next time Steam starts with \"Steam (gamesync)\"":
+      "o Steam está aberto, então o tempo de jogo e as conquistas serão restaurados na próxima vez que o Steam abrir pelo \"Steam (gamesync)\"",
+    "was not locked": "não estava travado",
+    "removed lock from {h}": "trava de {h} removida",
+    "Launch Options set to: {o}": "opções de inicialização definidas como: {o}",
+    "restored the saves from {t}": "saves de {t} restaurados",
+    "skipped {p} (not a safe place on this PC)": "{p} ignorada (não é um lugar seguro neste PC)",
+    "couldn't download {p}: {e}": "não deu para baixar {p}: {e}",
+    "stopped syncing the other save folders (the cloud copy is kept)":
+      "parou de sincronizar as outras pastas de saves (a cópia na nuvem fica guardada)",
+    "now also syncing {x}": "agora também sincronizando {x}",
+    "Already busy with this game, try again in a moment": "Já está ocupado com este jogo, tente de novo em um instante",
+    "Unknown backup": "Backup desconhecido",
+    "Unknown action": "Ação desconhecida",
+    "Unknown fix": "Correção desconhecida",
+    "Unknown cloud": "Nuvem desconhecida",
+    "The game is open on {h}. Close it first.": "O jogo está aberto em {h}. Feche-o primeiro.",
+    "Steam didn't close. Close it yourself and open it again.": "O Steam não fechou. Feche você mesmo e abra de novo.",
+    "Steam didn't close. Close it yourself and try again.": "O Steam não fechou. Feche você mesmo e tente de novo.",
+    "rclone is not installed. Run the gamesync installer again.": "O rclone não está instalado. Rode o instalador do gamesync de novo.",
+    "Already waiting for a sign-in": "Já esperando um login",
+    "Can't control Steam here (xdg-open missing). Close Steam yourself.":
+      "Não dá para controlar o Steam aqui (falta o xdg-open). Feche o Steam você mesmo.",
+    "Language: English": "Idioma: inglês",
+    "Language: Português": "Idioma: português",
+
+    // ---------- the panel inside Steam
+    "gamesync error": "erro do gamesync",
+    "The gamesync service is not connected": "O serviço do gamesync não está conectado",
+    "gamesync didn't answer": "O gamesync não respondeu",
+    "Checking…": "Verificando…",
+    "1 problem": "1 problema",
+    "{n} problems": "{n} problemas",
+    "1 thing needs a look": "1 coisa precisa de atenção",
+    "{n} things need a look": "{n} coisas precisam de atenção",
+    "Playing — will sync when the game closes": "Jogando — sincroniza quando o jogo fechar",
+    "Everything is in sync": "Tudo sincronizado",
+    "Downloading…": "Baixando…",
+    "Uploading…": "Enviando…",
+    "Working…": "Trabalhando…",
+    "In sync · uploaded {w}": "Sincronizado · enviado {w}",
+    "Syncs when you close the game": "Sincroniza quando você fechar o jogo",
+    "gamesync: {s}": "gamesync: {s}",
+    "Saves uploaded {w} from this PC": "Saves enviados {w} deste PC",
+    "Saves uploaded {w} from {h}": "Saves enviados {w} de {h}",
+    "Saves uploaded {w}": "Saves enviados {w}",
+    "{a}/{b} achievements in the cloud copy": "{a}/{b} conquistas na cópia da nuvem",
+    "Click for details": "Clique para ver detalhes",
+    "Steam reviews: {l} ({n} reviews)": "Análises do Steam: {l} ({n} análises)",
+    "How well it runs on Linux (ProtonDB)": "Quão bem roda no Linux (ProtonDB)",
+    "How long players usually play it (SteamSpy)": "Quanto tempo os jogadores costumam jogar (SteamSpy)",
+    "Couldn't load: {e}": "Não deu para carregar: {e}",
+    "Median playtime of people who own it on Steam (SteamSpy estimate). Not the same as time to beat.":
+      "Tempo de jogo mediano de quem tem o jogo no Steam (estimativa do SteamSpy). Não é o mesmo que tempo para zerar.",
+    "{a} (this PC){b}": "{a} (este PC){b}",
+    "Not tracked (earlier)": "Não registrado (antes)",
+    "Easiest achievements left": "Conquistas mais fáceis que faltam",
+    "{p} have it": "{p} têm",
+    "Nothing more to show for this game yet.": "Nada mais para mostrar deste jogo ainda.",
+    "{a}/{b} achievements": "{a}/{b} conquistas",
+    "{h} played": "{h} jogadas",
+    "Unlock": "Destravar",
+    "Upload now": "Enviar agora",
+    "Less ▴": "Menos ▴",
+    "More ▾": "Mais ▾",
+    "Syncs by itself when you close the game.": "Sincroniza sozinho quando você fechar o jogo.",
+    "Can't reach gamesync": "Não dá para falar com o gamesync",
+    "Check again": "Verificar de novo",
+    "{e}. Is the gamesync service running?": "{e}. O serviço do gamesync está rodando?",
+    "Loading your games…": "Carregando seus jogos…",
+    "Open the dashboard and press Update now.": "Abra o painel e clique em Atualizar agora.",
+    "Update with git pull in {d}.": "Atualize com git pull em {d}.",
+    "Synced game": "Jogo sincronizado",
+    "Synced games": "Jogos sincronizados",
+    "No games are synced yet. Open the dashboard and press Set up on a game.":
+      "Nenhum jogo sincronizado ainda. Abra o painel e clique em Configurar em um jogo.",
+    "Checked {w}": "Verificado {w}",
+    "Open dashboard": "Abrir painel",
+    "Opening…": "Abrindo…",
+    "Couldn't open the dashboard": "Não deu para abrir o painel",
+    "Saves uploaded · {n} achievements · {s} s": "Saves enviados · {n} conquistas · {s} s",
+    "Saves uploaded · {n} achievement · {s} s": "Saves enviados · {n} conquista · {s} s",
+    "Saves already in the cloud · {n} achievements · {s} s": "Saves já na nuvem · {n} conquistas · {s} s",
+    "Saves already in the cloud · {n} achievement · {s} s": "Saves já na nuvem · {n} conquista · {s} s",
+    "{g}: cloud sync failed": "{g}: falha na sincronização com a nuvem",
+    "Playing without sync. {e}": "Jogando sem sincronizar. {e}",
+    "{g}: upload failed": "{g}: falha no envio",
+    "Your saves are safe on this PC. {e}": "Seus saves estão seguros neste PC. {e}",
+    "{g}: open on another PC": "{g}: aberto em outro PC",
+    "{g}: cloud has newer saves": "{g}: a nuvem tem saves mais novos"
+  };
+
+  var LANGS = { pt: PT };
+  var compiled = {};
+
+  function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+  // keys with {parts} become patterns; the ones with the most fixed text are tried first
+  function patterns(lang) {
+    if (compiled[lang]) return compiled[lang];
+    var dict = LANGS[lang], list = [];
+    Object.keys(dict).forEach(function (key) {
+      if (key.indexOf("{") < 0) return;
+      var names = [], re = "^", last = 0, m, fixed = 0, rx = /\{(\w+)\}/g;
+      while ((m = rx.exec(key))) {
+        // {n} and {m} are always numbers (1, 2.5, 48k), so "Since 25 min ago" can't match "{n} min ago"
+        re += escapeRe(key.slice(last, m.index)) + (m[1] === "n" || m[1] === "m" ? "([\\d.,]+[kM]?)" : "([\\s\\S]+?)");
+        fixed += m.index - last;
+        names.push(m[1]);
+        last = rx.lastIndex;
+      }
+      re += escapeRe(key.slice(last)) + "$";
+      fixed += key.length - last;
+      list.push({ re: new RegExp(re), names: names, out: dict[key], fixed: fixed });
+    });
+    list.sort(function (a, b) { return b.fixed - a.fixed; });
+    compiled[lang] = list;
+    return list;
+  }
+
+  function lookup(lang, core, depth) {
+    var dict = LANGS[lang];
+    if (Object.prototype.hasOwnProperty.call(dict, core)) return dict[core];
+    var list = patterns(lang);
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i], m = p.re.exec(core);
+      if (!m) continue;
+      var vals = {};
+      for (var j = 0; j < p.names.length; j++) vals[p.names[j]] = translate(lang, m[j + 1], depth + 1);
+      return p.out.replace(/\{(\w+)\}/g, function (all, n) { return vals[n] != null ? vals[n] : all; });
+    }
+    return null;
+  }
+
+  function translate(lang, s, depth) {
+    if (!LANGS[lang] || typeof s !== "string" || !s || (depth || 0) > 4) return s;
+    var m = /^(\s*)([\s\S]*?)(\s*)$/.exec(s), core = m[2];
+    if (!core) return s;
+    var out = lookup(lang, core, depth || 0);
+    if (out == null && /^[A-Z]/.test(core)) {   // "Uploaded saves (rev 7)": the service's lines, capitalised
+      out = lookup(lang, core.charAt(0).toLowerCase() + core.slice(1), depth || 0);
+      if (out != null) out = out.charAt(0).toUpperCase() + out.slice(1);
+    }
+    return out == null ? s : m[1] + out + m[3];
+  }
+
+  // "auto" follows the browser (or Steam's) language
+  function pick(pref) {
+    if (pref === "en" || pref === "pt") return pref;
+    var nav = String((root.navigator && root.navigator.language) || "").toLowerCase();
+    return nav.indexOf("pt") === 0 ? "pt" : "en";
+  }
+
+  root.gsI18n = {
+    pick: pick,
+    t: function (lang, s) { return translate(lang, s, 0); },
+    locale: function (lang) { return lang === "pt" ? "pt-BR" : undefined; },
+    choices: [["en", "English"], ["pt", "Português"]]
+  };
+})(window);

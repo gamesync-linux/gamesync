@@ -65,10 +65,14 @@
   }
 
   // ── small helpers ─────────────────────────────────────────────────────────
+  // language: the dashboard's choice (saved in gamesync's config), or Steam's own language
+  function lang() { return window.gsI18n ? gsI18n.pick((last && last.lang) || "auto") : "en"; }
+  function T(s) { return window.gsI18n ? gsI18n.t(lang(), s) : s; }
+
   function h(tag, cls, text) {
     var el = document.createElement(tag);
     if (cls) el.className = cls;
-    if (text != null) el.textContent = text;
+    if (text != null) el.textContent = typeof text === "string" ? T(text) : text;
     return el;
   }
 
@@ -108,7 +112,8 @@
 
   function hours(min) {
     min = Number(min) || 0;
-    return min < 60 ? min + " min" : (min / 60).toFixed(1) + " h";
+    var x = (min / 60).toFixed(1);
+    return min < 60 ? min + " min" : (lang() === "pt" ? x.replace(".", ",") : x) + " h";
   }
 
   var STATE_LEVEL = {
@@ -339,7 +344,7 @@
     var o = overall(last);
     var dot = btn.querySelector(".gs-dot");
     if (dot) dot.className = "gs-dot " + o.level;
-    btn.title = "gamesync — " + o.text;
+    btn.title = "gamesync — " + T(o.text);
     btn.classList.toggle("syncing", Object.keys(busy).length > 0);
     paintBadge();
   }
@@ -465,14 +470,14 @@
     b.classList.add(level);
     b.classList.toggle("syncing", !!busy[g.app]);
     var v = b.querySelector(".gs-badge-value");
-    if (v) v.textContent = badgeText(g);
+    if (v) v.textContent = T(badgeText(g));
     var a = g.achievements || {}, s = g.saves || {};
     var tip = ["gamesync: " + (g.state_text || g.state)];
     if (s.cloud_rev) tip.push("Saves uploaded " + ago(s.cloud_time) +
       (s.cloud_host ? (last && s.cloud_host === last.host ? " from this PC" : " from " + s.cloud_host) : ""));
     if (a.total) tip.push(Math.max(a.local || 0, a.cloud || 0) + "/" + a.total + " achievements in the cloud copy");
     tip.push("Click for details");
-    b.title = tip.join("\n");
+    b.title = tip.map(T).join("\n");
   }
 
   var badgeRefreshedFor = null;
@@ -590,11 +595,14 @@
     bronze: "Bronze", borked: "Borked", pending: "Pending" };
   function mcTone(n) { return n >= 75 ? "good" : n >= 50 ? "mixed" : "bad"; }
   function reviewTone(n) { return n >= 6 ? "good" : n === 5 ? "mixed" : "bad"; }
-  function pct(p) { return (p < 10 ? p.toFixed(1) : String(Math.round(p))) + "%"; }
+  function pct(p) {
+    var x = p < 10 ? p.toFixed(1) : String(Math.round(p));
+    return (lang() === "pt" ? x.replace(".", ",") : x) + "%";
+  }
 
   function fact(parts, title) {
     var f = h("span", "gs-fact");
-    if (title) f.title = title;
+    if (title) f.title = T(title);
     parts.forEach(function (x) { f.appendChild(typeof x === "string" ? document.createTextNode(x) : x); });
     return f;
   }
@@ -617,7 +625,7 @@
   function line(left, right, leftCls) {
     var l = h("div", "gs-line");
     var sp = h("span", leftCls || null, left);
-    sp.title = left;   // full text when it's cut short
+    sp.title = T(left);   // full text when it's cut short
     l.appendChild(sp);
     l.appendChild(h("b", null, right));
     return l;
@@ -654,7 +662,7 @@
       fill.style.width = Math.min(100, Math.round(100 * mine / u.median)) + "%";
       bar.appendChild(fill);
       sec.appendChild(bar);
-      sec.title = "Median playtime of people who own it on Steam (SteamSpy estimate). Not the same as time to beat.";
+      sec.title = T("Median playtime of people who own it on Steam (SteamSpy estimate). Not the same as time to beat.");
       box.appendChild(sec);
     }
     if ((p.pcs || []).length) {
@@ -706,7 +714,7 @@
     if (a.total) line2.push(Math.max(a.local || 0, a.cloud || 0) + "/" + a.total + " achievements");
     if (p.local || p.cloud) line2.push(hours(Math.max(p.local || 0, p.cloud || 0)) + " played");
     var m = h("div", "gs-meta", meta.join(" · "));
-    if (line2.length) { m.appendChild(document.createElement("br")); m.appendChild(document.createTextNode(line2.join(" · "))); }
+    if (line2.length) { m.appendChild(document.createElement("br")); m.appendChild(document.createTextNode(line2.map(T).join(" · "))); }
     info.appendChild(m);
     var f = facts(g.info);
     if (f) info.appendChild(f);
@@ -765,14 +773,14 @@
     head.appendChild(t);
     var rf = h("button", "gs-icon-btn", "↻");
     rf.type = "button";
-    rf.title = "Check again";
+    rf.title = T("Check again");
     rf.addEventListener("click", function () {
       call("POST", "/api/refresh", {}).catch(function () {}).then(refresh);
     });
     head.appendChild(rf);
     var x = h("button", "gs-icon-btn", "✕");
     x.type = "button";
-    x.title = "Close";
+    x.title = T("Close");
     x.addEventListener("click", closePanel);
     head.appendChild(x);
     panel.appendChild(head);
@@ -816,10 +824,10 @@
     dash.type = "button";
     dash.addEventListener("click", function () {
       dash.disabled = true;
-      dash.textContent = "Opening…";
+      dash.textContent = T("Opening…");
       call("POST", "open-dashboard", {}).then(closePanel).catch(function (e) {
         dash.disabled = false;
-        dash.textContent = "Open dashboard";
+        dash.textContent = T("Open dashboard");
         toast("Couldn't open the dashboard", e.message, "error");
       });
     });

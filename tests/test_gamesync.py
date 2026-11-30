@@ -5,6 +5,7 @@ import importlib.util
 import http.client
 import datetime as _dt
 import json
+import re
 import os
 import threading
 import time
@@ -765,6 +766,27 @@ class SaveFinderTests(FakeSteamCase):
         self.assertEqual((off["enabled"], off["found"]), (False, []))
 
 
+class TranslationTests(unittest.TestCase):
+    """The Portuguese list must keep up with the English text the service sends to the page."""
+
+    @classmethod
+    def setUpClass(cls):
+        src = (HERE.parent / "ui/i18n.js").read_text(encoding="utf-8")
+        cls.keys = {json.loads('"' + k + '"') for k in re.findall(r'^\s*"((?:[^"\\]|\\.)*)":', src, re.M)}
+
+    def test_states_and_checks_are_translated(self):
+        for text in gs.STATE_TEXT.values():
+            self.assertIn(text, self.keys)
+        for text in ("No cloud connected", "Cloud connected", "Steam found", "Fast sync engine",
+                     "Steam can find gamesync", "\"Steam (gamesync)\" launcher installed"):
+            self.assertIn(text, self.keys)
+
+    def test_steam_panel_gets_the_translations(self):
+        script, _ = gs.steam_js()
+        self.assertIn("root.gsI18n", script)
+        self.assertLess(script.index("root.gsI18n"), script.index("__gamesyncSteam ==="))
+
+
 class UpdateTests(unittest.TestCase):
     """Once-a-day check for a new version on GitHub, and updating from the dashboard."""
 
@@ -1199,6 +1221,16 @@ class DashboardServerTests(FakeSteamCase):
         # a git checkout can't update itself from the page
         status, r, _ = self.req("POST", "/api/update", {})
         self.assertNotEqual(status, 200)
+
+    def test_language_setting(self):
+        with mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"):
+            self.assertEqual(self.req("GET", "/api/overview")[1]["lang"], "auto")
+            self.assertEqual(self.req("POST", "/api/settings/lang", {"lang": "pt"})[0], 200)
+            self.assertEqual(json.loads((self.tmp / "cfg.json").read_text())["lang"], "pt")
+            self.assertEqual(self.req("GET", "/api/overview")[1]["lang"], "pt")
+            self.assertEqual(self.req("POST", "/api/settings/lang", {"lang": "xx"})[0], 400)
+        status, _, r = self.req("GET", "/i18n.js")
+        self.assertEqual(status, 200)
 
     def test_login_code_is_single_use(self):
         code = self.req("POST", "/api/login-code", {})[1]["code"]

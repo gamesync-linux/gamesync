@@ -157,6 +157,8 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   and how many players have each one (rare ones in yellow). Sort it by recent, most common or
   rarest, and see the **easiest achievements left** (the locked ones most players have).
   Locked hidden achievements stay hidden.
+- **Language**: English or Brazilian Portuguese. It follows your browser's language; switch
+  with **English · Português** at the bottom of the page (the panel inside Steam follows too).
 - **Your play**: how much you played this week (and compared with last week), your streak of
   days in a row, a bar chart of the last 30 days (hover a day to see which games), and your
   recent sessions with the PC they were on. Each game has the same in its **Play history**
@@ -313,6 +315,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
 | `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
+| `lang` | (optional) `"en"` or `"pt"` (Brazilian Portuguese) for the dashboard and the panel inside Steam; `"auto"` (default) follows your browser and Steam |
 | `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `setup_done` | `false` shows the welcome page again |
