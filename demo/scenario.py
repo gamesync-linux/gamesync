@@ -1,27 +1,57 @@
 """What the demo video shows, step by step (used by record.py)."""
 
+TALLEST_BAR = """(() => { const cols = [...document.querySelectorAll('#play .pcol')];
+  return cols.reduce((a, c) => ((c.querySelector('i')?.offsetHeight || 0) > (a.querySelector('i')?.offsetHeight || 0) ? c : a), cols[0]); })()"""
+
 
 def run(b, click, hover, scroll, mark, sleep):
     sleep(2.5)
-    mark("dashboard")
+    mark("dashboard")                      # cards with scores and the state of each game
     # another PC played Lantern Keep: get its newer saves
     click("button.btn.small", "Download", pause=3)
     mark("downloaded")
-    # a game's page: save history with screenshots, one-click restore
+    # your play: this week, streak, the last 30 days (hover a day)
+    b.js("window.scrollTo({top: document.querySelector('#play-block').offsetTop - 70, behavior: 'smooth'})")
+    sleep(1.4)
+    b.js(f"__demo.point({TALLEST_BAR})")
+    sleep(2.4)
+    mark("play")
+    b.js(f"__demo.leave({TALLEST_BAR})")
+    scroll(0, pause=1.4)
+    # a game's page: playtime by PC, scores, how long players usually play
     click("article.card", "Starfall Outpost", pause=2.5)
     mark("detail")
-    hover("button.btn.small.go", "Restore", pause=1.2)
+    hover(".pcs", None, pause=1.8)
+    hover(".usual", None, pause=2)
+    mark("usual")
+    # other save folders found through Ludusavi's list: one click to sync them too
+    hover(".extra .xrow", "AppData", pause=1.4)
+    click(".extra button.btn", "Sync these too", pause=1.6)
+    mark("extra-confirm")
+    click("dialog[open] button.btn.primary", "Sync them", pause=3.2)
+    mark("extra-synced")
+    # one-click restore of an older version
     click("button.btn.small.go", "Restore", pause=1.6)
-    mark("confirm")
+    mark("restore-confirm")
     click("dialog[open] button.btn.primary", "Restore", pause=3)
     mark("restored")
-    click("button.tab", "Achievements", pause=3.5)
+    # achievements: the easiest ones left, sorted by rarity
+    click("button.tab", "Achievements", pause=2.6)
     mark("achievements")
+    click(".tabs.small .tab", "Rarest", pause=2.2)
+    mark("rarest")
+    click("button.tab", "Play history", pause=3)
+    mark("history")
     b.js("document.querySelector('#detail').close()")
     sleep(1)
-    # add a new game in one click
-    scroll(500)
-    click("button.btn", "Set up", pause=3.5)
-    mark("setup")
-    scroll(0, pause=2.5)
-    mark("end")
+    # the whole page in Portuguese too
+    scroll(100000, pause=1.6)
+    hover(".lang button", "Português", pause=0.6)
+    b.pause()                              # the page reloads in Portuguese: don't film the reload
+    click(".lang button", "Português", pause=4)
+    b.js("window.scrollTo({top: 0})")
+    sleep(0.8)
+    b.resume()
+    sleep(3)
+    mark("portuguese")
+    sleep(1)

@@ -12,7 +12,7 @@ brings them back on your other PC.
 - ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
   (ProtonDB), how rare each of your achievements is, and how long players usually play it.
 
-![gamesync dashboard: download newer saves from another PC, restore a backup, see achievements, set up a new game](docs/demo.gif)
+![gamesync dashboard: download newer saves from another PC, your play this month, playtime by PC and scores, sync a save folder found inside Proton, restore a backup, the easiest achievements left, play history, and the page in Portuguese](docs/demo.gif)
 
 <sub>Demo with made-up games. Rebuild it with the scripts in [`demo/`](demo/).</sub>
 

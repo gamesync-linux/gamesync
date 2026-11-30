@@ -45,9 +45,15 @@ CURSOR_JS = r"""
     const els = [...document.querySelectorAll(sel)].filter(e => e.offsetParent !== null);
     return text ? els.find(e => e.textContent.trim().includes(text)) : els[0];
   };
+  // an open <dialog> sits above everything, so the cursor has to live inside it then
+  const host = () => {
+    const h = document.querySelector('dialog[open]') || document.documentElement;
+    if (c.parentNode !== h) h.appendChild(c);
+  };
   window.__demo = {
     find,
     move(sel, text) {
+      host();
       const e = find(sel, text);
       if (!e) return 'missing ' + sel + ' ' + (text || '');
       e.scrollIntoView({block: 'nearest', behavior: 'smooth'});
@@ -56,7 +62,19 @@ CURSOR_JS = r"""
       c.style.top = (r.top + r.height / 2) + 'px';
       return 'ok';
     },
+    point(e) {   // move to an element (for hovering one picked by script)
+      host();
+      e.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+      const r = e.getBoundingClientRect();
+      c.style.left = (r.left + r.width / 2) + 'px';
+      c.style.top = (r.top + r.height * 0.6) + 'px';
+      e.dispatchEvent(new PointerEvent('pointerenter'));
+      e.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+      return 'ok';
+    },
+    leave(e) { e.dispatchEvent(new PointerEvent('pointerleave')); return 'ok'; },
     click(sel, text) {
+      host();
       const e = find(sel, text);
       if (!e) return 'missing ' + sel + ' ' + (text || '');
       c.style.transform = 'scale(.8)';
@@ -100,6 +118,7 @@ class Browser:
                         {"features": [{"name": "prefers-color-scheme", "value": "dark"}]})
         self.frames: list[tuple[float, bytes]] = []
         self.recording = False
+        self.offset = 0.0          # time cut out while paused (a page reload)
 
     def _reader(self):
         try:
@@ -130,7 +149,7 @@ class Browser:
             while self.recording:
                 t = time.monotonic()
                 try:
-                    self.frames.append((t, self.shot()))
+                    self.frames.append((t - self.offset, self.shot()))
                 except OSError:
                     pass
                 time.sleep(max(0, 1 / FPS - (time.monotonic() - t)))
@@ -140,6 +159,19 @@ class Browser:
     def stop(self):
         self.recording = False
         self.rec.join()
+
+    def pause(self):
+        """Stop capturing (screenshots stall while a page reloads)."""
+        if self.recording:
+            self.stop()
+            self.paused_at = time.monotonic()
+
+    def resume(self, hold=0.4):
+        """Capture again; the paused time is cut, except `hold` seconds on the last frame."""
+        if getattr(self, "paused_at", None) is not None:
+            self.offset += max(0.0, time.monotonic() - self.paused_at - hold)
+            self.paused_at = None
+            self.start()
 
     def close(self):
         try:
