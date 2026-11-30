@@ -422,6 +422,8 @@ class RunEndToEndTests(unittest.TestCase):
         self.assertTrue(backups[0].endswith("-rev1"))
         self.assertEqual((self.cloud / "42/backups" / backups[0] / "saves/slot.save").read_text(), "level 1")
         self.assertEqual(json.loads((self.cloud / "42/playtime.json").read_text())["minutes"], 165)
+        follow = json.loads((gs.STATE_DIR / "playtime-follow/42").read_text())
+        self.assertEqual(follow["minutes"], 165)   # the service will upload Steam's number later
 
         saves_b = self.use_pc("pc-b")
         check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_b)!r}, 'slot.save').read_text() == 'level 2' else 3)"
@@ -469,6 +471,64 @@ class FakeSteamCase(unittest.TestCase):
             if v is not None:
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class PlaytimeFollowTests(FakeSteamCase):
+    """After a game, the service uploads Steam's own playtime once Steam saves it."""
+
+    def setUp(self):
+        super().setUp()
+        self.old_state = gs.STATE_DIR
+        gs.STATE_DIR = self.tmp / "state"
+        self.lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
+        self.remote = gs.Remote(self.cfg["remote"])
+        self.remote.write_json({"minutes": 100, "last_played": 5, "pcs": {"a": {"seconds": 60}}},
+                               "42", "playtime.json")
+
+    def tearDown(self):
+        gs.STATE_DIR = self.old_state
+        super().tearDown()
+
+    def steam_saves(self, minutes, bump):
+        gs.write_playtime(self.lc, "42", minutes, 5)
+        t = self.lc.stat().st_mtime_ns + bump * 10**9
+        os.utime(self.lc, ns=(t, t))
+
+    def test_uploads_steams_number_when_it_appears(self):
+        self.steam_saves(100, 1)
+        gs.follow_playtime("42", 100)
+        note = gs.STATE_DIR / "playtime-follow/42"
+        self.assertEqual(gs.playtime_follow_tick(self.cfg), [])      # Steam not done yet
+        self.assertTrue(note.exists())
+        self.steam_saves(103, 2)                                     # Steam adds the session
+        with mock.patch.object(gs, "games_running", return_value=["42"]):
+            self.assertEqual(gs.playtime_follow_tick(self.cfg), [])  # playing again: leave it
+        self.assertEqual(gs.playtime_follow_tick(self.cfg), ["42"])
+        pt = self.remote.read_json("42", "playtime.json")
+        self.assertEqual((pt["minutes"], pt["pcs"]), (103, {"a": {"seconds": 60}}))
+        self.assertFalse(note.exists())
+        self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
+
+    def test_old_or_broken_notes_are_removed(self):
+        gs.follow_playtime("42", 100)
+        note = gs.STATE_DIR / "playtime-follow/42"
+        self.steam_saves(150, 1)
+        with mock.patch.object(gs, "now", return_value=gs.now() + gs.PLAYTIME_FOLLOW + 1):
+            self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
+        self.assertFalse(note.exists())
+        self.assertEqual(self.remote.read_json("42", "playtime.json")["minutes"], 100)
+        note.write_text("junk")
+        gs.playtime_follow_tick(self.cfg)
+        self.assertFalse(note.exists())
+
+    def test_failed_upload_waits_before_retrying(self):
+        gs.follow_playtime("42", 100)
+        self.steam_saves(103, 1)
+        with mock.patch.object(gs, "push_playtime", side_effect=gs.GameSyncError("offline")) as push:
+            self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
+            self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
+        self.assertEqual(push.call_count, 1)
+        self.assertTrue((gs.STATE_DIR / "playtime-follow/42").exists())
 
 
 class CloudRedirectGuardTests(FakeSteamCase):

@@ -316,7 +316,9 @@ CloudRedirect stores its data somewhere else.
 - If you play on two PCs at the same time while offline, playtime keeps the higher value.
 - Steam adds a session to its playtime only after the game (and so gamesync) has exited.
   So when the game closes, gamesync uploads its own count (playtime at start + minutes played).
-  When Steam closes, `gamesync steam` uploads Steam's number if it is higher.
+  A few seconds later, when Steam saves its own number, the gamesync service uploads it if it
+  is higher (it watches for this for 10 minutes after each game).
+  When Steam closes, `gamesync steam` also uploads Steam's number if it is higher.
 - Linux only.
 
 ## Development

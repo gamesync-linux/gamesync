@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1266,7 +1266,7 @@ def cloud_playtime(game: Game) -> dict:
     return game.remote.read_json(*game.r("playtime.json")) or {}
 
 
-def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict) -> None:
+def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict) -> int:
     """Upload playtime right after the game closes.
 
     Steam adds the session to its own counter only after this wrapper exits, so we
@@ -1282,6 +1282,78 @@ def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict
            "pcs": add_pc_session(cld.get("pcs"), end - start, start)}
     game.remote.write_json(new, *game.r("playtime.json"))
     log(f"{game.name}: uploaded playtime ({minutes} min)")
+    return minutes
+
+
+# Steam adds the session to its own counter a few seconds after the game closes, so the
+# number uploaded by `gamesync run` can be a minute or two short. `run` leaves a note here
+# and the service uploads Steam's number once it shows up.
+PLAYTIME_FOLLOW = 600     # watch for Steam's number this long after the game closes
+PLAYTIME_RETRY = 60       # wait this long after a failed upload
+
+
+def _follow_dir() -> Path:
+    return STATE_DIR / "playtime-follow"
+
+
+def follow_playtime(app: str, uploaded: int) -> None:
+    try:
+        _follow_dir().mkdir(parents=True, exist_ok=True)
+        write_atomic(_follow_dir() / app, json.dumps(
+            {"minutes": uploaded, "until": now() + PLAYTIME_FOLLOW}).encode())
+    except OSError:
+        pass
+
+
+def playtime_follow_tick(cfg: dict) -> list[str]:
+    """Run by the service every few seconds. Returns the games whose playtime it uploaded."""
+    done = []
+    try:
+        notes = [f for f in _follow_dir().iterdir() if f.name.isdigit()]
+    except OSError:
+        return done
+    playing = games_running()
+    for note in notes:
+        app = note.name
+        try:
+            d = json.loads(note.read_text())
+            uploaded, until = int(d["minutes"]), int(d["until"])
+        except (OSError, ValueError, KeyError, TypeError):
+            note.unlink(missing_ok=True)
+            continue
+        if now() > until:
+            note.unlink(missing_ok=True)
+            continue
+        if app in playing or now() < int(d.get("retry_at", 0)):
+            continue
+        game = Game(app, cfg)
+        try:
+            mtime = game.localconfig.stat().st_mtime_ns
+        except OSError:
+            continue
+        if d.get("mtime") == mtime:
+            continue   # Steam hasn't written anything new
+        try:
+            higher = read_playtime(game.localconfig, app)["minutes"] > uploaded
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue   # Steam may be mid-write; try again next tick
+        lock = app_lock(app)
+        if not higher or not lock.acquire(blocking=False):
+            if not higher:
+                d["mtime"] = mtime
+                write_atomic(note, json.dumps(d).encode())
+            continue
+        try:
+            push_playtime(game)
+            note.unlink(missing_ok=True)
+            done.append(app)
+        except GameSyncError as exc:
+            log(f"{game.name}: couldn't upload Steam's playtime yet: {exc}", echo=False)
+            d["retry_at"] = now() + PLAYTIME_RETRY
+            write_atomic(note, json.dumps(d).encode())
+        finally:
+            lock.release()
+    return done
 
 
 def restore_playtime(game: Game) -> None:
@@ -1383,9 +1455,10 @@ def cmd_run(args, cfg) -> int:
                 except GameSyncError as exc:
                     log(f"{game.name}: backup during play failed, retrying: {exc}")
             # 4. upload saves, achievements and playtime at the same time
-            uploaded, _, _ = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
+            uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up),
                                       lambda: push_stats(game, cld=cld_stats),
                                       lambda: push_session_playtime(game, base_play, start, end, cld_play))
+            follow_playtime(app, played)   # the service uploads Steam's own number when it's saved
             # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
             #    writes its old copy over Steam's file when Steam next starts
             try:
@@ -3140,6 +3213,20 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(3)
     threading.Thread(target=cr_guard, daemon=True).start()
+
+    def playtime_follow():   # upload Steam's playtime once it saves it after a game
+        last_err = ""
+        while True:
+            try:
+                for app in playtime_follow_tick(cfg):
+                    httpd.cache.drop(app)
+                last_err = ""
+            except Exception as exc:   # never let it die
+                if str(exc) != last_err:
+                    log(f"playtime follow-up: {type(exc).__name__}: {exc}", echo=False)
+                    last_err = str(exc)
+            time.sleep(5)
+    threading.Thread(target=playtime_follow, daemon=True).start()
 
     if cfg.get("steam_button", True):   # the gamesync button inside Steam
         enable_steam_debug_port(cfg)
