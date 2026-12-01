@@ -505,6 +505,66 @@
     }
   }
 
+  // ── "0/37 achievements" after a Steam start ───────────────────────────────
+  // Lumen (GreenVapor) answers Steam's achievement calls from your local stats, numbering the
+  // achievements 0, 1, 2… But it hooks in a moment after the library loads, so the first
+  // achievement LIST of a game page can come from Valve instead (keys 256, 257…), and Steam
+  // keeps that list for 24 h. Your unlocks then come from Lumen (keys 0, 1…), nothing matches,
+  // and the page says "You've unlocked 0/37". When we see that, ask Steam to fetch again.
+  var queryClient = null, achFixedAt = {};
+  function findQueryClient() {
+    if (queryClient) return queryClient;
+    var qc = window._qc;   // Lumen keeps it here
+    if (qc && typeof qc.getQueryCache === "function") return (queryClient = qc);
+    var all = document.querySelectorAll("div");
+    for (var i = 0; i < all.length && i < 400; i++) {
+      var key = Object.keys(all[i]).find(function (k) { return k.indexOf("__reactFiber") === 0; });
+      if (!key) continue;
+      for (var f = all[i][key], n = 0; f && n < 400; f = f.return, n++) {
+        var c = f.memoizedProps && f.memoizedProps.client;
+        if (c && typeof c.getQueryCache === "function") return (queryClient = c);
+      }
+    }
+    return null;
+  }
+
+  function achKeysMismatch(schema, user) {
+    var mine = (user && user.achievements) || {}, unlocked = 0, k;
+    for (k in mine) if (mine[k] && mine[k].unlocked) unlocked++;
+    if (!unlocked || !schema || !schema.groups) return false;
+    var listed = 0;
+    for (var g = 0; g < schema.groups.length; g++) {
+      var list = schema.groups[g].achievements || [];
+      for (var i = 0; i < list.length; i++) {
+        listed++;
+        if (mine[list[i].internal_key] !== undefined) return false;   // keys line up
+      }
+    }
+    return listed > 0;
+  }
+
+  function achFixTick() {
+    var qc = findQueryClient();
+    if (!qc) return;
+    var byApp = {};
+    qc.getQueryCache().getAll().forEach(function (q) {
+      var key = q.queryKey;
+      if (!Array.isArray(key) || key[0] !== "achievements" || !q.state.data) return;
+      var app = key[1], e = byApp[app] || (byApp[app] = {});
+      if (key[2] === "schema") e.schema = q.state.data;
+      else if (key[2] === "user_achievements" && key.length === 4) (e.users = e.users || []).push(q.state.data);
+    });
+    Object.keys(byApp).forEach(function (app) {
+      var e = byApp[app];
+      if (!e.schema || !e.users) return;
+      if (!e.users.some(function (u) { return achKeysMismatch(e.schema, u); })) return;
+      if (Date.now() - (achFixedAt[app] || 0) < 30000) return;   // Lumen may not be hooked in yet
+      achFixedAt[app] = Date.now();
+      log("achievement list and your unlocks don't match for app", app, "- asking Steam to reload them");
+      qc.invalidateQueries({ queryKey: ["achievements", Number(app)] });
+    });
+  }
+
   // ── the panel ─────────────────────────────────────────────────────────────
   function panelOpen() { return !!document.getElementById(PANEL_ID); }
 
@@ -893,6 +953,7 @@
   // keep the status dot fresh (cheap: the service caches cloud lookups)
   timers.push(setInterval(function () { if (!panelOpen()) refresh(); }, 60000));
   timers.push(setInterval(function () { try { badgeTick(); } catch (e) {} }, 1000));
+  timers.push(setInterval(function () { try { achFixTick(); } catch (e) {} }, 2000));
   function onResize() {
     var p = document.getElementById(PANEL_ID);
     if (p) positionPanel(p);
