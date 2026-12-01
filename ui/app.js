@@ -891,13 +891,14 @@ async function openDetail(app, keepTab = false) {
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
   const tabDefs = [["timeline", `Saves & history`], ["achievements", `Achievements ${g.achievements.total ? `(${Math.max(g.achievements.local, g.achievements.cloud)}/${g.achievements.total})` : ""}`],
-    ["play", "Play history"]];
+    ["play", "Play history"], ...(g.launch_tips ? [["launch", "Launch options"]] : [])];
   for (const [id, label] of tabDefs) {
     const t = h("button.tab", { type: "button", role: "tab", "aria-selected": String(detailTab === id) }, label);
     t.addEventListener("click", () => { detailTab = id; openDetail(app, true); });
     tabs.append(t);
   }
-  panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)] : achievements(g)));
+  panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)]
+    : detailTab === "launch" ? launchTips(g) : achievements(g)));
   dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
 }
 
@@ -983,6 +984,123 @@ function extraSaves(g) {
     h("a", { href: "https://github.com/mtkennerly/ludusavi-manifest", target: "_blank", rel: "noopener noreferrer" }, "Ludusavi"),
     " (PCGamingWiki) · only saves, not settings · ", off));
   return h("div.extra", ...kids);
+}
+
+// ---------- launch option tips (ProtonDB reports from players with the same kind of GPU)
+async function setLaunchTips(on, app) {
+  const r = await run(null, () => api("/api/settings/launch-tips", { on }));
+  if (r) toast(r.message);
+  if (app) openDetail(app, true);
+}
+
+let tipsTimer = null;
+function launchTips(g) {
+  const x = g.launch_tips;
+  if (!x) return [h("div.muted", "Install the game to see launch option tips.")];
+  const foot = (...more) => {
+    const off = h("button.linkish", { type: "button" }, "Turn off");
+    off.addEventListener("click", () => setLaunchTips(false, g.app));
+    return h("div.rates-foot", "From ",
+      h("a", { href: "https://www.protondb.com/app/" + g.app, target: "_blank", rel: "noopener noreferrer" }, "ProtonDB"),
+      " reports (ODbL) · tips from other players, not guarantees · ", ...more, off);
+  };
+  if (!x.enabled) {
+    const on = h("button.linkish", { type: "button" }, "Turn them on");
+    on.addEventListener("click", () => setLaunchTips(true, g.app));
+    return [h("div.extra", h("div.sub-head", "Launch option tips"),
+      h("div.muted", "Launch option tips are off. ", on))];
+  }
+  if (x.failed) {
+    return [h("div.extra", h("div.sub-head", "Launch option tips"),
+      h("div.muted", "Couldn't download ProtonDB's reports. gamesync tries again in a few hours."), foot())];
+  }
+  if (!x.ready) {
+    clearTimeout(tipsTimer);
+    tipsTimer = setTimeout(() => { if (openApp === g.app && detailTab === "launch") openDetail(g.app, true); }, 5000);
+    return [h("div.extra", h("div.sub-head", "Launch option tips"),
+      h("div.muted", "Getting ProtonDB's reports… This is a download of about 70 MB, once a month."))];
+  }
+  const out = [];
+  const current = h("div.kv", h("div", "Now: ", x.current ? h("code", x.current) : h("b", "empty")));
+  if (!x.reports) {
+    out.push(h("div.extra", h("div.sub-head", "Launch option tips"),
+      h("div.muted", "No ProtonDB reports for this game from the last 2 years."), current, foot()));
+    return out;
+  }
+  const kids = [h("div.sub-head", `What players with ${x.gpu_label} use`),
+    h("div.muted", `${x.working} of ${plural(x.reports, "report")} say the game works · ${x.with_options} of them changed the launch options`)];
+  if (x.my_gpu && x.gpu === "all") {
+    kids.push(h("div.xsub", `Few reports from ${x.my_gpu} players, so these come from all players.`));
+  }
+  if (x.anticheat) {
+    kids.push(h("div.xnote", "Players say anti-cheat blocks part of this game (often online play). Launch options can't fix that."));
+  }
+  const picks = [];   // [token, checkbox, group]
+  const rows = [];
+  for (const grp of x.groups) {
+    const alt = grp.length > 1;
+    for (const c of grp) {
+      const box = h("input", { type: "checkbox", disabled: c.in_use || !c.ok, "aria-label": c.token });
+      box.checked = c.in_use;
+      if (!c.in_use && c.ok) picks.push([c.token, box, c.group]);
+      const sub = c.in_use ? null
+        : !c.ok ? c.why
+        : c.other_value_in_use ? "You use another value now; this one replaces it."
+        : alt ? "Players disagree on this one: pick one value at most." : null;
+      rows.push(h("label.xrow" + (c.ok && !c.in_use ? "" : ".off"),
+        box,
+        h("div.xtext", h("code", { title: c.token }, c.token),
+          h("div.xsub", c.explain), sub ? h("div.xsub.warnish", sub) : null),
+        c.in_use ? h("span.badge", "in use") : h("span.tip-count", plural(c.count, "player"))));
+    }
+  }
+  if (!rows.length) {
+    kids.push(h("div.muted", `No launch options stand out: most players with ${x.gpu_label} run it without changes.`), current, foot());
+    out.push(h("div.extra", ...kids));
+    return out;
+  }
+  kids.push(h("div.xlist", ...rows));
+  const preview = h("code.tip-preview", x.current || "—");
+  const add = h("button.btn.small.primary", { type: "button" }, "Add to Launch Options");
+  const chosen = () => picks.filter(([, b]) => b.checked).map(([t]) => t);
+  let seq = 0;
+  const update = async () => {
+    const tokens = chosen();
+    add.disabled = !tokens.length;
+    if (!tokens.length) { preview.textContent = x.current || "—"; return; }
+    const mine = ++seq;
+    try {
+      const r = await api(`/api/games/${g.app}/launch-options`, { tokens, preview: true });
+      if (mine === seq) preview.textContent = r.options || "—";
+    } catch (e) { if (mine === seq) preview.textContent = e.message; }
+  };
+  for (const [token, box, group] of picks) {
+    box.addEventListener("change", () => {
+      if (box.checked && token.includes("=")) {   // one value per setting
+        for (const [t2, b2, g2] of picks) if (g2 === group && t2 !== token) b2.checked = false;
+      }
+      update();
+    });
+  }
+  add.disabled = true;
+  add.addEventListener("click", async () => {
+    const tokens = chosen();
+    const steamOpen = overview?.steam_running;
+    if (!(await confirmBox("Change the Launch Options?",
+      `${g.name} will start with:\n${preview.textContent}`
+      + (steamOpen ? "\n\nSteam closes and opens again to save them." : "")
+      + "\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).", "Change"))) return;
+    const r = await run(add, () => api(`/api/games/${g.app}/launch-options`, { tokens, restart_steam: true }));
+    if (!r) return;
+    toast(r.message.split("\n").map((l) => l.charAt(0).toUpperCase() + l.slice(1)).join("\n"));
+    openDetail(g.app, true);
+  });
+  kids.push(h("div.kv", h("div", "Now: ", x.current ? h("code", x.current) : h("b", "empty")),
+    h("div", "After: ", preview)));
+  kids.push(h("div.xactions", add));
+  kids.push(foot());
+  out.push(h("div.extra", ...kids));
+  return out;
 }
 
 function timeline(g) {

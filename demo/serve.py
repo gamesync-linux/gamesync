@@ -23,7 +23,7 @@ def tidy(v):
     return v
 
 
-for fn in ("system_checks", "game_report", "do_action"):
+for fn in ("system_checks", "game_report", "do_action", "apply_launch_tips"):
     orig = getattr(gs, fn)
     setattr(gs, fn, lambda *a, _o=orig, **k: tidy(_o(*a, **k)))
 sys.exit(gs.main(["serve", "--port", "47900"]))

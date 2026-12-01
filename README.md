@@ -183,13 +183,18 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   game's Launch Options (Steam must be closed) and uploads its saves.
 - **Remove from gamesync** (in a game's details): takes the game out of its Launch Options
   and the list on this PC; you choose whether its cloud copy is kept or deleted.
+- **Launch options** (a tab in a game's details): the launch options that players with the
+  same kind of GPU used, from ProtonDB's reports, with a plain explanation of each and one
+  click to add them. See [Launch option tips](#launch-option-tips) below.
 - **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
   when CloudRedirect's copy of your achievements is missing some.
 
 The page runs on `127.0.0.1` only. It opens through a one-time link that `gamesync ui`
 creates; other websites and other devices can't use it. No fonts, scripts or trackers are
 loaded from the internet. The only outside requests are achievement icons (fetched once from
-Steam's image server) and [game info](#game-info), both cached in `~/.cache/gamesync`.
+Steam's image server), [game info](#game-info), and the lists for
+[other save folders](#other-save-folders) and [launch option tips](#launch-option-tips), all
+cached in `~/.cache/gamesync`.
 
 ### Other save folders
 
@@ -213,6 +218,36 @@ with the rest of the saves, on all your PCs, and are part of the backups and **R
   browser profiles…) and anything over 2,000 files or 500 MB.
 - Saves kept in the Windows registry aren't synced; the details say so when a game has them.
 - Turn the finder off with **Turn off** under the list, or `"save_finder": false` in the config.
+
+### Launch option tips
+
+Players on [ProtonDB](https://www.protondb.com) say which launch options they used
+(`PROTON_ENABLE_WAYLAND=1`, `gamemoderun`, `-dx11`…). The **Launch options** tab in a game's
+details shows the ones that players with **the same kind of GPU** as yours (NVIDIA, AMD, Intel
+or Steam Deck) used most in reports that say the game works, from the last 2 years (the last
+year counts double). Each one has a short explanation and how many players used it.
+
+- gamesync finds your GPU, whether your desktop is Wayland, and whether MangoHud and GameMode
+  are installed. Options for a GPU you don't have are left out; ones that need something
+  missing are shown but can't be picked.
+- When players disagree (`PROTON_ENABLE_NVAPI=1` and `=0`), both are shown and you can pick one.
+- Check the ones you want and press **Add to Launch Options**. Your options and
+  `gamesync run` stay; settings go at the start, `gamemoderun` right before the game, game
+  options at the end. Steam closes and opens again if it's open. Nothing is ever changed
+  without you pressing the button.
+- Only safe kinds of options are suggested: settings for Proton, DXVK, VKD3D, Wine, the
+  graphics drivers and MangoHud, `gamemoderun`, and simple game options. Never anything
+  with a file path, `LD_PRELOAD`, logging, or another program.
+- These are tips from other players, not guarantees. If a game gets worse, remove the option
+  in Steam (right-click the game → Properties).
+
+ProtonDB publishes all its reports once a month
+([protondb-data](https://github.com/bdefore/protondb-data), Open Database License). Once a
+week the service looks at that list on GitHub; when there's a new month, it downloads the file
+(~70 MB), turns it into a small index (~2 MB, about 20,000 games, a few seconds at low
+priority) and deletes the download. Nothing about you or your games is sent, and nothing is
+downloaded while you're playing. Turn it off with **Turn off** in the tab, or
+`"launch_tips": false` in the config.
 
 ### Game info
 
@@ -329,6 +364,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
 | `lang` | (optional) `"en"` or `"pt"` (Brazilian Portuguese) for the dashboard and the panel inside Steam; `"auto"` (default) follows your browser and Steam |
 | `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
+| `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |
 | `setup_done` | `false` shows the welcome page again |

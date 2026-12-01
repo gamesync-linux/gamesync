@@ -207,6 +207,26 @@ def demo_extra_saves(steam, app, folder):
     (index.parent / "meta.json").write_text(json.dumps({"checked": 4102444800, "games": len(data)}))
 
 
+# made-up player reports for launch option tips (same shape as ProtonDB's monthly file)
+TIPS = {"900110": [("PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 %command%", 14),
+                   ("gamemoderun %command%", 9), ("PROTON_DLSS_UPGRADE=1 %command%", 6),
+                   ("mangohud %command% -skipintro", 5), ("PROTON_ENABLE_NVAPI=0 %command%", 3),
+                   ("PROTON_ENABLE_NVAPI=1 %command%", 4), ("", 38)],
+        "900220": [("PROTON_USE_NTSYNC=1 %command%", 5), ("", 30)],
+        "900330": [("", 20)], "900440": [("%command% -dx11", 7), ("", 12)]}
+
+
+def demo_launch_tips(gs, real_now):
+    reports = [{"app": {"steam": {"appId": app}}, "timestamp": real_now - 86400 * (i % 200),
+                "responses": {"verdict": "yes", "launchOptions": lo, "isImpactedByAntiCheat": "no"},
+                "systemInfo": {"gpu": ("NVIDIA GeForce RTX 4070", "AMD Radeon RX 7800 XT")[i % 3 == 0]}}
+               for app, rows in TIPS.items() for lo, n in rows for i in range(n * 2)]
+    d = DEMO / "cache/gamesync/protondb"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "index.json").write_text(json.dumps(gs.pdb_index(reports)))
+    (d / "meta.json").write_text(json.dumps({"checked": 4102444800, "source": "demo", "games": len(TIPS)}))
+
+
 def demo_history(gs, game, real_now):
     """A believable play history: evening sessions over the last 4 weeks on both PCs."""
     rng = random.Random(f"history-{game.app}")
@@ -256,6 +276,7 @@ def build():
         '"AppState"\n{\n\t"appid"\t\t"1493710"\n\t"name"\t\t"Proton Experimental"\n}\n')
 
     K = gs
+    demo_launch_tips(gs, real_now)
     for g in GAMES:
         app = g["app"]
         folder = g["name"].replace(" ", "")

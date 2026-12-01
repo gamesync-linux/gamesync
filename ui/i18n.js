@@ -531,7 +531,150 @@
     "{g}: upload failed": "{g}: falha no envio",
     "Your saves are safe on this PC. {e}": "Seus saves estão seguros neste PC. {e}",
     "{g}: open on another PC": "{g}: aberto em outro PC",
-    "{g}: cloud has newer saves": "{g}: a nuvem tem saves mais novos"
+    "{g}: cloud has newer saves": "{g}: a nuvem tem saves mais novos",
+    // ---------- launch option tips (ProtonDB)
+    "Launch options": "Opções de inicialização",
+    "Launch option tips": "Dicas de opções de inicialização",
+    "Install the game to see launch option tips.": "Instale o jogo para ver dicas de opções de inicialização.",
+    "From": "Relatos do",
+    "reports (ODbL) · tips from other players, not guarantees ·": "(ODbL) · dicas de outros jogadores, sem garantia ·",
+    "Turn them on": "Ligar",
+    "Launch option tips are off.": "As dicas de opções de inicialização estão desligadas.",
+    "Getting ProtonDB's reports… This is a download of about 70 MB, once a month.":
+      "Baixando os relatos do ProtonDB… São uns 70 MB, uma vez por mês.",
+    "Couldn't download ProtonDB's reports. gamesync tries again in a few hours.":
+      "Não deu para baixar os relatos do ProtonDB. O gamesync tenta de novo em algumas horas.",
+    "No ProtonDB reports for this game from the last 2 years.": "Nenhum relato no ProtonDB sobre este jogo nos últimos 2 anos.",
+    "What players with {g} use": "O que jogadores com {g} usam",
+    "any GPU": "qualquer placa de vídeo",
+    "{n} of {m} report say the game works · {k} of them changed the launch options":
+      "{n} de {m} relato dizem que o jogo funciona · {k} deles mudaram as opções de inicialização",
+    "{n} of {m} reports say the game works · {k} of them changed the launch options":
+      "{n} de {m} relatos dizem que o jogo funciona · {k} deles mudaram as opções de inicialização",
+    "Few reports from {g} players, so these come from all players.":
+      "Poucos relatos de jogadores com {g}, então estas vêm de todos os jogadores.",
+    "Players say anti-cheat blocks part of this game (often online play). Launch options can't fix that.":
+      "Jogadores dizem que o anti-cheat bloqueia parte deste jogo (geralmente o online). Opções de inicialização não resolvem isso.",
+    "You use another value now; this one replaces it.": "Você usa outro valor agora; este o substitui.",
+    "Players disagree on this one: pick one value at most.": "Os jogadores não concordam nesta: escolha no máximo um valor.",
+    "in use": "em uso",
+    "{n} player": "{n} jogador",
+    "{n} players": "{n} jogadores",
+    "No launch options stand out: most players with {g} run it without changes.":
+      "Nenhuma opção se destaca: a maioria dos jogadores com {g} joga sem mudanças.",
+    "Now:": "Agora:",
+    "After:": "Depois:",
+    "Add to Launch Options": "Adicionar às opções de inicialização",
+    "Change the Launch Options?": "Mudar as opções de inicialização?",
+    "Change": "Mudar",
+    "{g} will start with:\n{o}\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).":
+      "{g} vai iniciar com:\n{o}\n\nSe o jogo piorar, tire a opção no Steam (clique direito no jogo → Propriedades).",
+    "{g} will start with:\n{o}\n\nSteam closes and opens again to save them.\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).":
+      "{g} vai iniciar com:\n{o}\n\nO Steam fecha e abre de novo para salvar.\n\nSe o jogo piorar, tire a opção no Steam (clique direito no jogo → Propriedades).",
+    "closing Steam to change the Launch Options of {g}": "fechando o Steam para mudar as opções de inicialização de {g}",
+    "Launch option tips turned on": "Dicas de opções de inicialização ligadas",
+    "Launch option tips turned off": "Dicas de opções de inicialização desligadas",
+    "Not a suggested option: {x}": "Não é uma opção sugerida: {x}",
+    "Pick one value per setting": "Escolha um valor por configuração",
+    "Needs a Wayland desktop": "Precisa de um desktop Wayland",
+    "{x} isn't installed": "{x} não está instalado",
+    // explanations (from the service)
+    "Runs the game as a native Wayland window instead of through XWayland. Often smoother, and needed for HDR.":
+      "Roda o jogo como janela Wayland nativa em vez de pelo XWayland. Costuma ser mais fluido e é necessário para HDR.",
+    "Turns on HDR. Needs an HDR monitor with HDR on in your desktop, and usually PROTON_ENABLE_WAYLAND=1 too.":
+      "Liga o HDR. Precisa de um monitor HDR com o HDR ligado no seu desktop, e geralmente PROTON_ENABLE_WAYLAND=1 também.",
+    "Turns on HDR for DirectX 9-11 games. Needs an HDR monitor with HDR on in your desktop.":
+      "Liga o HDR em jogos DirectX 9-11. Precisa de um monitor HDR com o HDR ligado no seu desktop.",
+    "Uses the newest DLSS version instead of the one that came with the game.":
+      "Usa a versão mais nova do DLSS em vez da que veio com o jogo.",
+    "Lets the game see your NVIDIA card's extras: DLSS, Reflex, sometimes ray tracing.":
+      "Deixa o jogo ver os extras da sua placa NVIDIA: DLSS, Reflex, às vezes ray tracing.",
+    "Hides NVIDIA's extras from the game. Helps when a game crashes looking for them.":
+      "Esconde os extras da NVIDIA do jogo. Ajuda quando o jogo trava procurando por eles.",
+    "Makes the game think you have an AMD card. Fixes games that act up on NVIDIA.":
+      "Faz o jogo achar que você tem uma placa AMD. Resolve jogos que dão problema na NVIDIA.",
+    "Turns off a speed-up (esync). Can fix games that freeze or crash.":
+      "Desliga uma otimização (esync). Pode resolver jogos que congelam ou fecham.",
+    "Turns off a speed-up (fsync). Can fix games that freeze or crash.":
+      "Desliga uma otimização (fsync). Pode resolver jogos que congelam ou fecham.",
+    "Turns off a speed-up (ntsync). Can fix games that freeze or crash.":
+      "Desliga uma otimização (ntsync). Pode resolver jogos que congelam ou fecham.",
+    "Turns on ntsync, a newer way for the game to wait on Windows events. Can be faster.":
+      "Liga o ntsync, um jeito mais novo de o jogo esperar eventos do Windows. Pode ser mais rápido.",
+    "Uses the older OpenGL path instead of Vulkan. Slower; only for games that don't start otherwise.":
+      "Usa o caminho antigo com OpenGL em vez de Vulkan. Mais lento; só para jogos que não abrem de outro jeito.",
+    "Hides DirectX 11 from the game so it uses an older DirectX.": "Esconde o DirectX 11 do jogo para ele usar um DirectX mais antigo.",
+    "Hides DirectX 10 from the game.": "Esconde o DirectX 10 do jogo.",
+    "Hides DirectX 12 from the game so it uses DirectX 11.": "Esconde o DirectX 12 do jogo para ele usar o DirectX 11.",
+    "Lets old 32-bit games use more memory. Fixes some out-of-memory crashes.":
+      "Deixa jogos antigos de 32 bits usarem mais memória. Resolve alguns travamentos por falta de memória.",
+    "Turns Xalia (controller help for menus) on or off.": "Liga ou desliga o Xalia (ajuda de controle nos menus).",
+    "Lets the game see your AMD card's extras.": "Deixa o jogo ver os extras da sua placa AMD.",
+    "AMD FSR upscaling when the game runs below your screen's resolution.":
+      "Upscaling AMD FSR quando o jogo roda abaixo da resolução da sua tela.",
+    "Tells the game how many CPU cores to see. Fixes games that break with many cores.":
+      "Diz ao jogo quantos núcleos do processador ver. Resolve jogos que quebram com muitos núcleos.",
+    "Makes the game load its own copy of some Windows files. Common for mods and some fixes.":
+      "Faz o jogo carregar a própria cópia de alguns arquivos do Windows. Comum para mods e algumas correções.",
+    "Turns off some graphics features in DirectX 12 games. A workaround for crashes or glitches with some drivers.":
+      "Desliga alguns recursos gráficos em jogos DirectX 12. Contorna travamentos ou falhas gráficas com alguns drivers.",
+    "Changes how DirectX 12 games run (VKD3D settings).": "Muda como jogos DirectX 12 rodam (configurações do VKD3D).",
+    "Tells DirectX 12 games which feature level your card has.": "Diz aos jogos DirectX 12 qual nível de recursos sua placa tem.",
+    "Compiles shaders in the background: less stutter, sometimes small glitches. Only works with Proton builds that support it.":
+      "Compila shaders em segundo plano: menos engasgos, às vezes pequenas falhas. Só funciona em versões do Proton que suportam.",
+    "Limits the frame rate in DirectX 9-11 games.": "Limita o FPS em jogos DirectX 9-11.",
+    "Lets DirectX 9-11 games see your NVIDIA card's extras.": "Deixa jogos DirectX 9-11 verem os extras da sua placa NVIDIA.",
+    "Shows the MangoHud overlay (FPS, temperatures).": "Mostra o overlay do MangoHud (FPS, temperaturas).",
+    "Runs the game with GameMode: your PC switches to performance mode while you play.":
+      "Roda o jogo com o GameMode: seu PC entra em modo desempenho enquanto você joga.",
+    "Makes the game think it runs on a Steam Deck (other menus or settings).":
+      "Faz o jogo achar que roda num Steam Deck (outros menus ou configurações).",
+    "Keeps NVIDIA's shader cache from being trimmed: fewer stutters in big games.":
+      "Impede que o cache de shaders da NVIDIA seja cortado: menos engasgos em jogos grandes.",
+    "Gives NVIDIA's shader cache more room: fewer stutters in big games.":
+      "Dá mais espaço ao cache de shaders da NVIDIA: menos engasgos em jogos grandes.",
+    "Turns on test features in the AMD driver.": "Liga recursos de teste no driver da AMD.",
+    "Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs a recent AMD card.":
+      "Usa o upscaling AMD FSR 4 em vez do FSR mais antigo do jogo. Precisa de uma placa AMD recente.",
+    "Uses AMD FSR 4 upscaling on RX 7000 cards.": "Usa o upscaling AMD FSR 4 em placas RX 7000.",
+    "Uses the newest Intel XeSS upscaling version.": "Usa a versão mais nova do upscaling Intel XeSS.",
+    "Changes how DirectX 12 games use graphics memory. Fixes crashes in some new games.":
+      "Muda como jogos DirectX 12 usam a memória de vídeo. Resolve travamentos em alguns jogos novos.",
+    "Keeps a shader cache just for this game: fewer stutters the next time.":
+      "Mantém um cache de shaders só para este jogo: menos engasgos da próxima vez.",
+    "Makes sure the game sees your NVIDIA card as NVIDIA (needed for DLSS in some games).":
+      "Garante que o jogo veja sua placa NVIDIA como NVIDIA (necessário para DLSS em alguns jogos).",
+    "Uses Proton's Easy Anti-Cheat support.": "Usa o suporte do Proton ao Easy Anti-Cheat.",
+    "Uses SDL for controllers instead of Steam Input's default path. Fixes some controller problems.":
+      "Usa SDL para controles em vez do caminho padrão do Steam Input. Resolve alguns problemas de controle.",
+    "Turns on an HDR helper layer for Vulkan. Only works if that layer (vk-hdr-layer) is installed.":
+      "Liga uma camada de ajuda para HDR no Vulkan. Só funciona se essa camada (vk-hdr-layer) estiver instalada.",
+    "AMD Anti-Lag: less input delay.": "AMD Anti-Lag: menos atraso nos comandos.",
+    "Picks the NVIDIA card on laptops that also have a built-in GPU.": "Escolhe a placa NVIDIA em notebooks que também têm vídeo integrado.",
+    "Runs the game on the NVIDIA card on laptops that also have a built-in GPU.":
+      "Roda o jogo na placa NVIDIA em notebooks que também têm vídeo integrado.",
+    "Picks how the game opens its window (x11 or wayland).": "Escolhe como o jogo abre a janela (x11 ou wayland).",
+    "Starts the game in DirectX 11 mode.": "Inicia o jogo no modo DirectX 11.",
+    "Starts the game in DirectX 12 mode.": "Inicia o jogo no modo DirectX 12.",
+    "Starts the game with its Vulkan renderer.": "Inicia o jogo com o renderizador Vulkan.",
+    "Skips the intro videos.": "Pula os vídeos de abertura.",
+    "Turns off the game's own controller support.": "Desliga o suporte a controle do próprio jogo.",
+    "Lets the game use all CPU cores (older Unreal Engine games).": "Deixa o jogo usar todos os núcleos do processador (jogos Unreal Engine antigos).",
+    "Starts the game in full screen.": "Inicia o jogo em tela cheia.",
+    "Starts the game in a window.": "Inicia o jogo em janela.",
+    "Asks for high CPU priority (does little on Linux).": "Pede prioridade alta no processador (faz pouco no Linux).",
+    "Skips the game's launcher window.": "Pula a janela do launcher do jogo.",
+    "Skips the start screen.": "Pula a tela inicial.",
+    "An option for the game itself.": "Uma opção do próprio jogo.",
+    "A Proton setting.": "Uma configuração do Proton.",
+    "A setting for DirectX 9-11 games (DXVK).": "Uma configuração para jogos DirectX 9-11 (DXVK).",
+    "A setting for DirectX 12 games (VKD3D).": "Uma configuração para jogos DirectX 12 (VKD3D).",
+    "A Wine setting.": "Uma configuração do Wine.",
+    "An AMD driver setting.": "Uma configuração do driver da AMD.",
+    "An NVIDIA driver setting.": "Uma configuração do driver da NVIDIA.",
+    "A MangoHud overlay setting.": "Uma configuração do overlay MangoHud.",
+    "A setting players used.": "Uma configuração que jogadores usaram."
+
   };
 
   var LANGS = { pt: PT };

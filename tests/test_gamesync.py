@@ -1497,5 +1497,213 @@ class FastEngineTests(unittest.TestCase):
         self.assertEqual(r.list_dirs("42"), ["saves"])
 
 
+def pdb_report(app, ts, gpu="NVIDIA GeForce RTX 4070", verdict="yes", lo=None, flags=None, ac=None):
+    resp = {"verdict": verdict}
+    if lo is not None:
+        resp["launchOptions"] = lo
+    if flags is not None:
+        resp["launchFlagsUsed"] = flags
+    if ac is not None:
+        resp["isImpactedByAntiCheat"] = ac
+    return {"app": {"steam": {"appId": str(app)}}, "responses": resp, "timestamp": ts,
+            "systemInfo": {"gpu": gpu}}
+
+
+class LaunchTipsTests(FakeSteamCase):
+    """Launch option tips from ProtonDB's monthly reports."""
+
+    NOW = 1_790_000_000
+
+    def setUp(self):
+        super().setUp()
+        self.old_cache = gs.CACHE_DIR
+        gs.CACHE_DIR = self.tmp / "cache"
+        gs._PDB.update(index=None, mtime=0.0, busy=False)
+        gs._HW.clear()
+        gs._HW.update(gpu="nvidia", tools={"mangohud": True, "gamemoderun": False})
+        self.lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
+
+    def tearDown(self):
+        gs.CACHE_DIR = self.old_cache
+        gs._PDB.update(index=None, mtime=0.0, busy=False)
+        gs._HW.clear()
+        super().tearDown()
+
+    def write_index(self, reports):
+        d = gs.CACHE_DIR / "protondb"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "index.json").write_text(json.dumps(gs.pdb_index(reports)))
+
+    def test_tokens_keep_only_safe_settings(self):
+        t = gs.tip_tokens
+        self.assertEqual(t("PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 mangohud %command% -dx11"),
+                         ["PROTON_ENABLE_WAYLAND=1", "PROTON_ENABLE_HDR=1", "MANGOHUD=1", "-dx11"])
+        self.assertEqual(t("PROTON_EAC_RUNTIME=1; %command%"), ["PROTON_EAC_RUNTIME=1"])   # typo
+        self.assertEqual(t('WINEDLLOVERRIDES="dinput8=n,b;winmm=n,b" %command%'),
+                         ["WINEDLLOVERRIDES=dinput8=n,b;winmm=n,b"])
+        # loaders, paths, logs, shell tricks and unknown programs are dropped
+        self.assertEqual(t("LD_PRELOAD=/tmp/x.so PROTON_LOG=1 DXVK_CONFIG_FILE=/a/b WINEPREFIX=/x "
+                           "PROTON_X=$(rm) gamescope -W 1920 -- %command%"), [])
+        self.assertEqual(t("/usr/bin/gamemoderun %command% ; rm -rf ~"), ["gamemoderun"])
+        self.assertEqual(t("%command% -screen-fullscreen 1 /path/to/thing -x"), ["-screen-fullscreen 1"])
+        self.assertEqual(t("%command% -dx11 && rm -rf ~"), ["-dx11"])
+        self.assertEqual(t("PROTON_ENABLE_WAYLAND=1"), ["PROTON_ENABLE_WAYLAND=1"])   # no %command%
+        self.assertEqual(t('broken "quote'), [])
+        self.assertEqual(gs.report_tokens({"launchFlagsUsed": {"enableNvapi": True, "useWineD9vk": True}}),
+                         ["PROTON_ENABLE_NVAPI=1"])
+
+    def test_gpu_kind_of_reports(self):
+        k = gs.report_gpu_kind
+        self.assertEqual(k("NVIDIA GeForce RTX 5080"), "nvidia")
+        self.assertEqual(k("AMD Radeon RX 9070 XT (radeonsi, gfx1201)"), "amd")
+        self.assertEqual(k("AMD Custom GPU 0405 (vangogh, LLVM 14.0.6)"), "deck")
+        self.assertEqual(k("Mesa Intel(R) Arc(tm) A770 Graphics"), "intel")
+        self.assertEqual(k(""), "")
+
+    def test_streaming_reader_handles_any_chunk_size(self):
+        import io
+        objs = [{"a": i, "s": "x, ]" * i} for i in range(50)]
+        text = json.dumps(objs, indent=2)
+        for chunk in (1, 7, 64, 1 << 20):
+            self.assertEqual(list(gs.iter_json_array(io.StringIO(text), chunk)), objs)
+        with self.assertRaises(ValueError):
+            list(gs.iter_json_array(io.StringIO(text[:-40]), 16))
+
+    def test_index_counts_recent_working_reports_per_gpu(self):
+        old = self.NOW - 3 * 365 * 86400
+        reports = [pdb_report(42, self.NOW, lo="PROTON_ENABLE_WAYLAND=1 %command%"),
+                   pdb_report(42, self.NOW - 100, lo="PROTON_ENABLE_WAYLAND=1 %command%", ac="no"),
+                   pdb_report(42, self.NOW - 400 * 86400, lo="PROTON_ENABLE_WAYLAND=1 %command%"),
+                   pdb_report(42, self.NOW, verdict="no", lo="PROTON_USE_WINED3D=1 %command%", ac="yes"),
+                   pdb_report(42, self.NOW, lo="DXVK_ASYNC=1 %command%"),          # only once: noise
+                   pdb_report(42, old, lo="PROTON_NO_ESYNC=1 %command%"),          # too old
+                   pdb_report(42, old, lo="PROTON_NO_ESYNC=1 %command%"),
+                   pdb_report(42, self.NOW, gpu="AMD Radeon RX 7800 XT", lo="RADV_PERFTEST=gpl %command%"),
+                   pdb_report(42, self.NOW, gpu="AMD Radeon RX 7800 XT", lo="RADV_PERFTEST=gpl %command%")]
+        a = gs.pdb_index(reports)["apps"]["42"]
+        self.assertEqual(a["n"]["nvidia"], [5, 4, 4])   # reports, working, working with options
+        self.assertEqual(a["n"]["all"], [7, 6, 6])
+        self.assertEqual(a["t"]["nvidia"], {"PROTON_ENABLE_WAYLAND=1": [2, 1, self.NOW]})
+        self.assertIn("RADV_PERFTEST=gpl", a["t"]["amd"])
+        self.assertEqual(a["ac"], [1, 2])
+
+    def test_newest_monthly_file(self):
+        files = [{"name": "reports_nov1_2026.tar.gz"}, {"name": "reports_dec2_2025.tar.gz"},
+                 {"name": "reports_sep1_2026.tar.gz"}, {"name": "README.md"}]
+        self.assertEqual(gs.pdb_latest(files)["name"], "reports_nov1_2026.tar.gz")
+        self.assertIsNone(gs.pdb_latest([{"name": "x"}]))
+
+    def test_adding_options_keeps_the_rest(self):
+        add = gs.add_launch_tips
+        run = "/home/u/.local/bin/gamesync run %command%"
+        self.assertEqual(add(run, ["PROTON_ENABLE_WAYLAND=1", "gamemoderun", "-dx11"]),
+                         "PROTON_ENABLE_WAYLAND=1 /home/u/.local/bin/gamesync run gamemoderun %command% -dx11")
+        self.assertEqual(add("", ["MANGOHUD=1"]), "MANGOHUD=1 %command%")
+        self.assertEqual(add("-novid", ["-dx11"]), "%command% -novid -dx11")   # plain options go to the game
+        self.assertEqual(add("PROTON_ENABLE_NVAPI=0 %command%", ["PROTON_ENABLE_NVAPI=1"]),
+                         "PROTON_ENABLE_NVAPI=1 %command%")                    # a new value replaces the old
+        self.assertEqual(add("A_X=1 %command%", ["WINEDLLOVERRIDES=dinput8=n,b;winmm=n,b"]),
+                         "WINEDLLOVERRIDES='dinput8=n,b;winmm=n,b' A_X=1 %command%")
+        self.assertEqual(add("MANGOHUD=1 %command%", ["MANGOHUD=1"]), "MANGOHUD=1 %command%")
+        self.assertEqual(shlex.split(add(run, ["WINEDLLOVERRIDES=a=n;b=n"]))[0], "WINEDLLOVERRIDES=a=n;b=n")
+
+    def test_view_and_apply(self):
+        reports = ([pdb_report(42, self.NOW, lo="PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_NVAPI=1 %command%")] * 6
+                   + [pdb_report(42, self.NOW, lo="PROTON_ENABLE_NVAPI=0 gamemoderun mangohud %command%")] * 3
+                   + [pdb_report(42, self.NOW, lo="RADV_PERFTEST=gpl %command%")] * 3      # AMD-only setting
+                   + [pdb_report(42, self.NOW)] * 4)
+        self.write_index(reports)
+        game = gs.Game("42", self.cfg)
+        gs.set_launch_options(game, "MANGOHUD=1 gamesync run %command%")
+        with mock.patch.object(gs, "desktop_env", return_value={"WAYLAND_DISPLAY": "wayland-1"}):
+            v = gs.launch_tips_view("42", self.cfg, "MANGOHUD=1 gamesync run %command%")
+            self.assertTrue(v["ready"])
+            self.assertEqual((v["gpu"], v["working"], v["with_options"]), ("nvidia", 16, 12))
+            tips = {c["token"]: c for grp in v["groups"] for c in grp}
+            self.assertNotIn("RADV_PERFTEST=gpl", tips)                 # not for an NVIDIA card
+            self.assertTrue(tips["MANGOHUD=1"]["in_use"])
+            self.assertFalse(tips["gamemoderun"]["ok"])                 # not installed here
+            self.assertIn("isn't installed", tips["gamemoderun"]["why"])
+            nvapi = next(g for g in v["groups"] if g[0]["group"] == "PROTON_ENABLE_NVAPI")
+            self.assertEqual([c["token"] for c in nvapi], ["PROTON_ENABLE_NVAPI=1", "PROTON_ENABLE_NVAPI=0"])
+
+            with self.assertRaisesRegex(gs.GameSyncError, "Not a suggested option"):
+                gs.apply_launch_tips("42", ["LD_PRELOAD=/x.so"], self.cfg, True, True)
+            with self.assertRaisesRegex(gs.GameSyncError, "one value per setting"):
+                gs.apply_launch_tips("42", ["PROTON_ENABLE_NVAPI=1", "PROTON_ENABLE_NVAPI=0"], self.cfg, True, True)
+            prev = gs.apply_launch_tips("42", ["PROTON_ENABLE_WAYLAND=1"], self.cfg, True, preview=True)
+            self.assertEqual(prev["options"], "PROTON_ENABLE_WAYLAND=1 MANGOHUD=1 gamesync run %command%")
+            self.assertEqual(gs.launch_options(self.lc)["42"], "MANGOHUD=1 gamesync run %command%")  # preview only
+
+            links, running = [], [True]
+
+            def fake_link(link):
+                links.append(link)
+                if link == "steam://exit":
+                    running[0] = False
+            with mock.patch.object(gs, "steam_running", lambda: running[0]), \
+                 mock.patch.object(gs, "open_steam_link", fake_link), \
+                 mock.patch.object(gs.time, "sleep"), \
+                 mock.patch.object(gs, "STATE_DIR", self.tmp / "state"):
+                with self.assertRaisesRegex(gs.GameSyncError, "Close Steam"):
+                    gs.apply_launch_tips("42", ["PROTON_ENABLE_WAYLAND=1"], self.cfg, False, False)
+                res = gs.apply_launch_tips("42", ["PROTON_ENABLE_WAYLAND=1", "PROTON_ENABLE_NVAPI=1"],
+                                           self.cfg, True, False)
+            self.assertEqual(links, ["steam://exit", "steam://open/games"])
+            self.assertEqual(gs.launch_options(self.lc)["42"],
+                             "PROTON_ENABLE_NVAPI=1 PROTON_ENABLE_WAYLAND=1 MANGOHUD=1 gamesync run %command%")
+            self.assertIn("Launch Options set to", res["message"])
+
+    def test_few_reports_from_my_gpu_uses_everyones(self):
+        amd = "AMD Radeon RX 7800 XT"
+        self.write_index([pdb_report(42, self.NOW, gpu=amd, lo="PROTON_USE_NTSYNC=1 %command%")] * 8
+                         + [pdb_report(42, self.NOW, lo="PROTON_USE_NTSYNC=1 %command%")] * 2)
+        with mock.patch.object(gs, "desktop_env", return_value={}):
+            v = gs.launch_tips_view("42", self.cfg, "")
+        self.assertEqual((v["gpu"], v["my_gpu"]), ("all", "NVIDIA"))
+        self.assertEqual(v["groups"][0][0]["token"], "PROTON_USE_NTSYNC=1")
+
+    def test_off_and_not_downloaded_yet(self):
+        self.assertEqual(gs.launch_tips_view("42", {"launch_tips": False}, "")["enabled"], False)
+        with mock.patch.object(gs, "pdb_refresh_soon") as soon:
+            v = gs.launch_tips_view("42", self.cfg, "")
+        soon.assert_called_once()
+        self.assertFalse(v["ready"])
+        d = gs.CACHE_DIR / "protondb"
+        d.mkdir(parents=True)
+        (d / "meta.json").write_text(json.dumps({"failed": True, "checked": 1}))
+        self.assertTrue(gs.launch_tips_view("42", self.cfg, "")["failed"])
+
+    def test_refresh_downloads_builds_and_skips_same_month(self):
+        import io, tarfile
+        reports = [pdb_report(1000 + i, self.NOW, lo="PROTON_ENABLE_WAYLAND=1 %command%") for i in range(1200)]
+        raw = json.dumps(reports).encode()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("reports_piiremoved.json")
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+        listing = json.dumps([{"name": "reports_oct1_2026.tar.gz"}, {"name": "reports_nov1_2026.tar.gz"}]).encode()
+        asked = []
+
+        def fake_open(req, timeout=0):
+            asked.append(req.full_url)
+            body = listing if req.full_url == gs.PDB_LIST_URL else buf.getvalue()
+            return io.BytesIO(body)
+        with mock.patch.object(gs.urllib.request, "urlopen", fake_open), \
+             mock.patch.object(gs, "games_running", return_value=[]):
+            self.assertTrue(gs.pdb_refresh(self.cfg, force=True))
+            self.assertEqual(asked[-1], gs.PDB_RAW_URL + "reports_nov1_2026.tar.gz")
+            meta = json.loads((gs.CACHE_DIR / "protondb/meta.json").read_text())
+            self.assertEqual((meta["source"], meta["games"], meta["failed"]), ("reports_nov1_2026.tar.gz", 1200, False))
+            self.assertFalse((gs.CACHE_DIR / "protondb/download.tar.gz").exists())   # thrown away
+            self.assertIsNotNone(gs.pdb_entry("1005")[0])
+            asked.clear()
+            self.assertFalse(gs.pdb_refresh(self.cfg))            # checked less than a week ago
+            gs.pdb_refresh(self.cfg, force=True)
+            self.assertEqual(asked, [gs.PDB_LIST_URL])            # same month: no download
+        self.assertFalse(gs.pdb_refresh({"launch_tips": False}, force=True))
+
+
 if __name__ == "__main__":
     unittest.main()

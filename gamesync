@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import http.cookies
 import http.server
+import io
 import contextlib
 import copy
 import datetime as _dt
@@ -34,6 +35,7 @@ import shutil
 import signal
 import socket
 import struct
+import tarfile
 import subprocess
 import sys
 import tempfile
@@ -46,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -2103,6 +2105,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
             "info_enabled": cfg.get("game_info") is not False,
             "history": play_history([(app, name, c["playtime"])]),
             "extra_saves": extra_saves_view(game, cfg, extra) if app in installed else None,
+            "launch_tips": launch_tips_view(app, cfg, opts) if app in installed else None,
         })
     return report
 
@@ -3341,6 +3344,544 @@ def plural_s(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+# --------------------------------------------------------------------------- launch option tips
+#
+# ProtonDB publishes all its reports once a month (https://github.com/bdefore/protondb-data,
+# Open Database License). The service downloads the newest file (~70 MB) when there is a new
+# one, boils it down to a small index (what launch options players used in reports that say the
+# game works, per GPU brand, last 2 years) and throws the download away. Game details then
+# suggest the options that players with the same kind of GPU use most. Nothing is sent anywhere;
+# turn it off with "launch_tips": false.
+
+PDB_LIST_URL = "https://api.github.com/repos/bdefore/protondb-data/contents/reports"
+PDB_RAW_URL = "https://raw.githubusercontent.com/bdefore/protondb-data/master/reports/"
+PDB_EVERY = 7 * 86400           # look for a new monthly file once a week
+PDB_RETRY = 6 * 3600
+PDB_MAX_DOWNLOAD = 400_000_000
+PDB_WINDOW = 2 * 365 * 86400    # older reports are about old Proton versions
+PDB_RECENT = 365 * 86400        # reports from the last year count double
+PDB_MIN_WORKING = 5             # fewer reports from your GPU brand: use everyone's
+PDB_SHOW = 10                   # at most this many suggestions
+_PDB = {"index": None, "mtime": 0.0, "lock": threading.Lock(), "busy": False}
+PDB_MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+# Only settings for Proton, its graphics layers, drivers and overlays are suggested.
+# Never paths, loaders, logs or anything that could run other programs.
+TIP_ENV_OK = re.compile(r"(PROTON|DXVK|VKD3D|WINE|MANGOHUD|RADV|AMD|MESA|mesa|VK|__GL|__NV|NV|ENABLE|DISABLE|SDL"
+                        r"|STAGING|DXIL|LFX|SteamDeck)[A-Za-z0-9_]*|WINEDLLOVERRIDES|PULSE_LATENCY_MSEC|OBS_VKCAPTURE")
+TIP_ENV_BAD = re.compile(r"LOG|DEBUG|TRACE|DUMP|_FILE|_PATH|_DIR|PREFIX|^WINE(ARCH|SERVER|LOADER|DEBUG)$|"
+                         r"^VK_(ICD|LAYER|DRIVER|ADD)|^__GL_SHADER_DISK_CACHE_PATH$|^PROTON_(USE_D9VK|SET_GAME_DRIVE)$")
+TIP_VALUE_OK = re.compile(r"[\w.,:=+@%*!-][\w.,:=+@%*!; -]{0,119}")
+TIP_ARG_OK = re.compile(r"[-+][A-Za-z][\w.:=-]{0,39}")
+TIP_WRAPPERS = {"gamemoderun": "gamemoderun", "mangohud": "MANGOHUD=1"}   # same thing for Proton games
+# old ProtonDB reports used checkboxes instead of text
+PDB_FLAGS = {"enableNvapi": "PROTON_ENABLE_NVAPI=1", "useWineD3d11": "PROTON_USE_WINED3D=1",
+             "disableEsync": "PROTON_NO_ESYNC=1", "disableFsync": "PROTON_NO_FSYNC=1",
+             "largeAddressAware": "PROTON_FORCE_LARGE_ADDRESS_AWARE=1", "disableD3d11": "PROTON_NO_D3D11=1",
+             "disableD3d10": "PROTON_NO_D3D10=1", "enableFsr": "WINE_FULLSCREEN_FSR=1"}
+
+# name (or name=value) -> (what it does in plain words, what it needs)
+TIP_EXPLAIN = {
+    "PROTON_ENABLE_WAYLAND": ("Runs the game as a native Wayland window instead of through XWayland. "
+                              "Often smoother, and needed for HDR.", "wayland"),
+    "PROTON_ENABLE_HDR": ("Turns on HDR. Needs an HDR monitor with HDR on in your desktop, and usually "
+                          "PROTON_ENABLE_WAYLAND=1 too.", "wayland"),
+    "DXVK_HDR": ("Turns on HDR for DirectX 9-11 games. Needs an HDR monitor with HDR on in your desktop.", "wayland"),
+    "PROTON_DLSS_UPGRADE": ("Uses the newest DLSS version instead of the one that came with the game.", "nvidia"),
+    "PROTON_ENABLE_NVAPI=1": ("Lets the game see your NVIDIA card's extras: DLSS, Reflex, sometimes ray tracing.", "nvidia"),
+    "PROTON_ENABLE_NVAPI=0": ("Hides NVIDIA's extras from the game. Helps when a game crashes looking for them.", "nvidia"),
+    "PROTON_HIDE_NVIDIA_GPU": ("Makes the game think you have an AMD card. Fixes games that act up on NVIDIA.", "nvidia"),
+    "PROTON_NO_ESYNC": ("Turns off a speed-up (esync). Can fix games that freeze or crash.", ""),
+    "PROTON_NO_FSYNC": ("Turns off a speed-up (fsync). Can fix games that freeze or crash.", ""),
+    "PROTON_NO_NTSYNC": ("Turns off a speed-up (ntsync). Can fix games that freeze or crash.", ""),
+    "PROTON_USE_NTSYNC": ("Turns on ntsync, a newer way for the game to wait on Windows events. Can be faster.", ""),
+    "PROTON_USE_WINED3D": ("Uses the older OpenGL path instead of Vulkan. Slower; only for games that don't "
+                           "start otherwise.", ""),
+    "PROTON_NO_D3D11": ("Hides DirectX 11 from the game so it uses an older DirectX.", ""),
+    "PROTON_NO_D3D10": ("Hides DirectX 10 from the game.", ""),
+    "PROTON_NO_D3D12": ("Hides DirectX 12 from the game so it uses DirectX 11.", ""),
+    "PROTON_FORCE_LARGE_ADDRESS_AWARE": ("Lets old 32-bit games use more memory. Fixes some out-of-memory crashes.", ""),
+    "PROTON_USE_XALIA": ("Turns Xalia (controller help for menus) on or off.", ""),
+    "PROTON_ENABLE_AMD_AGS": ("Lets the game see your AMD card's extras.", "amd"),
+    "WINE_FULLSCREEN_FSR": ("AMD FSR upscaling when the game runs below your screen's resolution.", ""),
+    "WINE_CPU_TOPOLOGY": ("Tells the game how many CPU cores to see. Fixes games that break with many cores.", ""),
+    "WINEDLLOVERRIDES": ("Makes the game load its own copy of some Windows files. Common for mods "
+                         "and some fixes.", ""),
+    "VKD3D_DISABLE_EXTENSIONS": ("Turns off some graphics features in DirectX 12 games. A workaround for "
+                                 "crashes or glitches with some drivers.", ""),
+    "VKD3D_CONFIG": ("Changes how DirectX 12 games run (VKD3D settings).", ""),
+    "VKD3D_FEATURE_LEVEL": ("Tells DirectX 12 games which feature level your card has.", ""),
+    "DXVK_ASYNC": ("Compiles shaders in the background: less stutter, sometimes small glitches. Only works "
+                   "with Proton builds that support it.", ""),
+    "DXVK_FRAME_RATE": ("Limits the frame rate in DirectX 9-11 games.", ""),
+    "DXVK_ENABLE_NVAPI": ("Lets DirectX 9-11 games see your NVIDIA card's extras.", "nvidia"),
+    "MANGOHUD": ("Shows the MangoHud overlay (FPS, temperatures).", "tool:mangohud"),
+    "gamemoderun": ("Runs the game with GameMode: your PC switches to performance mode while you play.",
+                    "tool:gamemoderun"),
+    "SteamDeck": ("Makes the game think it runs on a Steam Deck (other menus or settings).", ""),
+    "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": ("Keeps NVIDIA's shader cache from being trimmed: fewer stutters "
+                                            "in big games.", "nvidia"),
+    "__GL_SHADER_DISK_CACHE_SIZE": ("Gives NVIDIA's shader cache more room: fewer stutters in big games.", "nvidia"),
+    "RADV_PERFTEST": ("Turns on test features in the AMD driver.", "amd"),
+    "PROTON_FSR4_UPGRADE": ("Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs a recent AMD card.", "amd"),
+    "PROTON_FSR4_RDNA3_UPGRADE": ("Uses AMD FSR 4 upscaling on RX 7000 cards.", "amd"),
+    "PROTON_XESS_UPGRADE": ("Uses the newest Intel XeSS upscaling version.", ""),
+    "PROTON_VKD3D_HEAP": ("Changes how DirectX 12 games use graphics memory. Fixes crashes in some new games.", ""),
+    "PROTON_LOCAL_SHADER_CACHE": ("Keeps a shader cache just for this game: fewer stutters the next time.", ""),
+    "PROTON_HIDE_NVIDIA_GPU=0": ("Makes sure the game sees your NVIDIA card as NVIDIA (needed for DLSS in some games).", "nvidia"),
+    "PROTON_EAC_RUNTIME": ("Uses Proton's Easy Anti-Cheat support.", ""),
+    "PROTON_PREFER_SDL": ("Uses SDL for controllers instead of Steam Input's default path. Fixes some controller problems.", ""),
+    "ENABLE_HDR_WSI": ("Turns on an HDR helper layer for Vulkan. Only works if that layer (vk-hdr-layer) is installed.", ""),
+    "ENABLE_LAYER_MESA_ANTI_LAG": ("AMD Anti-Lag: less input delay.", "amd"),
+    "__GLX_VENDOR_LIBRARY_NAME": ("Picks the NVIDIA card on laptops that also have a built-in GPU.", "nvidia"),
+    "__NV_PRIME_RENDER_OFFLOAD": ("Runs the game on the NVIDIA card on laptops that also have a built-in GPU.", "nvidia"),
+    "SDL_VIDEODRIVER": ("Picks how the game opens its window (x11 or wayland).", ""),
+    "-dx11": ("Starts the game in DirectX 11 mode.", ""),
+    "-dx12": ("Starts the game in DirectX 12 mode.", ""),
+    "-d3d11": ("Starts the game in DirectX 11 mode.", ""),
+    "-d3d12": ("Starts the game in DirectX 12 mode.", ""),
+    "-vulkan": ("Starts the game with its Vulkan renderer.", ""),
+    "-novid": ("Skips the intro videos.", ""),
+    "-skipintro": ("Skips the intro videos.", ""),
+    "-nojoy": ("Turns off the game's own controller support.", ""),
+    "-useallavailablecores": ("Lets the game use all CPU cores (older Unreal Engine games).", ""),
+    "-USEALLAVAILABLECORES": ("Lets the game use all CPU cores (older Unreal Engine games).", ""),
+    "-fullscreen": ("Starts the game in full screen.", ""),
+    "-windowed": ("Starts the game in a window.", ""),
+    "-high": ("Asks for high CPU priority (does little on Linux).", ""),
+    "--launcher-skip": ("Skips the game's launcher window.", ""),
+    "-skipStartScreen": ("Skips the start screen.", ""),
+}
+TIP_PREFIX_EXPLAIN = (("PROTON_", "A Proton setting."), ("DXVK_", "A setting for DirectX 9-11 games (DXVK)."),
+                      ("VKD3D_", "A setting for DirectX 12 games (VKD3D)."), ("WINE", "A Wine setting."),
+                      ("RADV_", "An AMD driver setting."), ("__GL_", "An NVIDIA driver setting."),
+                      ("__NV_", "An NVIDIA driver setting."), ("MANGOHUD", "A MangoHud overlay setting."))
+GPU_LABEL = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "deck": "Steam Deck", "all": "any GPU"}
+
+
+def report_gpu_kind(gpu: str) -> str:
+    g = (gpu or "").lower()
+    if "vangogh" in g or "custom gpu 0405" in g or "custom gpu 0932" in g or "sephiroth" in g:
+        return "deck"
+    if re.search(r"nvidia|geforce|quadro|\brtx\b|\bgtx\b", g):
+        return "nvidia"
+    if re.search(r"\bamd\b|radeon|\bati\b|radv", g):
+        return "amd"
+    if re.search(r"intel|\buhd\b|iris|\barc\b", g):
+        return "intel"
+    return ""
+
+
+def tip_env_ok(name: str, value: str) -> bool:
+    return bool(TIP_ENV_OK.fullmatch(name) and not TIP_ENV_BAD.search(name)
+                and TIP_VALUE_OK.fullmatch(value) and "/" not in value)
+
+
+def tip_tokens(text: str) -> list[str]:
+    """The parts of a player's launch options gamesync may suggest: NAME=value settings,
+    gamemoderun/mangohud, and game options after %command%. Everything else is dropped."""
+    try:
+        words = shlex.split(text or "")
+    except ValueError:
+        return []
+    out, after, skip = [], False, False
+    i = 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w == "%command%":
+            after, skip = True, False
+            continue
+        if not after:
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", w, re.S)
+            if m:
+                value = m.group(2).strip().rstrip(";").strip()   # "1;" is a typo for "1"
+                if tip_env_ok(m.group(1), value):
+                    out.append(f"{m.group(1)}={value}")
+                continue
+            if skip:                 # the rest of an unknown command, up to %command%
+                continue
+            base = w.rsplit("/", 1)[-1]
+            if base in TIP_WRAPPERS:
+                out.append(TIP_WRAPPERS[base])
+            elif base != "env":
+                skip = True          # gamescope, prime-run, taskset…: not suggested
+            continue
+        if TIP_ARG_OK.fullmatch(w):
+            nxt = words[i] if i < len(words) else ""
+            if nxt and not nxt.startswith(("-", "+")) and re.fullmatch(r"[\w.:]{1,20}", nxt):
+                out.append(f"{w} {nxt}")   # an option with its value, like "-screen-fullscreen 1"
+                i += 1
+            else:
+                out.append(w)
+        else:
+            break   # a path, ";", another program…: nothing after it is a game option
+    return list(dict.fromkeys(out))
+
+
+def report_tokens(resp: dict) -> list[str]:
+    toks = tip_tokens(str(resp.get("launchOptions") or ""))
+    flags = resp.get("launchFlagsUsed")
+    if isinstance(flags, dict):
+        toks += [PDB_FLAGS[k] for k, v in flags.items() if v is True and k in PDB_FLAGS]
+    return list(dict.fromkeys(toks))
+
+
+def iter_json_array(stream, chunk: int = 1 << 20):
+    """Objects of a big top-level JSON array, one at a time (the file is ~500 MB)."""
+    dec = json.JSONDecoder()
+    buf, pos, started = "", 0, False
+    while True:
+        data = stream.read(chunk)
+        buf = buf[pos:] + (data or "")
+        pos = 0
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if not started and pos < len(buf):
+                if buf[pos] != "[":
+                    raise ValueError("not a JSON array")
+                started, pos = True, pos + 1
+                continue
+            if pos < len(buf) and buf[pos] == "]":
+                return
+            try:
+                obj, end = dec.raw_decode(buf, pos)
+            except ValueError:
+                if not data:
+                    raise ValueError("the file ends in the middle") from None
+                break                # need more text
+            yield obj
+            pos = end
+        if not data:
+            return
+
+
+def pdb_index(reports, stop=None) -> dict:
+    """{"ref": newest report time, "apps": {app: {"n": {gpu: [reports, working, working with options]},
+    "t": {gpu: {token: [recent, older, newest time]}}, "ac": [anti-cheat yes, answered]}}}.
+    gpu is nvidia/amd/intel/deck plus "all"; only reports from the last PDB_WINDOW count."""
+    reports = list(reports) if isinstance(reports, (list, tuple)) else reports
+    rows, ref = [], 0
+    for i, r in enumerate(reports):
+        if stop and i % 5000 == 0 and stop():
+            raise InterruptedError
+        try:
+            app = str(r["app"]["steam"]["appId"])
+            ts = int(r.get("timestamp") or 0)
+            resp = r.get("responses") or {}
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not app.isdigit():
+            continue
+        ref = max(ref, ts)
+        ok = resp.get("verdict") == "yes"
+        rows.append((app, ts, report_gpu_kind((r.get("systemInfo") or {}).get("gpu", "")), ok,
+                     report_tokens(resp) if ok else [], resp.get("isImpactedByAntiCheat")))
+    apps: dict = {}
+    for app, ts, kind, ok, toks, ac in rows:
+        if ts < ref - PDB_WINDOW:
+            continue
+        a = apps.setdefault(app, {"n": {}, "t": {}, "ac": [0, 0]})
+        if ac in ("yes", "no"):
+            a["ac"][1] += 1
+            a["ac"][0] += ac == "yes"
+        for g in ([kind, "all"] if kind else ["all"]):
+            n = a["n"].setdefault(g, [0, 0, 0])
+            n[0] += 1
+            n[1] += ok
+            n[2] += bool(toks)
+            for t in toks:
+                c = a["t"].setdefault(g, {}).setdefault(t, [0, 0, 0])
+                c[0 if ts >= ref - PDB_RECENT else 1] += 1
+                c[2] = max(c[2], ts)
+    for a in apps.values():   # tokens only one player ever used are noise
+        for g in list(a["t"]):
+            a["t"][g] = {t: c for t, c in a["t"][g].items() if c[0] + c[1] >= 2}
+            if not a["t"][g]:
+                del a["t"][g]
+    return {"ref": ref, "apps": apps}
+
+
+def _pdb_dir() -> Path:
+    return CACHE_DIR / "protondb"
+
+
+def pdb_latest(files: list[dict]) -> dict | None:
+    """The newest reports_<mon><day>_<year>.tar.gz in the repo listing."""
+    best, best_key = None, None
+    for f in files:
+        m = re.fullmatch(r"reports_([a-z]{3})(\d{1,2})_(\d{4})\.tar\.gz", str(f.get("name", "")))
+        if m and m.group(1) in PDB_MONTHS:
+            key = (int(m.group(3)), PDB_MONTHS[m.group(1)], int(m.group(2)))
+            if best_key is None or key > best_key:
+                best, best_key = f, key
+    return best
+
+
+def pdb_refresh(cfg: dict, force: bool = False) -> bool:
+    """Look for a new ProtonDB monthly file once a week; build the index when there is one.
+    Runs at low priority and gives up (tries again later) if a game starts meanwhile."""
+    if cfg.get("launch_tips") is False:
+        return False
+    d = _pdb_dir()
+    try:
+        meta = json.loads((d / "meta.json").read_text())
+    except (OSError, ValueError):
+        meta = {}
+    wait = PDB_RETRY if meta.get("failed") else PDB_EVERY
+    if not force and (now() - int(meta.get("checked", 0)) < wait or games_running()):
+        return False
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)   # this thread only
+    except (AttributeError, OSError):
+        pass
+    headers = {"User-Agent": f"gamesync/{VERSION}", "Accept": "application/vnd.github+json"}
+    tmp = d / "download.tar.gz"
+    try:
+        req = urllib.request.Request(PDB_LIST_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            latest = pdb_latest(json.loads(r.read(2_000_000)))
+        if not latest:
+            raise ValueError("no report files listed")
+        if latest["name"] == meta.get("source") and (d / "index.json").exists():
+            meta = {**meta, "checked": now(), "failed": False}
+        else:
+            d.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(PDB_RAW_URL + urllib.parse.quote(latest["name"]),
+                                         headers={"User-Agent": f"gamesync/{VERSION}"})
+            got = 0
+            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as out:
+                while chunk := r.read(1 << 20):
+                    got += len(chunk)
+                    if got > PDB_MAX_DOWNLOAD:
+                        raise ValueError("the file is much bigger than expected")
+                    out.write(chunk)
+                    if games_running():
+                        raise InterruptedError
+            with tarfile.open(tmp, "r:gz") as tar:
+                member = next((m for m in tar if m.isfile() and m.name.endswith(".json")), None)
+                if member is None:
+                    raise ValueError("no reports inside the file")
+                with io.TextIOWrapper(tar.extractfile(member), encoding="utf-8") as text:
+                    index = pdb_index(iter_json_array(text), stop=lambda: bool(games_running()))
+            if len(index["apps"]) < 1000:
+                raise ValueError(f"only {len(index['apps'])} games in the reports")
+            write_atomic(d / "index.json", json.dumps(index, separators=(",", ":")).encode())
+            meta = {"checked": now(), "source": latest["name"], "games": len(index["apps"]), "failed": False}
+            log(f"launch tips: ProtonDB reports updated ({latest['name']}, {len(index['apps'])} games)", echo=False)
+    except InterruptedError:
+        meta = {**meta, "checked": now() - wait + 1800, "failed": False}   # a game started: again in 30 min
+        log("launch tips: a game started, ProtonDB update postponed", echo=False)
+    except (urllib.error.URLError, OSError, ValueError, KeyError, EOFError) as exc:
+        meta = {**meta, "checked": now(), "failed": True}
+        log(f"launch tips: couldn't update the ProtonDB reports: {exc}", echo=False)
+    finally:
+        tmp.unlink(missing_ok=True)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        write_atomic(d / "meta.json", json.dumps(meta).encode())
+    except OSError:
+        pass
+    return True
+
+
+def pdb_refresh_soon(cfg: dict) -> None:
+    with _PDB["lock"]:
+        if _PDB["busy"]:
+            return
+        _PDB["busy"] = True
+
+    def work():
+        try:
+            pdb_refresh(cfg)
+        finally:
+            _PDB["busy"] = False
+    threading.Thread(target=work, daemon=True, name="protondb").start()
+
+
+def pdb_entry(app: str) -> tuple[dict | None, int]:
+    f = _pdb_dir() / "index.json"
+    with _PDB["lock"]:
+        try:
+            mtime = f.stat().st_mtime
+        except OSError:
+            return None, 0
+        if _PDB["index"] is None or mtime != _PDB["mtime"]:
+            try:
+                _PDB["index"], _PDB["mtime"] = json.loads(f.read_text()), mtime
+            except (OSError, ValueError):
+                return None, 0
+        idx = _PDB["index"]
+        return idx.get("apps", {}).get(str(app)), int(idx.get("ref", 0))
+
+
+_HW: dict = {}
+
+
+def this_hardware() -> dict:
+    """{"gpu": nvidia/amd/intel/deck/"", "wayland": bool, "tools": {name: bool}} of this PC."""
+    if not _HW:
+        vendors = set()
+        for v in Path("/sys/class/drm").glob("card*/device/vendor"):
+            vendors.add({"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}.get(_read(str(v)), ""))
+        gpu = ("deck" if device_kind() == "Steam Deck" else
+               next((g for g in ("nvidia", "amd", "intel") if g in vendors), ""))   # a dedicated card wins
+        _HW.update(gpu=gpu, tools={t: bool(shutil.which(t)) for t in ("mangohud", "gamemoderun")})
+    env = desktop_env()
+    return {**_HW, "wayland": env.get("XDG_SESSION_TYPE") == "wayland" or bool(env.get("WAYLAND_DISPLAY"))}
+
+
+def tip_info(token: str) -> tuple[str, str, str]:
+    """(group, explanation, requirement) of a suggested token."""
+    name = token.split("=", 1)[0] if "=" in token else token
+    text, need = TIP_EXPLAIN.get(token) or TIP_EXPLAIN.get(name) or ("", "")
+    if not text:
+        if token.startswith(("-", "+")):
+            text = "An option for the game itself."
+        else:
+            text = next((t for p, t in TIP_PREFIX_EXPLAIN if name.startswith(p)), "A setting players used.")
+    if not need and name.startswith(("__GL_", "__NV_", "DXVK_NVAPI")):
+        need = "nvidia"
+    elif not need and name.startswith(("RADV_", "AMD_")):
+        need = "amd"
+    return name, text, need
+
+
+def opts_has(opts: str, token: str) -> bool:
+    """Is token (NAME=value, wrapper or game option) already in these Launch Options?"""
+    try:
+        words = shlex.split(opts or "")
+    except ValueError:
+        words = (opts or "").split()
+    if "=" in token and not token.startswith(("-", "+")):
+        return token in words
+    parts = token.split()
+    return any(words[i:i + len(parts)] == parts for i in range(len(words)))
+
+
+def opts_sets(opts: str, name: str) -> bool:
+    try:
+        words = shlex.split(opts or "")
+    except ValueError:
+        words = (opts or "").split()
+    return any(w.startswith(name + "=") for w in words)
+
+
+def launch_tips_view(app: str, cfg: dict, opts: str) -> dict:
+    """For a game's details: launch options that players with this kind of GPU used."""
+    on = cfg.get("launch_tips") is not False
+    base = {"enabled": on, "ready": False, "busy": _PDB["busy"], "current": opts}
+    if not on:
+        return base
+    entry, ref = pdb_entry(app)
+    if entry is None and not (_pdb_dir() / "index.json").exists():
+        try:
+            failed = json.loads((_pdb_dir() / "meta.json").read_text()).get("failed")
+        except (OSError, ValueError):
+            failed = False
+        if failed and not _PDB["busy"]:
+            return {**base, "failed": True}
+        pdb_refresh_soon(cfg)
+        return {**base, "busy": True}
+    hw = this_hardware()
+    entry = entry or {"n": {}, "t": {}, "ac": [0, 0]}
+    gpu = hw["gpu"] if (entry["n"].get(hw["gpu"]) or [0, 0])[1] >= PDB_MIN_WORKING else "all"
+    n = entry["n"].get(gpu) or [0, 0, 0]
+    working = n[1]
+    cands = []
+    for tok, (recent, older, newest) in (entry["t"].get(gpu) or {}).items():
+        name, text, need = tip_info(tok)
+        score = recent + older / 2
+        if score < max(2, 0.02 * working):
+            continue
+        why = ""
+        if need in ("nvidia", "amd") and hw["gpu"] != need and not (need == "amd" and hw["gpu"] == "deck"):
+            continue                       # for a GPU this PC doesn't have
+        if need == "wayland" and not hw["wayland"]:
+            why = "Needs a Wayland desktop"
+        elif need.startswith("tool:") and not hw["tools"].get(need[5:]):
+            why = f"{need[5:]} isn't installed"
+        cands.append({"token": tok, "group": name, "count": recent + older, "score": score, "newest": newest,
+                      "explain": text, "in_use": opts_has(opts, tok), "ok": not why, "why": why})
+    cands.sort(key=lambda c: (-c["score"], c["token"]))
+    groups: dict = {}
+    for c in cands:
+        groups.setdefault(c["group"], []).append(c)
+    shown = list(groups.values())[:PDB_SHOW]
+    for g in shown:   # same setting, other value: the option in use (if any) wins, others are alternatives
+        sets = opts_sets(opts, g[0]["group"]) if "=" in g[0]["token"] else False
+        for c in g:
+            c["other_value_in_use"] = sets and not c["in_use"]
+    ac_yes, ac_answered = entry.get("ac") or [0, 0]
+    return {**base, "ready": True, "gpu": gpu, "gpu_label": GPU_LABEL.get(gpu, gpu),
+            "my_gpu": GPU_LABEL.get(hw["gpu"], ""), "reports": n[0], "working": working,
+            "with_options": n[2], "groups": shown,
+            "anticheat": ac_yes >= 2 and ac_yes * 4 >= ac_answered, "as_of": ref}
+
+
+def add_launch_tips(opts: str, tokens: list[str]) -> str:
+    """Launch Options with these tokens added: settings at the start (a setting already there gets
+    the new value), gamemoderun/mangohud right before the game, game options at the end."""
+    cur = (opts or "").strip()
+    if cur and "%command%" not in cur:
+        cur = "%command% " + cur          # Steam passes plain options to the game
+    cur = cur or "%command%"
+    head, tail = cur.split("%command%", 1)
+    for tok in tokens:
+        if opts_has(head + " %command% " + tail, tok):
+            continue
+        if "=" in tok and not tok.startswith(("-", "+")):
+            name, value = tok.split("=", 1)
+            new = f"{name}={shlex.quote(value)}"
+            pat = re.compile(rf"(?:(?<=\s)|^){re.escape(name)}=(?:'[^']*'|\"[^\"]*\"|\S)*")
+            head = pat.sub(lambda _: new, head, count=1) if pat.search(head) else f"{new} {head}"
+        elif tok in TIP_WRAPPERS.values():
+            head = f"{head.rstrip()} {tok} "
+        else:
+            tail = f"{tail.rstrip()} {tok}"
+    out = re.sub(r"\s+", " ", f"{head.strip()} %command% {tail.strip()}").strip()
+    return "" if out == "%command%" else out
+
+
+def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: bool, preview: bool) -> dict:
+    """Add suggested options to a game's Launch Options (only ones gamesync suggested)."""
+    if not str(app).isdigit():
+        raise GameSyncError("Unknown game")
+    app = str(app)
+    game = Game(app, cfg)
+    opts = launch_options(game.localconfig).get(app, "")
+    view = launch_tips_view(app, cfg, opts)
+    allowed = {c["token"] for g in view.get("groups", []) for c in g if c["ok"]}
+    tokens = [str(t) for t in dict.fromkeys(tokens or [])]
+    bad = [t for t in tokens if t not in allowed]
+    if bad:
+        raise GameSyncError("Not a suggested option: " + ", ".join(bad[:3]))
+    if len({t.split("=", 1)[0] for t in tokens if "=" in t}) != len([t for t in tokens if "=" in t]):
+        raise GameSyncError("Pick one value per setting")
+    new = add_launch_tips(opts, tokens)
+    if preview or not tokens:
+        return {"options": new, "changed": new != opts}
+    if app in games_running():
+        raise GameSyncError(f"{game.name} is running on this PC. Close it first.")
+    lock = app_lock(app)
+    if not lock.acquire(blocking=False):
+        raise GameSyncError("Already busy with this game, try again in a moment")
+    try:
+        def work():
+            with steam_closed(restart_steam, f"change the Launch Options of {game.name}"):
+                cur = launch_options(game.localconfig).get(app, "")   # again, Steam is closed now
+                value = add_launch_tips(cur, tokens)
+                set_launch_options(game, value)
+                log(f"{game.name}: Launch Options set to: {value or '(empty)'}")
+        lines = captured(work)
+    finally:
+        lock.release()
+    msg = "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln for ln in lines)
+    return {"options": new, "changed": True, "message": msg}
+
+
 # --------------------------------------------------------------------------- updates
 #
 # The service checks once a day if a newer gamesync is on GitHub (one small request; turn
@@ -3666,6 +4207,16 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 remote = use_cloud(str(body.get("remote", "")), cfg)
                 cache.drop()
                 return self._json(200, {"ok": True, "message": f"Using {remote}"})
+            m = re.fullmatch(r"/api/games/(\d+)/launch-options", path)
+            if m:   # add suggested launch options (or just preview the result)
+                preview = bool(body.get("preview"))
+                try:
+                    res = apply_launch_tips(m.group(1), list(body.get("tokens") or []), cfg,
+                                            bool(body.get("restart_steam")), preview)
+                finally:
+                    if not preview:
+                        cache.drop()
+                return self._json(200, {"ok": True, **res})
             m = re.fullmatch(r"/api/games/(\d+)/remove", path)
             if m:
                 try:
@@ -3701,6 +4252,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     manifest_refresh_soon(cfg)
                 cache.drop()
                 return self._json(200, {"ok": True, "message": "Save finder turned " + ("on" if on else "off")})
+            if path == "/api/settings/launch-tips":   # ProtonDB's launch option reports
+                on = bool(body.get("on"))
+                save_config({"launch_tips": on})
+                cfg["launch_tips"] = on
+                if on:
+                    pdb_refresh_soon(cfg)
+                cache.drop()
+                return self._json(200, {"ok": True, "message": "Launch option tips turned " + ("on" if on else "off")})
             if path == "/api/update":
                 return self._json(200, {"ok": True, "message": start_update(self.server.token)})
             if path == "/api/settings/update-check":
@@ -4206,6 +4765,10 @@ def cmd_serve(args, cfg) -> int:
                 manifest_refresh(cfg)   # Ludusavi's list of save folders, once a week
             except Exception as exc:
                 log(f"save finder: {type(exc).__name__}: {exc}", echo=False)
+            try:
+                pdb_refresh(cfg)   # ProtonDB's monthly reports, looked for once a week
+            except Exception as exc:
+                log(f"launch tips: {type(exc).__name__}: {exc}", echo=False)
             time.sleep(3600)
     threading.Thread(target=update_checker, daemon=True).start()
 

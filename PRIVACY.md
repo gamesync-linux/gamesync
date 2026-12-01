@@ -34,6 +34,15 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   nothing about you or your games is sent, and GitHub sees your IP address. Folders it finds
   are synced only after you choose them. Turn it off with **Turn off** under the list in a
   game's details, or `"save_finder": false` in `~/.config/gamesync/config.json`.
+- **Launch option tips** (optional, on by default): once a week the background service looks
+  at the list of [ProtonDB's monthly report files](https://github.com/bdefore/protondb-data)
+  on GitHub (`api.github.com`), and when there is a new one it downloads it
+  (`raw.githubusercontent.com`, about 70 MB). It is the same file for everyone; nothing about
+  you or your games is sent, and GitHub sees your IP address. To pick tips that fit your PC,
+  gamesync reads your GPU brand, whether your desktop uses Wayland, and whether MangoHud and
+  GameMode are installed, on your computer only. Nothing is downloaded while a game is
+  running. Turn it off with **Turn off** in a game's Launch options tab, or
+  `"launch_tips": false` in `~/.config/gamesync/config.json`.
 - **Update check** (optional, on by default): once a day the background service downloads the
   first few kilobytes of gamesync from GitHub (`raw.githubusercontent.com`) to see if there is
   a newer version. Nothing about you or your games is sent; GitHub sees your IP address.
