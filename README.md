@@ -71,9 +71,17 @@ The dashboard tells you when a new version is out (it checks GitHub once a day) 
 Open the dashboard, click the game, and use **Restore** on a backup. Your current saves are
 backed up first, so you can always go back.
 
+**How do I stop syncing one game?**
+Open the game in the dashboard and press **Remove from gamesync**. It takes `gamesync run`
+out of the game's Launch Options (Steam closes and opens again if it's open) and the game
+leaves the list on this PC. Your saves on this PC stay. The cloud copy is kept for your other
+PCs, unless you tick **Also delete its cloud copy**. To sync it again, press **Set up** under
+"Other installed games".
+
 **How do I uninstall?**
 In Steam, remove `gamesync run` from each game's **Launch Options** first (right-click the
-game → Properties). Without this, those games won't start. Then run:
+game → Properties, or **Remove from gamesync** in the dashboard). Without this, those games
+won't start. Then run:
 
 ```bash
 systemctl --user disable --now gamesync
@@ -173,6 +181,8 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   to your own time. See [Game info](#game-info) below.
 - **Other installed games**: one click on **Set up** adds `gamesync run %command%` to the
   game's Launch Options (Steam must be closed) and uploads its saves.
+- **Remove from gamesync** (in a game's details): takes the game out of its Launch Options
+  and the list on this PC; you choose whether its cloud copy is kept or deleted.
 - **System**: cloud connection, Steam folder, and warnings with one-click fixes, for example
   when CloudRedirect's copy of your achievements is missing some.
 
@@ -320,6 +330,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `lang` | (optional) `"en"` or `"pt"` (Brazilian Portuguese) for the dashboard and the panel inside Steam; `"auto"` (default) follows your browser and Steam |
 | `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
+| `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |
 | `setup_done` | `false` shows the welcome page again |
 
 Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`

@@ -432,6 +432,21 @@
     "was not locked": "não estava travado",
     "removed lock from {h}": "trava de {h} removida",
     "Launch Options set to: {o}": "opções de inicialização definidas como: {o}",
+    "Launch Options set to: (empty)": "opções de inicialização definidas como: (vazio)",
+    "closing Steam to remove {g} from gamesync": "fechando o Steam para remover {g} do gamesync",
+    "deleted its saves, achievements and playtime from the cloud": "saves, conquistas e tempo de jogo apagados da nuvem",
+    "removed from gamesync on this PC": "removido do gamesync neste PC",
+    "{g} is running on this PC. Close it first.": "{g} está aberto neste PC. Feche primeiro.",
+    "Remove from gamesync": "Remover do gamesync",
+    "Remove {g} from gamesync?": "Remover {g} do gamesync?",
+    "gamesync stops syncing it on this PC: it leaves the Launch Options and this list. The saves on this PC stay as they are.":
+      "O gamesync para de sincronizar o jogo neste PC: ele sai das opções de inicialização e desta lista. Os saves neste PC continuam como estão.",
+    "The copy in the cloud is kept, so your other PCs still have it and you can set the game up again later.":
+      "A cópia na nuvem fica guardada, então seus outros PCs continuam com ela e você pode configurar o jogo de novo depois.",
+    "Also delete its cloud copy (saves, achievements, playtime and backups) for all your PCs. This can't be undone.":
+      "Apagar também a cópia na nuvem (saves, conquistas, tempo de jogo e backups) para todos os seus PCs. Não dá para desfazer.",
+    "Steam closes and opens again to change the Launch Options.": "O Steam fecha e abre de novo para mudar as opções de inicialização.",
+    "Remove": "Remover",
     "restored the saves from {t}": "saves de {t} restaurados",
     "skipped {p} (not a safe place on this PC)": "{p} ignorada (não é um lugar seguro neste PC)",
     "couldn't download {p}: {e}": "não deu para baixar {p}: {e}",

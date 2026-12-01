@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import http.cookies
 import http.server
+import contextlib
 import copy
 import datetime as _dt
 import json
@@ -45,7 +46,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1504,6 +1505,7 @@ def cmd_run(args, cfg) -> int:
         return subprocess.call(argv)
 
     game = Game(app, cfg)
+    set_removed(app, False, cfg)   # started through gamesync again: it's wanted back
     synced = False
     meta, cld_stats, cld_play, base_play, extra = {}, None, {}, 0, []
     bg = ThreadPoolExecutor(max_workers=1)   # cloud backup while the game runs
@@ -1587,8 +1589,19 @@ def cmd_run(args, cfg) -> int:
 
 
 def tracked_apps(cfg: dict) -> list[str]:
+    """Games with a folder in the cloud, minus the ones removed from gamesync on this PC."""
     remote = Remote(cfg["remote"])
-    return [d for d in remote.list_dirs() if d.isdigit()]
+    removed = set(cfg.get("removed") or [])
+    return [d for d in remote.list_dirs() if d.isdigit() and d not in removed]
+
+
+def set_removed(app: str, on: bool, cfg: dict) -> None:
+    """Remember (per PC, in the config) that a game was taken out of gamesync."""
+    now_removed = set(cfg.get("removed") or [])
+    new = (now_removed | {app}) if on else (now_removed - {app})
+    if new != now_removed:
+        save_config({"removed": sorted(new)})
+        cfg["removed"] = sorted(new)
 
 
 def cmd_steam(args, cfg) -> int:
@@ -1798,6 +1811,16 @@ def with_gamesync(opts: str) -> str:
     if "%command%" in opts:
         return opts.replace("%command%", run, 1)
     return (run + " " + opts).strip()
+
+
+_GAMESYNC_RUN = re.compile(r"""(?:'[^']*gamesync'|"[^"]*gamesync"|[^\s'"]*gamesync)\s+run\s+""")
+
+
+def without_gamesync(opts: str) -> str:
+    """Launch Options with `gamesync run` taken out, keeping everything else.
+    Only `%command%` left means Steam's default, so it becomes empty."""
+    new = re.sub(r"\s{2,}", " ", _GAMESYNC_RUN.sub("", opts or "")).strip()
+    return "" if new == "%command%" else new
 
 
 def set_launch_options(game: "Game", value: str) -> None:
@@ -2264,6 +2287,7 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
             log(f"{game.name}: removed lock from {lk.get('host')}")
 
         def setup():
+            set_removed(app, False, cfg)
             if steam_running():
                 raise GameSyncError("Close Steam first: Steam rewrites Launch Options when it exits")
             opts = launch_options(game.localconfig).get(app, "")
@@ -2509,11 +2533,80 @@ def wait_steam(running: bool, seconds: int) -> bool:
     return steam_running() == running
 
 
+DESKTOP_VARS = ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+                "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK",
+                "BROWSER", "MOZ_ENABLE_WAYLAND")
+
+
+def desktop_env() -> dict:
+    """Our environment plus the desktop's display settings. The service can start at login
+    before the desktop shares them (WAYLAND_DISPLAY etc.) with systemd; without them xdg-open
+    can't open a window and fails silently. So read systemd's current copy every time."""
+    env = dict(os.environ)
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return env
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in DESKTOP_VARS and value:
+            env[key] = value
+    return env
+
+
+def own_scope(argv: list[str]) -> list[str]:
+    """Run argv in its own systemd scope, like the desktop's app launcher does. Whatever it starts
+    (Steam, a browser) must not end up inside gamesync.service: systemd stops everything in a
+    service's group when the service stops, so an update or restart of gamesync would kill
+    Steam and the game being played."""
+    if not os.environ.get("INVOCATION_ID") or not shutil.which("systemd-run"):
+        return argv   # not running as a systemd service: the program isn't ours to kill
+    unit = f"app-gamesync-open-{os.getpid()}-{time.monotonic_ns()}.scope"
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+
+
+def xdg_open(target: str, what: str) -> None:
+    """Open a link with the desktop (browser, steam://). Failures are logged, not hidden."""
+    proc = subprocess.Popen(own_scope(["xdg-open", target]), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=desktop_env(),
+                            start_new_session=True)
+
+    def watch():
+        try:
+            _, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            return   # still running: some openers stay open, that's fine
+        if proc.returncode:
+            tail = (err or b"").decode(errors="replace").strip().splitlines()[-1:] or ["no details"]
+            log(f"couldn't open {what} (xdg-open exit {proc.returncode}): {tail[0]}")
+    threading.Thread(target=watch, daemon=True, name="xdg-open").start()
+
+
 def open_steam_link(link: str) -> None:
     if not shutil.which("xdg-open"):
         raise GameSyncError("Can't control Steam here (xdg-open missing). Close Steam yourself.")
-    subprocess.Popen(["xdg-open", link], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    xdg_open(link, link)
+
+
+@contextlib.contextmanager
+def steam_closed(restart: bool, why: str):
+    """Steam rewrites Launch Options when it exits, so they can only be changed while it is
+    closed. Closes Steam (if asked) and opens it again afterwards. Yields whether it was open."""
+    was_running = steam_running()
+    if was_running:
+        if not restart:
+            raise GameSyncError("Close Steam first: Steam rewrites Launch Options when it exits")
+        log(f"closing Steam to {why}")
+        open_steam_link("steam://exit")
+        if not wait_steam(False, 90):
+            raise GameSyncError("Steam didn't close. Close it yourself and try again.")
+        time.sleep(2)   # let Steam finish writing its files
+    try:
+        yield was_running
+    finally:
+        if was_running:
+            open_steam_link("steam://open/games")
 
 
 def setup_games(apps: list[str], cfg: dict, restart_steam: bool) -> str:
@@ -2523,17 +2616,8 @@ def setup_games(apps: list[str], cfg: dict, restart_steam: bool) -> str:
         raise GameSyncError("Pick at least one game")
     if not cfg.get("remote"):
         raise GameSyncError(NO_CLOUD)
-    was_running = steam_running()
-    if was_running:
-        if not restart_steam:
-            raise GameSyncError("Close Steam first: Steam rewrites Launch Options when it exits")
-        log("closing Steam to set up games")
-        open_steam_link("steam://exit")
-        if not wait_steam(False, 90):
-            raise GameSyncError("Steam didn't close. Close it yourself and try again.")
-        time.sleep(2)   # let Steam finish writing its files
     done, failed = [], []
-    try:
+    with steam_closed(restart_steam, "set up games") as was_running:
         for app in apps:
             try:
                 do_action(app, "setup", {}, cfg)
@@ -2544,9 +2628,6 @@ def setup_games(apps: list[str], cfg: dict, restart_steam: bool) -> str:
                 done.append(game.name)
             except GameSyncError as exc:
                 failed.append(f"{app}: {exc}")
-    finally:
-        if was_running:
-            open_steam_link("steam://open/games")
     save_config({"setup_done": True})
     cfg["setup_done"] = True
     msg = f"Set up {len(done)} game{'s' * (len(done) != 1)}" + (f": {', '.join(done)}" if done else "")
@@ -2555,6 +2636,45 @@ def setup_games(apps: list[str], cfg: dict, restart_steam: bool) -> str:
     if was_running:
         msg += "\nSteam is opening again"
     return msg
+
+
+def remove_game(app: str, cfg: dict, restart_steam: bool, delete_cloud: bool) -> str:
+    """Take a game out of gamesync on this PC: `gamesync run` leaves its Launch Options and
+    it leaves the list. Saves on this PC stay. The cloud copy stays too (other PCs keep
+    syncing it), unless delete_cloud: then it is deleted for every PC."""
+    if not str(app).isdigit():
+        raise GameSyncError("Unknown game")
+    app = str(app)
+    lock = app_lock(app)
+    if not lock.acquire(blocking=False):
+        raise GameSyncError("Already busy with this game, try again in a moment")
+    try:
+        game = Game(app, cfg)
+        if app in games_running():
+            raise GameSyncError(f"{game.name} is running on this PC. Close it first.")
+        if delete_cloud:
+            lk = read_lock(game)
+            if lk:
+                raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
+
+        def work():
+            if uses_gamesync(launch_options(game.localconfig).get(app, "")):
+                with steam_closed(restart_steam, f"remove {game.name} from gamesync"):
+                    opts = launch_options(game.localconfig).get(app, "")   # read again, Steam is closed now
+                    new = without_gamesync(opts)
+                    set_launch_options(game, new)
+                    log(f"{game.name}: Launch Options set to: {new or '(empty)'}")
+            if delete_cloud:
+                game.remote.purge(*game.r())
+                log(f"{game.name}: deleted its saves, achievements and playtime from the cloud")
+            set_removed(app, True, cfg)
+            game.state_file.unlink(missing_ok=True)
+            log(f"{game.name}: removed from gamesync on this PC")
+
+        return "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln
+                         for ln in captured(work))
+    finally:
+        lock.release()
 
 
 def cached_icon(app: str, name: str) -> Path | None:
@@ -3546,6 +3666,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 remote = use_cloud(str(body.get("remote", "")), cfg)
                 cache.drop()
                 return self._json(200, {"ok": True, "message": f"Using {remote}"})
+            m = re.fullmatch(r"/api/games/(\d+)/remove", path)
+            if m:
+                try:
+                    msg = remove_game(m.group(1), cfg, bool(body.get("restart_steam")),
+                                      bool(body.get("delete_cloud")))
+                finally:
+                    cache.drop()
+                return self._json(200, {"ok": True, "message": msg})
             if path == "/api/setup-games":
                 try:
                     msg = setup_games(list(body.get("apps") or []), cfg, bool(body.get("restart_steam")))
@@ -4141,8 +4269,7 @@ def open_dashboard(info: dict, no_open: bool = False) -> str | None:
     url = f"http://127.0.0.1:{info['port']}/login?code={code}"
     if no_open or not shutil.which("xdg-open"):
         return url
-    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    xdg_open(url, "the dashboard")
     return None
 
 

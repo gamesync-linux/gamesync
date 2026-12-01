@@ -41,6 +41,7 @@ const ICONS = {
   warn: "M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
   info: "M12 16v-4m0-4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
   x: "M18 6 6 18M6 6l12 12",
+  trash: "M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 5v6m4-6v6",
   error: "M12 8v4m0 4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
   up: "M12 19V5m-6 6 6-6 6 6",
   down: "M12 5v14m6-6-6 6-6-6",
@@ -118,6 +119,39 @@ function confirmBox(title, text, okLabel, danger = false) {
     dlg.returnValue = "";
     dlg.showModal();
   });
+}
+
+// "Remove from gamesync": asks first, with the choice to also delete the cloud copy
+function removeBox(g, steamOpen) {
+  return new Promise((resolve) => {
+    const dlg = $("#confirm");
+    const cloud = h("input", { type: "checkbox" });
+    const restarts = steamOpen && g.configured;
+    dlg.replaceChildren(...[
+      h("h3", `Remove ${g.name} from gamesync?`),
+      h("p", "gamesync stops syncing it on this PC: it leaves the Launch Options and this list. " +
+        "The saves on this PC stay as they are."),
+      h("p", "The copy in the cloud is kept, so your other PCs still have it and you can set the game up again later."),
+      h("label.check-row", cloud, h("span", "Also delete its cloud copy (saves, achievements, playtime and backups) for all your PCs. This can't be undone.")),
+      restarts ? h("p.hint", "Steam closes and opens again to change the Launch Options.") : null,
+      h("div.row",
+        h("button.btn", { type: "button", onclick: () => dlg.close("no") }, "Cancel"),
+        h("button.btn.danger", { type: "button", onclick: () => dlg.close("yes") }, "Remove"))].filter(Boolean));
+    dlg.onclose = () => resolve(dlg.returnValue === "yes" ? { delete_cloud: cloud.checked, restart_steam: true } : null);
+    dlg.returnValue = "";
+    dlg.showModal();
+  });
+}
+
+async function removeGame(g, btn) {
+  const choice = await removeBox(g, overview?.steam_running);
+  if (!choice) return;
+  const r = await run(btn, () => api(`/api/games/${g.app}/remove`, choice));
+  if (!r) return;
+  toast(r.message.split("\n").map((l) => l.charAt(0).toUpperCase() + l.slice(1)).join("\n"));
+  $("#detail").close();
+  openApp = null;
+  await refresh();
 }
 
 async function run(btn, fn) {
@@ -837,6 +871,10 @@ async function openDetail(app, keepTab = false) {
       cls: ".wide.danger",
       confirm: ["Remove the lock?", `Locked by ${g.lock.host} since ${when(g.lock.time)}. Only do this if that PC crashed or is off.`, "Remove lock", true],
     }) : null);
+  const remove = h("button.btn.small.wide.subtle-danger", { type: "button" }, icon("trash"), "Remove from gamesync");
+  if (busyHere) { remove.disabled = true; remove.title = T(busyHere); }
+  remove.addEventListener("click", () => removeGame(g, remove));
+  actions.append(remove);
 
   const s = g.saves;
   const info = h("div.kv",

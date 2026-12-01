@@ -1049,6 +1049,87 @@ class DashboardDataTests(FakeSteamCase):
         self.assertEqual(gs.with_gamesync("gamesync run %command%"), "gamesync run %command%")
         self.assertEqual(gs.with_gamesync(f"'/a b/gamesync' run %command%"), "'/a b/gamesync' run %command%")
 
+    def test_desktop_env_fills_display_vars_from_systemd(self):
+        out = "PATH=/x\nWAYLAND_DISPLAY=wayland-1\nDISPLAY=:0\nSECRET=no\n"
+        done = mock.Mock(stdout=out)
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(gs.subprocess, "run", return_value=done):
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            env = gs.desktop_env()
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-1")
+        self.assertEqual(env["DISPLAY"], ":0")
+        self.assertNotIn("SECRET", env)                     # only display settings are taken
+        self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
+        with mock.patch.object(gs.subprocess, "run", side_effect=OSError):
+            self.assertEqual(gs.desktop_env(), dict(os.environ))   # no systemctl: unchanged
+
+    def test_own_scope_only_inside_a_service(self):
+        with mock.patch.dict(os.environ, {"INVOCATION_ID": "abc"}), \
+             mock.patch.object(gs.shutil, "which", return_value="/usr/bin/systemd-run"):
+            argv = gs.own_scope(["xdg-open", "steam://open/games"])
+        self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertTrue(any(a.startswith("--unit=app-gamesync-open-") and a.endswith(".scope") for a in argv))
+        self.assertEqual(argv[-3:], ["--", "xdg-open", "steam://open/games"])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INVOCATION_ID", None)
+            self.assertEqual(gs.own_scope(["xdg-open", "x"]), ["xdg-open", "x"])
+
+    def test_without_gamesync_keeps_the_rest(self):
+        w = gs.without_gamesync
+        self.assertEqual(w("/home/u/.local/bin/gamesync run %command%"), "")
+        self.assertEqual(w("MANGOHUD=1 gamesync run %command% -x"), "MANGOHUD=1 %command% -x")
+        self.assertEqual(w("'/a b/gamesync' run %command%"), "")
+        self.assertEqual(w("PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 MANGOHUD=1 gamesync run %command%"),
+                         "PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 MANGOHUD=1 %command%")
+        self.assertEqual(w("MANGOHUD=1 %command%"), "MANGOHUD=1 %command%")   # nothing to take out
+        with mock.patch.object(gs, "gamesync_command", return_value="/home/u/.local/bin/gamesync"):
+            for before in ("", "-novid", "MANGOHUD=1 %command% -x"):   # round trip
+                after = gs.without_gamesync(gs.with_gamesync(before))
+                self.assertEqual(after, before.replace("-novid", "%command% -novid"))
+
+    def test_remove_game(self):
+        lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)
+        gs.set_launch_options(game, "MANGOHUD=1 gamesync run %command%")
+        links, running = [], [True]
+        def fake_link(link):
+            links.append(link)
+            if link == "steam://exit":
+                running[0] = False
+        with mock.patch.object(gs, "steam_running", lambda: running[0]), \
+             mock.patch.object(gs, "open_steam_link", fake_link), \
+             mock.patch.object(gs.time, "sleep"), \
+             mock.patch.object(gs, "STATE_DIR", self.tmp / "state"), \
+             mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"):
+            with self.assertRaisesRegex(gs.GameSyncError, "Close Steam"):
+                gs.remove_game("42", self.cfg, restart_steam=False, delete_cloud=False)
+            gs.mark_running("42", True)
+            with self.assertRaisesRegex(gs.GameSyncError, "running on this PC"):
+                gs.remove_game("42", self.cfg, restart_steam=True, delete_cloud=False)
+            gs.mark_running("42", False)
+            self.assertEqual(gs.tracked_apps(self.cfg), ["42"])
+            msg = gs.remove_game("42", self.cfg, restart_steam=True, delete_cloud=False)
+            self.assertIn("removed from gamesync on this PC", msg)
+            self.assertEqual(links, ["steam://exit", "steam://open/games"])
+            self.assertEqual(gs.launch_options(lc)["42"], "MANGOHUD=1 %command%")
+            self.assertEqual(json.loads((self.tmp / "cfg.json").read_text())["removed"], ["42"])
+            # the cloud copy is kept, but this PC doesn't list or restore it anymore
+            self.assertIn("42", gs.Remote(self.cfg["remote"]).list_dirs())
+            self.assertEqual(gs.tracked_apps(self.cfg), [])
+            self.assertTrue(game.saves.is_dir())   # local saves untouched
+            # setting it up again brings it back
+            running[0] = False
+            gs.do_action("42", "setup", {}, self.cfg)
+            self.assertEqual(gs.tracked_apps(self.cfg), ["42"])
+            self.assertTrue(gs.uses_gamesync(gs.launch_options(lc)["42"]))
+            # and removing with delete_cloud deletes the cloud copy (Steam closed: no restart)
+            links.clear()
+            gs.remove_game("42", self.cfg, restart_steam=False, delete_cloud=True)
+            self.assertEqual(links, [])
+            self.assertNotIn("42", gs.Remote(self.cfg["remote"]).list_dirs())
+            self.assertTrue(game.saves.is_dir())
+
     def test_google_app_id_is_used_for_drive(self):
         self.assertTrue(gs.GOOGLE_CLIENT_ID.endswith(".apps.googleusercontent.com"))
         opts = gs.google_options()
