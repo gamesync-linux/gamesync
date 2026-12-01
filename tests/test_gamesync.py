@@ -1509,6 +1509,53 @@ def pdb_report(app, ts, gpu="NVIDIA GeForce RTX 4070", verdict="yes", lo=None, f
             "systemInfo": {"gpu": gpu}}
 
 
+class SteamRunningTests(unittest.TestCase):
+    """Leftover helpers of a Steam that already shut down don't count as Steam running."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "uptime").write_text("10000.00 50000.00\n")
+        self.pidfile = self.tmp / "steam.pid"
+        self.patch = mock.patch.object(gs, "STEAM_PID_FILE", self.pidfile)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def proc(self, pid, comm, started_secs_ago=3600):
+        d = self.tmp / str(pid)
+        d.mkdir()
+        (d / "comm").write_text(comm + "\n")
+        ticks = int((10000 - started_secs_ago) * os.sysconf("SC_CLK_TCK"))
+        fields = ["S"] + ["0"] * 18 + [str(ticks)] + ["0"] * 10
+        (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
+
+    def test_main_process_or_window_means_running(self):
+        run = lambda: gs.steam_running(str(self.tmp))
+        self.assertFalse(run())
+        self.proc(500, "steam")
+        self.pidfile.write_text("500")
+        self.assertTrue(run())                      # Steam's main process
+        shutil.rmtree(self.tmp / "500")
+        self.proc(501, "steam")                     # a leftover helper, an hour old
+        self.assertFalse(run())
+        self.proc(502, "steamwebhelper")
+        self.assertTrue(run())                      # Steam's window process
+
+    def test_leftover_vs_starting(self):
+        run = lambda: gs.steam_running(str(self.tmp))
+        self.pidfile.write_text("400")              # the old Steam, gone
+        self.proc(501, "steam", started_secs_ago=3000)
+        self.assertFalse(run())
+        self.proc(600, "steam", started_secs_ago=5)   # a new Steam that hasn't written steam.pid yet
+        self.assertTrue(run())
+        self.assertAlmostEqual(gs.proc_age("600", str(self.tmp)), 5, delta=1)
+        self.pidfile.unlink()                       # no pid file: any steam process counts
+        shutil.rmtree(self.tmp / "600")
+        self.assertTrue(run())
+
+
 class LaunchTipsTests(FakeSteamCase):
     """Launch option tips from ProtonDB's monthly reports."""
 

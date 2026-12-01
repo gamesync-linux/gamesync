@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -522,17 +522,44 @@ def find_account_id(root: Path, cfg: dict) -> str:
         "Could not tell which Steam account to use; set \"account_id\" in " + str(CONFIG_FILE))
 
 
-def steam_running() -> bool:
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
+STEAM_PID_FILE = Path.home() / ".steam/steam.pid"   # Steam writes its main process here
+STEAM_STARTING = 120        # seconds: a new Steam may not have written steam.pid yet
+
+
+def proc_age(pid: str, proc: str = "/proc") -> float:
+    """Seconds since process pid started (a big number if it can't tell)."""
+    try:
+        start = int((Path(proc) / pid / "stat").read_text().rsplit(")", 1)[1].split()[19])
+        uptime = float((Path(proc) / "uptime").read_text().split()[0])
+        return uptime - start / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return 1e9
+
+
+def steam_running(proc: str = "/proc") -> bool:
+    """Is the Steam client running? A "steam" process alone isn't enough: after Steam shuts down,
+    a helper of it can stay behind (for example one still waiting for a file manager that Steam
+    opened and that hangs), and Steam never comes back by itself. So it counts only when its
+    window process (steamwebhelper) or its main process (from steam.pid) is there, or a "steam"
+    process started in the last 2 minutes (a Steam that is still starting)."""
+    steams = []
+    for d in Path(proc).iterdir():
+        if not d.name.isdigit():
             continue
         try:
-            comm = (proc / "comm").read_text().strip()
+            comm = (d / "comm").read_text().strip()
         except OSError:
             continue
-        if comm in ("steam", "steamwebhelper"):
+        if comm == "steamwebhelper":
             return True
-    return False
+        if comm == "steam":
+            steams.append(d.name)
+    if not steams:
+        return False
+    main = _read(str(STEAM_PID_FILE))
+    if not main.isdigit() or main in steams:
+        return True
+    return any(proc_age(pid, proc) < STEAM_STARTING for pid in steams)
 
 
 def game_name(root: Path, app: str) -> str:
@@ -2603,7 +2630,8 @@ def steam_closed(restart: bool, why: str):
         log(f"closing Steam to {why}")
         open_steam_link("steam://exit")
         if not wait_steam(False, 90):
-            raise GameSyncError("Steam didn't close. Close it yourself and try again.")
+            raise GameSyncError("Steam didn't close within 90 seconds, so nothing was changed. "
+                                "Close Steam yourself (Steam menu → Exit), then try again.")
         time.sleep(2)   # let Steam finish writing its files
     try:
         yield was_running

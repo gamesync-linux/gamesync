@@ -461,6 +461,8 @@
     "The game is open on {h}. Close it first.": "O jogo está aberto em {h}. Feche-o primeiro.",
     "Steam didn't close. Close it yourself and open it again.": "O Steam não fechou. Feche você mesmo e abra de novo.",
     "Steam didn't close. Close it yourself and try again.": "O Steam não fechou. Feche você mesmo e tente de novo.",
+    "Steam didn't close within 90 seconds, so nothing was changed. Close Steam yourself (Steam menu → Exit), then try again.":
+      "O Steam não fechou em 90 segundos, então nada foi mudado. Feche o Steam você mesmo (menu Steam → Sair) e tente de novo.",
     "rclone is not installed. Run the gamesync installer again.": "O rclone não está instalado. Rode o instalador do gamesync de novo.",
     "Already waiting for a sign-in": "Já esperando um login",
     "Can't control Steam here (xdg-open missing). Close Steam yourself.":
