@@ -1029,8 +1029,11 @@ function launchTips(g) {
   }
   const kids = [h("div.sub-head", `What players with ${x.gpu_label} use`),
     h("div.muted", `${x.working} of ${plural(x.reports, "report")} say the game works · ${x.with_options} of them changed the launch options`)];
+  if (x.model) kids.push(h("div.xsub", `Your GPU: ${x.model}`));
   if (x.my_gpu && x.gpu === "all") {
-    kids.push(h("div.xsub", `Few reports from ${x.my_gpu} players, so these come from all players.`));
+    kids.push(h("div.xsub", `Few reports from ${x.my_gen || x.my_gpu} players, so these come from all players.`));
+  } else if (x.my_gen && x.gpu_label !== x.my_gen) {
+    kids.push(h("div.xsub", `Few reports from ${x.my_gen} players, so these come from all ${x.gpu_label} players.`));
   }
   if (x.anticheat) {
     kids.push(h("div.xnote", "Players say anti-cheat blocks part of this game (often online play). Launch options can't fix that."));

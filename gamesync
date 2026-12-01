@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -3361,7 +3361,9 @@ PDB_MAX_DOWNLOAD = 400_000_000
 PDB_WINDOW = 2 * 365 * 86400    # older reports are about old Proton versions
 PDB_RECENT = 365 * 86400        # reports from the last year count double
 PDB_MIN_WORKING = 5             # fewer reports from your GPU brand: use everyone's
+PDB_MIN_GEN = 10                # fewer from your GPU generation (RTX, RX 7000…): use your brand's
 PDB_SHOW = 10                   # at most this many suggestions
+PDB_FORMAT = 2                  # index layout; an index made by an older gamesync is rebuilt (2: GPU generations)
 _PDB = {"index": None, "mtime": 0.0, "lock": threading.Lock(), "busy": False}
 PDB_MONTHS = {m: i for i, m in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
@@ -3388,7 +3390,8 @@ TIP_EXPLAIN = {
     "PROTON_ENABLE_HDR": ("Turns on HDR. Needs an HDR monitor with HDR on in your desktop, and usually "
                           "PROTON_ENABLE_WAYLAND=1 too.", "wayland"),
     "DXVK_HDR": ("Turns on HDR for DirectX 9-11 games. Needs an HDR monitor with HDR on in your desktop.", "wayland"),
-    "PROTON_DLSS_UPGRADE": ("Uses the newest DLSS version instead of the one that came with the game.", "nvidia"),
+    "PROTON_DLSS_UPGRADE": ("Uses the newest DLSS version instead of the one that came with the game.", "nvidia-rtx"),
+    "PROTON_DLSS_INDICATOR": ("Shows which DLSS version the game uses, in a corner of the screen.", "nvidia-rtx"),
     "PROTON_ENABLE_NVAPI=1": ("Lets the game see your NVIDIA card's extras: DLSS, Reflex, sometimes ray tracing.", "nvidia"),
     "PROTON_ENABLE_NVAPI=0": ("Hides NVIDIA's extras from the game. Helps when a game crashes looking for them.", "nvidia"),
     "PROTON_HIDE_NVIDIA_GPU": ("Makes the game think you have an AMD card. Fixes games that act up on NVIDIA.", "nvidia"),
@@ -3424,8 +3427,8 @@ TIP_EXPLAIN = {
                                             "in big games.", "nvidia"),
     "__GL_SHADER_DISK_CACHE_SIZE": ("Gives NVIDIA's shader cache more room: fewer stutters in big games.", "nvidia"),
     "RADV_PERFTEST": ("Turns on test features in the AMD driver.", "amd"),
-    "PROTON_FSR4_UPGRADE": ("Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs a recent AMD card.", "amd"),
-    "PROTON_FSR4_RDNA3_UPGRADE": ("Uses AMD FSR 4 upscaling on RX 7000 cards.", "amd"),
+    "PROTON_FSR4_UPGRADE": ("Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs an RX 9000 card.", "amd-rdna4"),
+    "PROTON_FSR4_RDNA3_UPGRADE": ("Uses AMD FSR 4 upscaling on RX 7000 cards.", "amd-rdna3"),
     "PROTON_XESS_UPGRADE": ("Uses the newest Intel XeSS upscaling version.", ""),
     "PROTON_VKD3D_HEAP": ("Changes how DirectX 12 games use graphics memory. Fixes crashes in some new games.", ""),
     "PROTON_LOCAL_SHADER_CACHE": ("Keeps a shader cache just for this game: fewer stutters the next time.", ""),
@@ -3457,7 +3460,17 @@ TIP_PREFIX_EXPLAIN = (("PROTON_", "A Proton setting."), ("DXVK_", "A setting for
                       ("VKD3D_", "A setting for DirectX 12 games (VKD3D)."), ("WINE", "A Wine setting."),
                       ("RADV_", "An AMD driver setting."), ("__GL_", "An NVIDIA driver setting."),
                       ("__NV_", "An NVIDIA driver setting."), ("MANGOHUD", "A MangoHud overlay setting."))
-GPU_LABEL = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "deck": "Steam Deck", "all": "any GPU"}
+GPU_LABEL = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "deck": "Steam Deck", "all": "any GPU",
+             "nvidia-rtx": "NVIDIA RTX", "nvidia-gtx": "NVIDIA GTX and older",
+             "amd-rdna4": "AMD RDNA 4 (RX 9000)", "amd-rdna3": "AMD RDNA 3 (RX 7000)",
+             "amd-rdna2": "AMD RDNA 2 (RX 6000)", "amd-rdna1": "AMD RDNA 1 (RX 5000)", "amd-older": "older AMD"}
+# AMD chip names and codes, newest first: gfx version, model number, code name
+AMD_GENS = (("amd-rdna4", r"gfx12\d\d|\brx 9\d{3}|navi4\d"),
+            ("amd-rdna3", r"gfx11\d\d|\brx 7\d{3}|navi3\d|\b(?:7[468]0|8[0-9]0)m\b|phoenix|strix|hawk"),
+            ("amd-rdna2", r"gfx103\d|\brx 6\d{3}|navi2\d|\b6[0-9]0m\b|rembrandt|raphael|mendocino|yellow_carp|"
+                          r"beige_goby|dimgrey|navy_flounder|sienna_cichlid|vangogh"),
+            ("amd-rdna1", r"gfx101\d|\brx 5\d{3}|navi1\d"),
+            ("amd-older", r"\brx \d{3}\b|vega|polaris|renoir|cezanne|lucienne|picasso|raven|gfx[89]\d\d"))
 
 
 def report_gpu_kind(gpu: str) -> str:
@@ -3470,6 +3483,17 @@ def report_gpu_kind(gpu: str) -> str:
         return "amd"
     if re.search(r"intel|\buhd\b|iris|\barc\b", g):
         return "intel"
+    return ""
+
+
+def report_gpu_gen(gpu: str) -> str:
+    """GPU generation of a report: nvidia-rtx / nvidia-gtx / amd-rdna4 … amd-older, or "" if unclear."""
+    kind = report_gpu_kind(gpu)
+    g = (gpu or "").lower()
+    if kind == "nvidia":
+        return "nvidia-rtx" if re.search(r"\brtx\b", g) else "nvidia-gtx"
+    if kind in ("amd", "deck"):
+        return next((gen for gen, rx in AMD_GENS if re.search(rx, g)), "")
     return ""
 
 
@@ -3561,7 +3585,8 @@ def iter_json_array(stream, chunk: int = 1 << 20):
 def pdb_index(reports, stop=None) -> dict:
     """{"ref": newest report time, "apps": {app: {"n": {gpu: [reports, working, working with options]},
     "t": {gpu: {token: [recent, older, newest time]}}, "ac": [anti-cheat yes, answered]}}}.
-    gpu is nvidia/amd/intel/deck plus "all"; only reports from the last PDB_WINDOW count."""
+    gpu is the brand (nvidia/amd/intel/deck), the generation (nvidia-rtx, amd-rdna3…) and "all";
+    only reports from the last PDB_WINDOW count."""
     reports = list(reports) if isinstance(reports, (list, tuple)) else reports
     rows, ref = [], 0
     for i, r in enumerate(reports):
@@ -3577,17 +3602,19 @@ def pdb_index(reports, stop=None) -> dict:
             continue
         ref = max(ref, ts)
         ok = resp.get("verdict") == "yes"
-        rows.append((app, ts, report_gpu_kind((r.get("systemInfo") or {}).get("gpu", "")), ok,
-                     report_tokens(resp) if ok else [], resp.get("isImpactedByAntiCheat")))
+        gpu = (r.get("systemInfo") or {}).get("gpu", "")
+        kind = report_gpu_kind(gpu)
+        buckets = [b for b in (kind, report_gpu_gen(gpu) if kind != "deck" else "") if b] + ["all"]
+        rows.append((app, ts, buckets, ok, report_tokens(resp) if ok else [], resp.get("isImpactedByAntiCheat")))
     apps: dict = {}
-    for app, ts, kind, ok, toks, ac in rows:
+    for app, ts, buckets, ok, toks, ac in rows:
         if ts < ref - PDB_WINDOW:
             continue
         a = apps.setdefault(app, {"n": {}, "t": {}, "ac": [0, 0]})
         if ac in ("yes", "no"):
             a["ac"][1] += 1
             a["ac"][0] += ac == "yes"
-        for g in ([kind, "all"] if kind else ["all"]):
+        for g in buckets:
             n = a["n"].setdefault(g, [0, 0, 0])
             n[0] += 1
             n[1] += ok
@@ -3631,7 +3658,8 @@ def pdb_refresh(cfg: dict, force: bool = False) -> bool:
     except (OSError, ValueError):
         meta = {}
     wait = PDB_RETRY if meta.get("failed") else PDB_EVERY
-    if not force and (now() - int(meta.get("checked", 0)) < wait or games_running()):
+    outdated = meta.get("source") and meta.get("format") != PDB_FORMAT and not meta.get("failed")
+    if games_running() or (not force and not outdated and now() - int(meta.get("checked", 0)) < wait):
         return False
     try:
         os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)   # this thread only
@@ -3645,7 +3673,7 @@ def pdb_refresh(cfg: dict, force: bool = False) -> bool:
             latest = pdb_latest(json.loads(r.read(2_000_000)))
         if not latest:
             raise ValueError("no report files listed")
-        if latest["name"] == meta.get("source") and (d / "index.json").exists():
+        if latest["name"] == meta.get("source") and meta.get("format") == PDB_FORMAT and (d / "index.json").exists():
             meta = {**meta, "checked": now(), "failed": False}
         else:
             d.mkdir(parents=True, exist_ok=True)
@@ -3669,7 +3697,8 @@ def pdb_refresh(cfg: dict, force: bool = False) -> bool:
             if len(index["apps"]) < 1000:
                 raise ValueError(f"only {len(index['apps'])} games in the reports")
             write_atomic(d / "index.json", json.dumps(index, separators=(",", ":")).encode())
-            meta = {"checked": now(), "source": latest["name"], "games": len(index["apps"]), "failed": False}
+            meta = {"checked": now(), "source": latest["name"], "games": len(index["apps"]), "failed": False,
+                    "format": PDB_FORMAT}
             log(f"launch tips: ProtonDB reports updated ({latest['name']}, {len(index['apps'])} games)", echo=False)
     except InterruptedError:
         meta = {**meta, "checked": now() - wait + 1800, "failed": False}   # a game started: again in 30 min
@@ -3718,19 +3747,110 @@ def pdb_entry(app: str) -> tuple[dict | None, int]:
 
 
 _HW: dict = {}
+PCI_IDS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids")
+
+
+def pci_name(vendor: str, device: str) -> str:
+    """Device name from the system's PCI ID list ("AD103 [GeForce RTX 4070 Ti SUPER]")."""
+    vendor, device = vendor.lower().removeprefix("0x"), device.lower().removeprefix("0x")
+    for path in PCI_IDS:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                inside = False
+                for line in f:
+                    if line.startswith("#") or not line.strip():
+                        continue   # comments can sit in the middle of a vendor's list
+                    if not line.startswith("\t"):
+                        inside = line[:4].lower() == vendor
+                    elif inside and not line.startswith("\t\t") and line[1:5].lower() == device:
+                        return line[5:].strip()
+        except OSError:
+            continue
+    return ""
+
+
+def gpu_cards(drm: str = "/sys/class/drm") -> list[dict]:
+    """The GPUs of this PC: {"vendor", "device", "addr", "vram"} (one per card)."""
+    cards = {}
+    for dev in sorted(Path(drm).glob("card[0-9]*/device")):
+        vendor = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}.get(_read(str(dev / "vendor")))
+        if not vendor:
+            continue
+        addr = dev.resolve().name
+        vram = _read(str(dev / "mem_info_vram_total"))
+        cards[addr] = {"vendor": vendor, "device": _read(str(dev / "device")), "addr": addr,
+                       "vram": int(vram) if vram.isdigit() else 0}
+    return list(cards.values())
+
+
+def amd_gfx_version(addr: str, kfd: str = "/sys/class/kfd/kfd/topology/nodes") -> int:
+    """AMD's gfx version of the card at PCI address addr (110000 = gfx1100 = RDNA 3), 0 if unknown."""
+    try:
+        bus, devfn = addr.split(":")[1], addr.split(":")[2]
+        dev, fn = devfn.split(".")
+        location = (int(bus, 16) << 8) | (int(dev, 16) << 3) | int(fn, 16)
+    except (IndexError, ValueError):
+        return 0
+    for props in Path(kfd).glob("*/properties"):
+        vals = dict(ln.split(None, 1) for ln in _read(str(props)).splitlines() if " " in ln)
+        if vals.get("location_id", "").strip() == str(location):
+            v = vals.get("gfx_target_version", "0").strip()
+            return int(v) if v.isdigit() else 0
+    return 0
+
+
+def gfx_generation(version: int) -> str:
+    if version >= 120000:
+        return "amd-rdna4"
+    if version >= 110000:
+        return "amd-rdna3"
+    if version >= 100300:
+        return "amd-rdna2"
+    if version >= 100100:
+        return "amd-rdna1"
+    return "amd-older" if version else ""
 
 
 def this_hardware() -> dict:
-    """{"gpu": nvidia/amd/intel/deck/"", "wayland": bool, "tools": {name: bool}} of this PC."""
+    """{"gpu": nvidia/amd/intel/deck/"", "gen": nvidia-rtx/amd-rdna3/…/"", "model": name,
+    "wayland": bool, "tools": {name: bool}} of this PC. With two GPUs, the one games use:
+    NVIDIA, else the AMD card with the most memory (a dedicated card beats a built-in one)."""
     if not _HW:
-        vendors = set()
-        for v in Path("/sys/class/drm").glob("card*/device/vendor"):
-            vendors.add({"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}.get(_read(str(v)), ""))
-        gpu = ("deck" if device_kind() == "Steam Deck" else
-               next((g for g in ("nvidia", "amd", "intel") if g in vendors), ""))   # a dedicated card wins
-        _HW.update(gpu=gpu, tools={t: bool(shutil.which(t)) for t in ("mangohud", "gamemoderun")})
+        cards = gpu_cards()
+        best = (next((c for c in cards if c["vendor"] == "nvidia"), None)
+                or max((c for c in cards if c["vendor"] == "amd"), key=lambda c: c["vram"], default=None)
+                or next((c for c in cards if c["vendor"] == "intel"), None))
+        model, gen = "", ""
+        if best:
+            info = _read(f"/proc/driver/nvidia/gpus/{best['addr']}/information")
+            m = re.search(r"^Model:\s*(.+)$", info, re.M)
+            model = m.group(1).strip() if m else pci_name({"nvidia": "10de", "amd": "1002", "intel": "8086"}[best["vendor"]],
+                                                         best["device"])
+            name = re.sub(r"^.*\[(.+)\]\s*$", r"\1", model)   # "Navi 31 [Radeon RX 7900 XT]" -> the part in []
+            if best["vendor"] == "nvidia":
+                gen = report_gpu_gen("NVIDIA " + model) if model else ""
+            elif best["vendor"] == "amd":
+                gen = gfx_generation(amd_gfx_version(best["addr"])) or report_gpu_gen("AMD " + model)
+            model = name if name.lower().startswith(("nvidia", "amd", "intel")) else \
+                f"{GPU_LABEL[best['vendor']]} {name}".strip() if name else ""
+        steam_deck = device_kind() == "Steam Deck"
+        _HW.update(gpu="deck" if steam_deck else (best or {}).get("vendor", ""),
+                   gen="amd-rdna2" if steam_deck else gen, model="Steam Deck" if steam_deck else model,
+                   tools={t: bool(shutil.which(t)) for t in ("mangohud", "gamemoderun")})
     env = desktop_env()
     return {**_HW, "wayland": env.get("XDG_SESSION_TYPE") == "wayland" or bool(env.get("WAYLAND_DISPLAY"))}
+
+
+def need_ok(need: str, hw: dict) -> bool:
+    """Can this PC use an option that needs `need` ("nvidia", "nvidia-rtx", "amd-rdna4"…)?
+    An unknown generation doesn't hide anything."""
+    if not need or need == "wayland" or need.startswith("tool:"):
+        return True
+    brand = need.split("-")[0]
+    mine = "amd" if hw.get("gpu") == "deck" else hw.get("gpu")
+    if mine != brand:
+        return False
+    return "-" not in need or not hw.get("gen") or hw["gen"] == need
 
 
 def tip_info(token: str) -> tuple[str, str, str]:
@@ -3787,7 +3907,10 @@ def launch_tips_view(app: str, cfg: dict, opts: str) -> dict:
         return {**base, "busy": True}
     hw = this_hardware()
     entry = entry or {"n": {}, "t": {}, "ac": [0, 0]}
-    gpu = hw["gpu"] if (entry["n"].get(hw["gpu"]) or [0, 0])[1] >= PDB_MIN_WORKING else "all"
+    working_in = lambda b: (entry["n"].get(b) or [0, 0])[1]
+    gen = hw["gen"] if hw["gpu"] != "deck" else ""   # the Steam Deck has its own group already
+    gpu = (gen if gen and working_in(gen) >= PDB_MIN_GEN else
+           hw["gpu"] if hw["gpu"] and working_in(hw["gpu"]) >= PDB_MIN_WORKING else "all")
     n = entry["n"].get(gpu) or [0, 0, 0]
     working = n[1]
     cands = []
@@ -3797,8 +3920,8 @@ def launch_tips_view(app: str, cfg: dict, opts: str) -> dict:
         if score < max(2, 0.02 * working):
             continue
         why = ""
-        if need in ("nvidia", "amd") and hw["gpu"] != need and not (need == "amd" and hw["gpu"] == "deck"):
-            continue                       # for a GPU this PC doesn't have
+        if not need_ok(need, hw):
+            continue                       # for a GPU (or GPU generation) this PC doesn't have
         if need == "wayland" and not hw["wayland"]:
             why = "Needs a Wayland desktop"
         elif need.startswith("tool:") and not hw["tools"].get(need[5:]):
@@ -3816,7 +3939,8 @@ def launch_tips_view(app: str, cfg: dict, opts: str) -> dict:
             c["other_value_in_use"] = sets and not c["in_use"]
     ac_yes, ac_answered = entry.get("ac") or [0, 0]
     return {**base, "ready": True, "gpu": gpu, "gpu_label": GPU_LABEL.get(gpu, gpu),
-            "my_gpu": GPU_LABEL.get(hw["gpu"], ""), "reports": n[0], "working": working,
+            "my_gpu": GPU_LABEL.get(hw["gpu"], ""), "my_gen": GPU_LABEL.get(gen, "") if gen else "",
+            "model": hw["model"], "reports": n[0], "working": working,
             "with_options": n[2], "groups": shown,
             "anticheat": ac_yes >= 2 and ac_yes * 4 >= ac_answered, "as_of": ref}
 

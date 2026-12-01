@@ -39,7 +39,7 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   on GitHub (`api.github.com`), and when there is a new one it downloads it
   (`raw.githubusercontent.com`, about 70 MB). It is the same file for everyone; nothing about
   you or your games is sent, and GitHub sees your IP address. To pick tips that fit your PC,
-  gamesync reads your GPU brand, whether your desktop uses Wayland, and whether MangoHud and
+  gamesync reads your GPU's model and generation, whether your desktop uses Wayland, and whether MangoHud and
   GameMode are installed, on your computer only. Nothing is downloaded while a game is
   running. Turn it off with **Turn off** in a game's Launch options tab, or
   `"launch_tips": false` in `~/.config/gamesync/config.json`.

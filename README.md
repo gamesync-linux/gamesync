@@ -223,13 +223,19 @@ with the rest of the saves, on all your PCs, and are part of the backups and **R
 
 Players on [ProtonDB](https://www.protondb.com) say which launch options they used
 (`PROTON_ENABLE_WAYLAND=1`, `gamemoderun`, `-dx11`…). The **Launch options** tab in a game's
-details shows the ones that players with **the same kind of GPU** as yours (NVIDIA, AMD, Intel
-or Steam Deck) used most in reports that say the game works, from the last 2 years (the last
-year counts double). Each one has a short explanation and how many players used it.
+details shows the ones that players with **the same GPU generation** as yours used most in
+reports that say the game works, from the last 2 years (the last year counts double). Each one
+has a short explanation and how many players used it.
 
-- gamesync finds your GPU, whether your desktop is Wayland, and whether MangoHud and GameMode
-  are installed. Options for a GPU you don't have are left out; ones that need something
-  missing are shown but can't be picked.
+- gamesync finds your GPU and its generation: NVIDIA RTX or GTX and older, AMD RDNA 4
+  (RX 9000), RDNA 3 (RX 7000), RDNA 2 (RX 6000), RDNA 1 (RX 5000) or older, Intel, or Steam
+  Deck. With two GPUs it picks the one games use (an NVIDIA card, or the AMD card with the
+  most memory). When fewer than 10 players with your generation reported on a game, it uses
+  all players with your GPU brand; under 5, everyone's, and the tab says so.
+- Options your GPU can't use are left out: DLSS options only on RTX cards, FSR 4 only on
+  RX 9000 (or its RX 7000 variant on RX 7000), NVIDIA or AMD settings only on that brand.
+- It also checks whether your desktop is Wayland and whether MangoHud and GameMode are
+  installed; options that need something missing are shown but can't be picked.
 - When players disagree (`PROTON_ENABLE_NVAPI=1` and `=0`), both are shown and you can pick one.
 - Check the ones you want and press **Add to Launch Options**. Your options and
   `gamesync run` stay; settings go at the start, `gamemoderun` right before the game, game
@@ -244,7 +250,7 @@ year counts double). Each one has a short explanation and how many players used 
 ProtonDB publishes all its reports once a month
 ([protondb-data](https://github.com/bdefore/protondb-data), Open Database License). Once a
 week the service looks at that list on GitHub; when there's a new month, it downloads the file
-(~70 MB), turns it into a small index (~2 MB, about 20,000 games, a few seconds at low
+(~70 MB), turns it into a small index (~3 MB, about 20,000 games, a few seconds at low
 priority) and deletes the download. Nothing about you or your games is sent, and nothing is
 downloaded while you're playing. Turn it off with **Turn off** in the tab, or
 `"launch_tips": false` in the config.

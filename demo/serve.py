@@ -26,4 +26,7 @@ def tidy(v):
 for fn in ("system_checks", "game_report", "do_action", "apply_launch_tips"):
     orig = getattr(gs, fn)
     setattr(gs, fn, lambda *a, _o=orig, **k: tidy(_o(*a, **k)))
+# the same made-up GPU on every PC that records the demo
+gs._HW.update(gpu="nvidia", gen="nvidia-rtx", model="NVIDIA GeForce RTX 4070",
+              tools={"mangohud": True, "gamemoderun": True})
 sys.exit(gs.main(["serve", "--port", "47900"]))

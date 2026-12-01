@@ -634,8 +634,15 @@
     "Gives NVIDIA's shader cache more room: fewer stutters in big games.":
       "Dá mais espaço ao cache de shaders da NVIDIA: menos engasgos em jogos grandes.",
     "Turns on test features in the AMD driver.": "Liga recursos de teste no driver da AMD.",
-    "Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs a recent AMD card.":
-      "Usa o upscaling AMD FSR 4 em vez do FSR mais antigo do jogo. Precisa de uma placa AMD recente.",
+    "Uses AMD FSR 4 upscaling instead of the game's older FSR. Needs an RX 9000 card.":
+      "Usa o upscaling AMD FSR 4 em vez do FSR mais antigo do jogo. Precisa de uma placa RX 9000.",
+    "Shows which DLSS version the game uses, in a corner of the screen.":
+      "Mostra no canto da tela qual versão do DLSS o jogo usa.",
+    "Your GPU: {x}": "Sua placa de vídeo: {x}",
+    "Few reports from {g} players, so these come from all {v} players.":
+      "Poucos relatos de jogadores com {g}, então estas vêm de todos os jogadores com {v}.",
+    "NVIDIA GTX and older": "NVIDIA GTX e mais antigas",
+    "older AMD": "AMD mais antigas",
     "Uses AMD FSR 4 upscaling on RX 7000 cards.": "Usa o upscaling AMD FSR 4 em placas RX 7000.",
     "Uses the newest Intel XeSS upscaling version.": "Usa a versão mais nova do upscaling Intel XeSS.",
     "Changes how DirectX 12 games use graphics memory. Fixes crashes in some new games.":

@@ -1520,7 +1520,8 @@ class LaunchTipsTests(FakeSteamCase):
         gs.CACHE_DIR = self.tmp / "cache"
         gs._PDB.update(index=None, mtime=0.0, busy=False)
         gs._HW.clear()
-        gs._HW.update(gpu="nvidia", tools={"mangohud": True, "gamemoderun": False})
+        gs._HW.update(gpu="nvidia", gen="nvidia-rtx", model="NVIDIA GeForce RTX 4070",
+                      tools={"mangohud": True, "gamemoderun": False})
         self.lc = self.tmp / "Steam/userdata/1/config/localconfig.vdf"
 
     def tearDown(self):
@@ -1618,7 +1619,8 @@ class LaunchTipsTests(FakeSteamCase):
         with mock.patch.object(gs, "desktop_env", return_value={"WAYLAND_DISPLAY": "wayland-1"}):
             v = gs.launch_tips_view("42", self.cfg, "MANGOHUD=1 gamesync run %command%")
             self.assertTrue(v["ready"])
-            self.assertEqual((v["gpu"], v["working"], v["with_options"]), ("nvidia", 16, 12))
+            self.assertEqual((v["gpu"], v["working"], v["with_options"]), ("nvidia-rtx", 16, 12))
+            self.assertEqual((v["gpu_label"], v["model"]), ("NVIDIA RTX", "NVIDIA GeForce RTX 4070"))
             tips = {c["token"]: c for grp in v["groups"] for c in grp}
             self.assertNotIn("RADV_PERFTEST=gpl", tips)                 # not for an NVIDIA card
             self.assertTrue(tips["MANGOHUD=1"]["in_use"])
@@ -1663,6 +1665,107 @@ class LaunchTipsTests(FakeSteamCase):
         self.assertEqual((v["gpu"], v["my_gpu"]), ("all", "NVIDIA"))
         self.assertEqual(v["groups"][0][0]["token"], "PROTON_USE_NTSYNC=1")
 
+    def test_gpu_generation_of_reports(self):
+        g = gs.report_gpu_gen
+        self.assertEqual(g("NVIDIA GeForce RTX 3060"), "nvidia-rtx")
+        self.assertEqual(g("NVIDIA RTX A2000"), "nvidia-rtx")
+        self.assertEqual(g("NVIDIA GeForce GTX 1060 6GB"), "nvidia-gtx")
+        self.assertEqual(g("NVIDIA Quadro T1000"), "nvidia-gtx")              # Turing without RT cores
+        self.assertEqual(g("AMD Radeon RX 9070 XT"), "amd-rdna4")
+        self.assertEqual(g("AMD Radeon (radeonsi, gfx1201, ACO)"), "amd-rdna4")
+        self.assertEqual(g("AMD Radeon RX 7900 XTX (radeonsi, navi31)"), "amd-rdna3")
+        self.assertEqual(g("AMD Radeon 780M (radeonsi, phoenix)"), "amd-rdna3")
+        self.assertEqual(g("AMD Radeon RX 6700 XT (radeonsi, navi22)"), "amd-rdna2")
+        self.assertEqual(g("AMD Radeon (radeonsi, raphael_mendocino)"), "amd-rdna2")
+        self.assertEqual(g("AMD Radeon RX 5700 XT"), "amd-rdna1")
+        self.assertEqual(g("AMD Radeon RX 580 Series"), "amd-older")
+        self.assertEqual(g("AMD Radeon (radeonsi, renoir)"), "amd-older")
+        self.assertEqual(g("AMD Radeon Graphics"), "")                        # can't tell
+        self.assertEqual(g("Intel Arc A770"), "")
+        self.assertEqual([gs.gfx_generation(v) for v in (120001, 110000, 100306, 100101, 90012, 0)],
+                         ["amd-rdna4", "amd-rdna3", "amd-rdna2", "amd-rdna1", "amd-older", ""])
+        a = gs.pdb_index([pdb_report(42, self.NOW, gpu="AMD Radeon RX 9070 XT", lo="PROTON_FSR4_UPGRADE=1 %command%")] * 2
+                         + [pdb_report(42, self.NOW, gpu="AMD Custom GPU 0405 (vangogh)")])["apps"]["42"]
+        self.assertEqual(a["n"]["amd-rdna4"], [2, 2, 2])
+        self.assertIn("PROTON_FSR4_UPGRADE=1", a["t"]["amd-rdna4"])
+        self.assertNotIn("amd-rdna2", a["n"])                                 # the Deck stays in its own group
+
+    def test_finds_this_pcs_gpu_and_generation(self):
+        drm, pci, kfd = self.tmp / "drm", self.tmp / "pci", self.tmp / "kfd"
+        def card(n, addr, vendor, device, vram=None):
+            (pci / addr).mkdir(parents=True)
+            (pci / addr / "vendor").write_text(vendor + "\n")
+            (pci / addr / "device").write_text(device + "\n")
+            if vram is not None:
+                (pci / addr / "mem_info_vram_total").write_text(f"{vram}\n")
+            (drm / f"card{n}").mkdir(parents=True)
+            (drm / f"card{n}/device").symlink_to(pci / addr)
+        card(0, "0000:12:00.0", "0x1002", "0x164e", 512 << 20)     # built-in Radeon 610M
+        card(1, "0000:03:00.0", "0x1002", "0x744c", 24 << 30)      # RX 7900 XTX
+        (drm / "card1-DP-1").mkdir()                               # a connector, not a card
+        for i, (loc, ver) in enumerate(((0x1200, 100306), (0x0300, 110000))):
+            (kfd / str(i)).mkdir(parents=True)
+            (kfd / str(i) / "properties").write_text(f"simd_count 4\nlocation_id {loc}\ngfx_target_version {ver}\n")
+        ids = self.tmp / "pci.ids"
+        ids.write_text("# list\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t164e  Raphael\n"
+                       "# a comment inside the list\n\t744c  Navi 31 [Radeon RX 7900 XT/7900 XTX]\n"
+                       "\t\t1002 0e3b  RX 7900 GRE\n10de  NVIDIA Corporation\n\t2705  AD103 [GeForce RTX 4070 Ti SUPER]\n")
+        with mock.patch.object(gs, "PCI_IDS", (str(self.tmp / "missing"), str(ids))):
+            self.assertEqual(gs.pci_name("0x1002", "0x744c"), "Navi 31 [Radeon RX 7900 XT/7900 XTX]")
+            self.assertEqual(gs.pci_name("0x10de", "0x2705"), "AD103 [GeForce RTX 4070 Ti SUPER]")
+            self.assertEqual(gs.pci_name("0x10de", "0xffff"), "")
+            cards = gs.gpu_cards(str(drm))
+            self.assertEqual(sorted(c["addr"] for c in cards), ["0000:03:00.0", "0000:12:00.0"])
+            self.assertEqual(gs.amd_gfx_version("0000:03:00.0", str(kfd)), 110000)
+            self.assertEqual(gs.amd_gfx_version("0000:12:00.0", str(kfd)), 100306)
+            gs._HW.clear()
+            real_cards, real_gfx = gs.gpu_cards, gs.amd_gfx_version
+            with mock.patch.object(gs, "gpu_cards", lambda: real_cards(str(drm))), \
+                 mock.patch.object(gs, "amd_gfx_version", lambda addr: real_gfx(addr, str(kfd))), \
+                 mock.patch.object(gs, "device_kind", return_value="Desktop"), \
+                 mock.patch.object(gs, "desktop_env", return_value={}):
+                hw = gs.this_hardware()   # two AMD GPUs: the one with the most memory
+                self.assertEqual((hw["gpu"], hw["gen"], hw["model"]),
+                                 ("amd", "amd-rdna3", "AMD Radeon RX 7900 XT/7900 XTX"))
+                card(2, "0000:01:00.0", "0x10de", "0x2705")
+                gs._HW.clear()
+                hw = gs.this_hardware()   # an NVIDIA card is the one games use
+                self.assertEqual((hw["gpu"], hw["gen"]), ("nvidia", "nvidia-rtx"))
+                self.assertIn("RTX 4070 Ti SUPER", hw["model"])
+            with mock.patch.object(gs, "gpu_cards", return_value=[]), \
+                 mock.patch.object(gs, "device_kind", return_value="Steam Deck"), \
+                 mock.patch.object(gs, "desktop_env", return_value={}):
+                gs._HW.clear()
+                self.assertEqual({k: gs.this_hardware()[k] for k in ("gpu", "gen", "model")},
+                                 {"gpu": "deck", "gen": "amd-rdna2", "model": "Steam Deck"})
+
+    def test_options_for_another_gpu_generation_are_hidden(self):
+        ok = gs.need_ok
+        rtx, gtx = {"gpu": "nvidia", "gen": "nvidia-rtx"}, {"gpu": "nvidia", "gen": "nvidia-gtx"}
+        self.assertTrue(ok("nvidia-rtx", rtx))
+        self.assertFalse(ok("nvidia-rtx", gtx))                   # no DLSS on a GTX card
+        self.assertTrue(ok("nvidia-rtx", {"gpu": "nvidia", "gen": ""}))   # unknown: not hidden
+        self.assertTrue(ok("nvidia", gtx))
+        self.assertFalse(ok("amd", rtx))
+        self.assertTrue(ok("amd-rdna4", {"gpu": "amd", "gen": "amd-rdna4"}))
+        self.assertFalse(ok("amd-rdna4", {"gpu": "amd", "gen": "amd-rdna3"}))
+        self.assertFalse(ok("amd-rdna4", {"gpu": "deck", "gen": "amd-rdna2"}))
+        self.assertTrue(ok("amd", {"gpu": "deck", "gen": "amd-rdna2"}))
+        self.assertTrue(ok("wayland", gtx) and ok("tool:mangohud", gtx) and ok("", gtx))
+
+    def test_same_generation_first_then_brand(self):
+        rtx, gtx = "NVIDIA GeForce RTX 3070", "NVIDIA GeForce GTX 1080"
+        self.write_index([pdb_report(42, self.NOW, gpu=rtx, lo="PROTON_DLSS_UPGRADE=1 %command%")] * 12
+                         + [pdb_report(42, self.NOW, gpu=gtx, lo="PROTON_USE_WINED3D=1 %command%")] * 3)
+        with mock.patch.object(gs, "desktop_env", return_value={}):
+            v = gs.launch_tips_view("42", self.cfg, "")
+            self.assertEqual((v["gpu"], v["working"], v["my_gen"]), ("nvidia-rtx", 12, "NVIDIA RTX"))
+            self.assertEqual([g[0]["token"] for g in v["groups"]], ["PROTON_DLSS_UPGRADE=1"])
+            gs._HW.update(gen="nvidia-gtx", model="NVIDIA GeForce GTX 1080")
+            v = gs.launch_tips_view("42", self.cfg, "")   # only 3 GTX reports: all NVIDIA players
+            self.assertEqual((v["gpu"], v["working"], v["my_gen"]), ("nvidia", 15, "NVIDIA GTX and older"))
+            self.assertEqual([g[0]["token"] for g in v["groups"]], ["PROTON_USE_WINED3D=1"])   # no DLSS
+
     def test_off_and_not_downloaded_yet(self):
         self.assertEqual(gs.launch_tips_view("42", {"launch_tips": False}, "")["enabled"], False)
         with mock.patch.object(gs, "pdb_refresh_soon") as soon:
@@ -1702,6 +1805,13 @@ class LaunchTipsTests(FakeSteamCase):
             self.assertFalse(gs.pdb_refresh(self.cfg))            # checked less than a week ago
             gs.pdb_refresh(self.cfg, force=True)
             self.assertEqual(asked, [gs.PDB_LIST_URL])            # same month: no download
+            meta_file = gs.CACHE_DIR / "protondb/meta.json"
+            meta = json.loads(meta_file.read_text())
+            meta_file.write_text(json.dumps({**meta, "format": 1}))   # made by an older gamesync
+            asked.clear()
+            self.assertTrue(gs.pdb_refresh(self.cfg))             # not waiting a week for that
+            self.assertEqual(asked, [gs.PDB_LIST_URL, gs.PDB_RAW_URL + "reports_nov1_2026.tar.gz"])
+            self.assertEqual(json.loads(meta_file.read_text())["format"], gs.PDB_FORMAT)
         self.assertFalse(gs.pdb_refresh({"launch_tips": False}, force=True))
 
 
