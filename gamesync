@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.16.2"
+VERSION = "0.17.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -3997,23 +3997,55 @@ def add_launch_tips(opts: str, tokens: list[str]) -> str:
     return "" if out == "%command%" else out
 
 
-def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: bool, preview: bool) -> dict:
-    """Add suggested options to a game's Launch Options (only ones gamesync suggested)."""
+def remove_launch_tips(opts: str, tokens: list[str]) -> str:
+    """Launch Options without these tokens (settings, wrappers or game options); the rest stays as
+    it was. gamesync's own `gamesync run` is never touched."""
+    out = opts or ""
+    for tok in tokens:
+        if "=" in tok and not tok.startswith(("-", "+")):
+            name = tok.split("=", 1)[0]
+            pat = re.compile(rf"(?:(?<=\s)|^){re.escape(name)}=(?:'[^']*'|\"[^\"]*\"|\S)*(?=\s|$)")
+
+            def drop(m: re.Match) -> str:
+                try:
+                    return "" if shlex.split(m.group(0)) == [tok] else m.group(0)
+                except ValueError:
+                    return m.group(0)
+            out = pat.sub(drop, out)
+        else:
+            words = r"\s+".join(re.escape(w) for w in tok.split())
+            out = re.sub(rf"(?:(?<=\s)|^){words}(?=\s|$)", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    if uses_gamesync(opts) and not uses_gamesync(out):
+        raise GameSyncError("That would also remove gamesync from the Launch Options")
+    return "" if out == "%command%" else out
+
+
+def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: bool, preview: bool,
+                      remove: list[str] | None = None) -> dict:
+    """Add suggested options to a game's Launch Options, or take out ones in use (only options
+    gamesync lists for this game)."""
     if not str(app).isdigit():
         raise GameSyncError("Unknown game")
     app = str(app)
     game = Game(app, cfg)
     opts = launch_options(game.localconfig).get(app, "")
     view = launch_tips_view(app, cfg, opts)
-    allowed = {c["token"] for g in view.get("groups", []) for c in g if c["ok"]}
+    shown = [c for g in view.get("groups", []) for c in g]
+    allowed = {c["token"] for c in shown if c["ok"]}
+    removable = {c["token"] for c in shown if c["in_use"]}
     tokens = [str(t) for t in dict.fromkeys(tokens or [])]
-    bad = [t for t in tokens if t not in allowed]
+    remove = [str(t) for t in dict.fromkeys(remove or [])]
+    bad = [t for t in tokens if t not in allowed] + [t for t in remove if t not in removable]
     if bad:
         raise GameSyncError("Not a suggested option: " + ", ".join(bad[:3]))
     if len({t.split("=", 1)[0] for t in tokens if "=" in t}) != len([t for t in tokens if "=" in t]):
         raise GameSyncError("Pick one value per setting")
-    new = add_launch_tips(opts, tokens)
-    if preview or not tokens:
+
+    def edit(cur: str) -> str:
+        return add_launch_tips(remove_launch_tips(cur, remove), tokens) if remove else add_launch_tips(cur, tokens)
+    new = edit(opts)
+    if preview or not (tokens or remove):
         return {"options": new, "changed": new != opts}
     if app in games_running():
         raise GameSyncError(f"{game.name} is running on this PC. Close it first.")
@@ -4024,7 +4056,7 @@ def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: boo
         def work():
             with steam_closed(restart_steam, f"change the Launch Options of {game.name}"):
                 cur = launch_options(game.localconfig).get(app, "")   # again, Steam is closed now
-                value = add_launch_tips(cur, tokens)
+                value = edit(cur)
                 set_launch_options(game, value)
                 log(f"{game.name}: Launch Options set to: {value or '(empty)'}")
         lines = captured(work)
@@ -4360,11 +4392,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 cache.drop()
                 return self._json(200, {"ok": True, "message": f"Using {remote}"})
             m = re.fullmatch(r"/api/games/(\d+)/launch-options", path)
-            if m:   # add suggested launch options (or just preview the result)
+            if m:   # add suggested launch options / take out ones in use (or just preview the result)
                 preview = bool(body.get("preview"))
                 try:
                     res = apply_launch_tips(m.group(1), list(body.get("tokens") or []), cfg,
-                                            bool(body.get("restart_steam")), preview)
+                                            bool(body.get("restart_steam")), preview,
+                                            remove=list(body.get("remove") or []))
                 finally:
                     if not preview:
                         cache.drop()

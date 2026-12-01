@@ -1655,6 +1655,18 @@ class LaunchTipsTests(FakeSteamCase):
         self.assertEqual(add("MANGOHUD=1 %command%", ["MANGOHUD=1"]), "MANGOHUD=1 %command%")
         self.assertEqual(shlex.split(add(run, ["WINEDLLOVERRIDES=a=n;b=n"]))[0], "WINEDLLOVERRIDES=a=n;b=n")
 
+    def test_removing_options_keeps_the_rest(self):
+        rm = gs.remove_launch_tips
+        cur = "PROTON_ENABLE_WAYLAND=1 MANGOHUD=1 /home/u/.local/bin/gamesync run gamemoderun %command% --steamless -dx11"
+        self.assertEqual(rm(cur, ["MANGOHUD=1", "gamemoderun", "-dx11"]),
+                         "PROTON_ENABLE_WAYLAND=1 /home/u/.local/bin/gamesync run %command% --steamless")
+        self.assertEqual(rm("MANGOHUD=1 %command%", ["MANGOHUD=1"]), "")
+        self.assertEqual(rm("A_X=10 A_X=1 %command%", ["A_X=1"]), "A_X=10 %command%")   # only that value
+        self.assertEqual(rm("WINEDLLOVERRIDES='a=n;b=n' %command%", ["WINEDLLOVERRIDES=a=n;b=n"]), "")
+        self.assertEqual(rm("%command% -dx11x", ["-dx11"]), "%command% -dx11x")
+        with self.assertRaisesRegex(gs.GameSyncError, "remove gamesync"):
+            rm("gamesync run %command%", ["run"])
+
     def test_view_and_apply(self):
         reports = ([pdb_report(42, self.NOW, lo="PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_NVAPI=1 %command%")] * 6
                    + [pdb_report(42, self.NOW, lo="PROTON_ENABLE_NVAPI=0 gamemoderun mangohud %command%")] * 3
@@ -1683,6 +1695,10 @@ class LaunchTipsTests(FakeSteamCase):
             prev = gs.apply_launch_tips("42", ["PROTON_ENABLE_WAYLAND=1"], self.cfg, True, preview=True)
             self.assertEqual(prev["options"], "PROTON_ENABLE_WAYLAND=1 MANGOHUD=1 gamesync run %command%")
             self.assertEqual(gs.launch_options(self.lc)["42"], "MANGOHUD=1 gamesync run %command%")  # preview only
+            prev = gs.apply_launch_tips("42", ["PROTON_ENABLE_WAYLAND=1"], self.cfg, True, True, remove=["MANGOHUD=1"])
+            self.assertEqual(prev["options"], "PROTON_ENABLE_WAYLAND=1 gamesync run %command%")
+            with self.assertRaisesRegex(gs.GameSyncError, "Not a suggested option"):   # only options in use
+                gs.apply_launch_tips("42", [], self.cfg, True, True, remove=["PROTON_ENABLE_WAYLAND=1"])
 
             links, running = [], [True]
 

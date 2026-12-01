@@ -1038,19 +1038,19 @@ function launchTips(g) {
   if (x.anticheat) {
     kids.push(h("div.xnote", "Players say anti-cheat blocks part of this game (often online play). Launch options can't fix that."));
   }
-  const picks = [];   // [token, checkbox, group]
+  const picks = [];   // [token, checkbox, group, in use now]
   const rows = [];
   for (const grp of x.groups) {
     const alt = grp.length > 1;
     for (const c of grp) {
-      const box = h("input", { type: "checkbox", disabled: c.in_use || !c.ok, "aria-label": c.token });
+      const box = h("input", { type: "checkbox", disabled: !c.in_use && !c.ok, "aria-label": c.token });
       box.checked = c.in_use;
-      if (!c.in_use && c.ok) picks.push([c.token, box, c.group]);
-      const sub = c.in_use ? null
+      if (c.in_use || c.ok) picks.push([c.token, box, c.group, c.in_use]);
+      const sub = c.in_use ? "Uncheck to take it out."
         : !c.ok ? c.why
         : c.other_value_in_use ? "You use another value now; this one replaces it."
         : alt ? "Players disagree on this one: pick one value at most." : null;
-      rows.push(h("label.xrow" + (c.ok && !c.in_use ? "" : ".off"),
+      rows.push(h("label.xrow" + (c.ok || c.in_use ? "" : ".off"),
         box,
         h("div.xtext", h("code", { title: c.token }, c.token),
           h("div.xsub", c.explain), sub ? h("div.xsub.warnish", sub) : null),
@@ -1064,16 +1064,17 @@ function launchTips(g) {
   }
   kids.push(h("div.xlist", ...rows));
   const preview = h("code.tip-preview", x.current || "—");
-  const add = h("button.btn.small.primary", { type: "button" }, "Add to Launch Options");
-  const chosen = () => picks.filter(([, b]) => b.checked).map(([t]) => t);
+  const add = h("button.btn.small.primary", { type: "button" }, "Save Launch Options");
+  const chosen = () => picks.filter(([, b, , used]) => b.checked && !used).map(([t]) => t);
+  const dropped = () => picks.filter(([, b, , used]) => !b.checked && used).map(([t]) => t);
   let seq = 0;
   const update = async () => {
-    const tokens = chosen();
-    add.disabled = !tokens.length;
-    if (!tokens.length) { preview.textContent = x.current || "—"; return; }
+    const tokens = chosen(), remove = dropped();
+    add.disabled = !tokens.length && !remove.length;
+    if (add.disabled) { preview.textContent = x.current || "—"; return; }
     const mine = ++seq;
     try {
-      const r = await api(`/api/games/${g.app}/launch-options`, { tokens, preview: true });
+      const r = await api(`/api/games/${g.app}/launch-options`, { tokens, remove, preview: true });
       if (mine === seq) preview.textContent = r.options || "—";
     } catch (e) { if (mine === seq) preview.textContent = e.message; }
   };
@@ -1087,13 +1088,13 @@ function launchTips(g) {
   }
   add.disabled = true;
   add.addEventListener("click", async () => {
-    const tokens = chosen();
+    const tokens = chosen(), remove = dropped();
     const steamOpen = overview?.steam_running;
     if (!(await confirmBox("Change the Launch Options?",
       `${g.name} will start with:\n${preview.textContent}`
       + (steamOpen ? "\n\nSteam closes and opens again to save them." : "")
-      + "\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).", "Change"))) return;
-    const r = await run(add, () => api(`/api/games/${g.app}/launch-options`, { tokens, restart_steam: true }));
+      + "\n\nIf the game gets worse, uncheck the option here again.", "Change"))) return;
+    const r = await run(add, () => api(`/api/games/${g.app}/launch-options`, { tokens, remove, restart_steam: true }));
     if (!r) return;
     toast(r.message.split("\n").map((l) => l.charAt(0).toUpperCase() + l.slice(1)).join("\n"));
     openDetail(g.app, true);

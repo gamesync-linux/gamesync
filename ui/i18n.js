@@ -566,13 +566,15 @@
       "Nenhuma opção se destaca: a maioria dos jogadores com {g} joga sem mudanças.",
     "Now:": "Agora:",
     "After:": "Depois:",
-    "Add to Launch Options": "Adicionar às opções de inicialização",
+    "Save Launch Options": "Salvar opções de inicialização",
+    "Uncheck to take it out.": "Desmarque para tirar.",
+    "That would also remove gamesync from the Launch Options": "Isso também tiraria o gamesync das opções de inicialização",
     "Change the Launch Options?": "Mudar as opções de inicialização?",
     "Change": "Mudar",
-    "{g} will start with:\n{o}\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).":
-      "{g} vai iniciar com:\n{o}\n\nSe o jogo piorar, tire a opção no Steam (clique direito no jogo → Propriedades).",
-    "{g} will start with:\n{o}\n\nSteam closes and opens again to save them.\n\nIf the game gets worse, remove the option in Steam (right-click the game → Properties).":
-      "{g} vai iniciar com:\n{o}\n\nO Steam fecha e abre de novo para salvar.\n\nSe o jogo piorar, tire a opção no Steam (clique direito no jogo → Propriedades).",
+    "{g} will start with:\n{o}\n\nIf the game gets worse, uncheck the option here again.":
+      "{g} vai iniciar com:\n{o}\n\nSe o jogo piorar, desmarque a opção aqui de novo.",
+    "{g} will start with:\n{o}\n\nSteam closes and opens again to save them.\n\nIf the game gets worse, uncheck the option here again.":
+      "{g} vai iniciar com:\n{o}\n\nO Steam fecha e abre de novo para salvar.\n\nSe o jogo piorar, desmarque a opção aqui de novo.",
     "closing Steam to change the Launch Options of {g}": "fechando o Steam para mudar as opções de inicialização de {g}",
     "Launch option tips turned on": "Dicas de opções de inicialização ligadas",
     "Launch option tips turned off": "Dicas de opções de inicialização desligadas",

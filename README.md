@@ -237,15 +237,17 @@ has a short explanation and how many players used it.
 - It also checks whether your desktop is Wayland and whether MangoHud and GameMode are
   installed; options that need something missing are shown but can't be picked.
 - When players disagree (`PROTON_ENABLE_NVAPI=1` and `=0`), both are shown and you can pick one.
-- Check the ones you want and press **Add to Launch Options**. Your options and
+- Check the ones you want and press **Save Launch Options**. Your options and
   `gamesync run` stay; settings go at the start, `gamemoderun` right before the game, game
   options at the end. Steam closes and opens again if it's open. Nothing is ever changed
   without you pressing the button.
+- Options from the list that you already use are checked (**in use**); uncheck one and
+  press the button to take it out again. The rest of your options and `gamesync run` stay.
 - Only safe kinds of options are suggested: settings for Proton, DXVK, VKD3D, Wine, the
   graphics drivers and MangoHud, `gamemoderun`, and simple game options. Never anything
   with a file path, `LD_PRELOAD`, logging, or another program.
-- These are tips from other players, not guarantees. If a game gets worse, remove the option
-  in Steam (right-click the game → Properties).
+- These are tips from other players, not guarantees. If a game gets worse, uncheck the option
+  there again (or remove it in Steam: right-click the game → Properties).
 
 ProtonDB publishes all its reports once a month
 ([protondb-data](https://github.com/bdefore/protondb-data), Open Database License). Once a
