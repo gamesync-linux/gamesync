@@ -630,7 +630,7 @@ async function refresh(force = false) {
       try { localStorage.setItem(LANG_KEY, overview.lang); } catch (e) { /* private window */ }
       if (gsI18n.pick(overview.lang) !== LANG) { location.reload(); return; }
     }
-    renderChips(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
+    renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
     tick();
   } catch (e) {
@@ -1286,6 +1286,140 @@ function achievements(g) {
     list,
   ];
 }
+
+// ---------- the bell: what needs you right now
+function renderBell(o) {
+  const n = (o.needs || []).length, c = $("#bell-count");
+  c.hidden = !n;
+  c.textContent = n > 9 ? "9+" : String(n);
+  $("#bell").classList.toggle("has", !!n);
+  $("#bell").classList.toggle("err", (o.needs || []).some((x) => x.level === "err"));
+  if (!$("#bell-pop").hidden) fillBell(o);
+}
+
+function fillBell(o) {
+  const needs = o.needs || [];
+  const close = () => { $("#bell-pop").hidden = true; $("#bell").setAttribute("aria-expanded", "false"); };
+  const rows = needs.map((x) => {
+    const btns = [];
+    if (x.action === "open" && x.app) {
+      const b = h("button.btn.small.primary", { type: "button" }, "Open");
+      b.addEventListener("click", () => { close(); openDetail(x.app); });
+      btns.push(b);
+    } else if (x.action === "setup" && x.app) {
+      const b = h("button.btn.small.primary", { type: "button" }, icon("wrench"), "Set up");
+      if (o.steam_running) { b.disabled = true; b.title = T("Close Steam first: Steam rewrites Launch Options when it exits"); }
+      b.addEventListener("click", () => act(x.app, "setup", {}, b));
+      btns.push(b);
+    }
+    if (x.can_dismiss) {
+      const d = h("button.btn.small.subtle-danger", { type: "button", "aria-label": "Dismiss", title: "Dismiss" }, icon("x"));
+      d.addEventListener("click", async () => { if (await run(d, () => api("/api/needs/dismiss", { key: x.key }))) refresh(); });
+      btns.push(d);
+    }
+    return h("div.need." + x.level, h("span.dot"),
+      h("div.text", h("strong", x.title), h("span", x.text)), h("div.need-buttons", ...btns));
+  });
+  const all = h("button.linkish", { type: "button" }, "See all activity");
+  all.addEventListener("click", () => { close(); openActivity(); });
+  $("#bell-pop").replaceChildren(h("div.pop-head", "Needs you"),
+    ...(rows.length ? rows : [h("div.empty", "Nothing needs you. All good.")]), h("div.pop-foot", all));
+}
+
+$("#bell").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("#bell-pop"), open = pop.hidden;
+  pop.hidden = !open;
+  $("#bell").setAttribute("aria-expanded", String(open));
+  if (open && overview) fillBell(overview);
+});
+document.addEventListener("click", (e) => {
+  if (!$("#bell-pop").hidden && !e.target.closest(".bell-wrap")) { $("#bell-pop").hidden = true; $("#bell").setAttribute("aria-expanded", "false"); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#bell-pop").hidden) { $("#bell-pop").hidden = true; $("#bell").setAttribute("aria-expanded", "false"); $("#bell").focus(); }
+});
+
+// ---------- activity: everything gamesync did, all games, all PCs
+const ACT_KINDS = [["", "Everything"], ["sync", "Syncs"], ["play", "Play"], ["backup", "Backups"], ["problem", "Problems"]];
+const act_ = { app: "", kind: "", events: [], more: false, games: [] };
+const fmtWeekday = new Intl.DateTimeFormat(LOCALE, { weekday: "long", day: "numeric", month: "long" });
+
+function dayLabel(ts) {
+  const d = new Date(ts * 1000), today = new Date(); today.setHours(0, 0, 0, 0);
+  if (d >= today) return T("Today");
+  if (d >= today - 86400000) return T("Yesterday");
+  return fmtWeekday.format(d);
+}
+
+async function loadActivity(more = false) {
+  const q = new URLSearchParams();
+  if (act_.app) q.set("app", act_.app);
+  if (act_.kind) q.set("kind", act_.kind);
+  if (more && act_.events.length) q.set("before", String(act_.events[act_.events.length - 1].t));
+  const r = await api(`/api/activity?${q}`);
+  act_.events = more ? act_.events.concat(r.events) : r.events;
+  act_.more = r.more;
+  if (!act_.app && !act_.kind) act_.games = r.games;
+}
+
+function activityRow(e) {
+  const text = e.kind === "session" ? T(`Played ${dur(Math.max(1, e.seconds / 60))}`) : T(e.text || e.kind);
+  const pc = e.mine ? h("span.pc.mine", "this PC") : e.pc_name ? h("span.pc", e.pc_name) : null;
+  const name = h("button.linkish.game", { type: "button" }, document.createTextNode(e.name));
+  name.addEventListener("click", () => { $("#activity").close(); openDetail(e.app); });
+  return h("div.ev-row." + (e.level || "ok") + ".k-" + e.kind,
+    h("time", fmtTime.format(new Date(e.t * 1000))), h("span.dot"),
+    h("div.what", name, h("span", text)), pc);
+}
+
+function renderActivity() {
+  const dlg = $("#activity");
+  const close = h("button.btn.small", { type: "button", "aria-label": "Close" }, icon("x"));
+  close.addEventListener("click", () => dlg.close());
+  const pick = h("select", { "aria-label": "Game" }, h("option", { value: "" }, "All games"),
+    ...act_.games.map((g) => h("option", { value: g.app }, document.createTextNode(g.name))));
+  pick.value = act_.app;
+  pick.addEventListener("change", async () => { act_.app = pick.value; await loadActivity(); renderActivity(); });
+  const kinds = h("div.seg", { role: "group", "aria-label": "Show" }, ...ACT_KINDS.map(([id, label]) => {
+    const b = h("button", { type: "button", "aria-pressed": String(act_.kind === id) }, label);
+    b.addEventListener("click", async () => { act_.kind = id; await loadActivity(); renderActivity(); });
+    return b;
+  }));
+  const list = h("div.ev-list");
+  let day = "";
+  for (const e of act_.events) {
+    const d = dayLabel(e.t);
+    if (d !== day) { day = d; list.append(h("div.ev-day", document.createTextNode(d))); }
+    list.append(activityRow(e));
+  }
+  if (!act_.events.length) list.append(h("div.empty", act_.kind || act_.app ? "Nothing here yet." :
+    "Nothing yet. Play a game and its syncs show up here."));
+  if (act_.more) {
+    const more = h("button.btn.small", { type: "button" }, "Show more");
+    more.addEventListener("click", async () => {
+      const keep = list.scrollTop;
+      if (await run(more, () => loadActivity(true))) { renderActivity(); $("#activity .ev-list").scrollTop = keep; }
+    });
+    list.append(h("div.ev-more", more));
+  }
+  dlg.replaceChildren(h("div.act-head", h("h2", "Activity"),
+    h("span.muted", "On all your PCs: syncs, play sessions, backups and problems"), close),
+    h("div.act-filters", pick, kinds), list);
+}
+
+async function openActivity(app = "") {
+  const dlg = $("#activity");
+  act_.app = app; act_.kind = "";
+  if (!dlg.open) {
+    dlg.replaceChildren(h("div.act-head", h("h2", "Activity")), h("div.ev-list", h("div.muted", "Loading…")));
+    dlg.showModal();
+  }
+  try { await loadActivity(); } catch (e) { toast(e.message, true); dlg.close(); return; }
+  renderActivity();
+}
+$("#activity-btn").addEventListener("click", () => openActivity());
+$("#activity").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 
 // ---------- start
 $("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));

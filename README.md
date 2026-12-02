@@ -152,6 +152,8 @@ What is stored in the cloud, per game:
   stats.bin        achievements (Steam's own format)
   extra.json       {"locations": [{"key": "winAppData/Game/Saves", "kind": "dir"}]}  (only when chosen)
   extra/           the other save folders, by place: extra/winAppData/Game/Saves/...
+  activity.json    what each PC did with this game (uploads, downloads, backups…; newest 300)
+  named.json       names of the backups you named
   playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played},
                     "sessions": [{start, seconds, pc}, ... the newest 1000]}
   meta.json        save revision, which PC uploaded it, when, how many files / bytes
@@ -186,6 +188,12 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
 - **Your games**: cover art, sync status ("In sync", "Newer saves in cloud", "Open on laptop",
   "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
   the right button for each case (Sync now, Download, Set up, Remove lock).
+- **Activity** (top of the page): everything gamesync did on all your PCs, newest first —
+  uploads, downloads, play sessions, new achievements, backups and problems — filtered by game
+  or kind.
+- **The bell** next to it counts what needs you (a "which saves?" choice, a held upload, a game
+  started without gamesync, a failed sync, a lock left behind) with a button to deal with each.
+  The same list is at the top of the panel inside Steam.
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
   up first), **Back up now** to keep a backup under your own name ("before the final boss";
   gamesync never deletes those, you can), what gamesync did on this PC, and the full achievement list with unlock dates

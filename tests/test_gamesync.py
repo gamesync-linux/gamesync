@@ -420,6 +420,61 @@ class SafetyHelperTests(unittest.TestCase):
         self.assertTrue(gs.launched_by_gamesync([["python3", "/x/gamesync", "run", "%command%"]]))
         self.assertFalse(gs.launched_by_gamesync([["python3", "/x/gamesync", "serve"]]))
 
+    def test_bell_items(self):
+        old = gs.STATE_DIR
+        gs.STATE_DIR = Path(tempfile.mkdtemp())
+        try:
+            game = mock.MagicMock(app="7", name="Seven")
+            game.name = "Seven"
+            gs.record(game, "outside", "Started without gamesync", "warn", cloud=False)
+            gs.record(game, "failed", "Upload failed: x", "err", cloud=False)
+            base = {"installed": True, "configured": False, "lock": None, "saves": {"cloud_rev": 3,
+                    "cloud_host": "laptop", "files": 1, "cloud_files": 12}}
+            games = [{**base, "app": "7", "name": "Seven", "state": "not-setup"},
+                     {**base, "app": "8", "name": "Eight", "state": "conflict", "configured": True},
+                     {**base, "app": "9", "name": "Nine", "state": "held", "configured": True},
+                     {**base, "app": "10", "name": "Ten", "state": "elsewhere", "configured": True,
+                      "lock": {"host": "laptop", "time": gs.now() - 8 * 3600}}]
+            checks = [{"id": "cloud", "level": "error", "title": "Can't reach the cloud", "detail": "x"},
+                      {"id": "engine", "level": "info", "title": "Fast", "detail": ""}]
+            needs = gs.needs_you(games, checks)
+            self.assertEqual([n["key"].split(":")[0] for n in needs],
+                             ["outside", "failed", "conflict", "held", "lock", "check"])
+            self.assertFalse(next(n for n in needs if n["key"].startswith("conflict"))["can_dismiss"])
+            # an upload after the failure clears it; setting the game up clears "outside"
+            gs.record(game, "upload", "Uploaded saves (rev 4)", cloud=False)
+            games[0]["configured"] = True
+            self.assertEqual([n["key"].split(":")[0] for n in gs.needs_you(games, [])], ["conflict", "held", "lock"])
+            gs.dismiss_need(next(n["key"] for n in gs.needs_you(games, []) if n["key"].startswith("lock")))
+            self.assertEqual([n["key"].split(":")[0] for n in gs.needs_you(games, [])], ["conflict", "held"])
+            with self.assertRaises(gs.GameSyncError):
+                gs.dismiss_need("held:9:3")
+        finally:
+            shutil.rmtree(gs.STATE_DIR, ignore_errors=True)
+            gs.STATE_DIR = old
+
+    def test_events_are_written_once_per_batch(self):
+        rem = FakeRemote()
+        rem.cat_calls = 0
+        game = FakeGame(rem)
+        old = gs.STATE_DIR
+        gs.STATE_DIR = Path(tempfile.mkdtemp())
+        try:
+            with mock.patch.object(gs, "_cloud_append") as append:
+                with gs.batched_events(game):
+                    gs.record(game, "upload", "Uploaded saves (rev 1)")
+                    gs.record(game, "achievements", "+1 achievement (1 unlocked)")
+                    gs.record(game, "held", "Upload held", "warn", cloud=False)
+                    append.assert_not_called()
+                self.assertEqual(append.call_count, 1)
+                self.assertEqual([e["kind"] for e in append.call_args[0][1]], ["upload", "achievements"])
+            self.assertEqual([e["kind"] for e in gs.local_events()], ["upload", "achievements", "held"])
+            gs._cloud_append(game, [{"t": 1, "kind": "x"}] * (gs.ACTIVITY_KEEP + 5))
+            self.assertEqual(len(rem.files["42/activity.json"]["events"]), gs.ACTIVITY_KEEP)
+        finally:
+            shutil.rmtree(gs.STATE_DIR, ignore_errors=True)
+            gs.STATE_DIR = old
+
     def test_named_backups_are_never_pruned(self):
         b = gs.parse_backup("20260101-120000-named")
         self.assertEqual((b["named"], b["kept"], b["rev"]), (True, False, None))
@@ -645,6 +700,26 @@ class RunEndToEndTests(unittest.TestCase):
         watch = gs.OutsideSessions({"remote": str(self.cloud)}, lambda: ["42"], procs=lambda: procs)
         self.assertEqual(watch.tick(), [])
         self.assertEqual(self.notes, [])
+
+    # ---- v0.21: activity from both PCs
+    def test_activity_shows_both_pcs(self):
+        write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text({!r})"
+        cfg = {"remote": str(self.cloud)}
+        saves_a = self.use_pc("pc-a")
+        with mock.patch.dict(gs._PC, {"id": "aaaa", "name": "pc-a", "os": "Omarchy", "device": "Desktop"}):
+            self.assertEqual(self.run_game(write.format(str(saves_a), "a")), 0)
+        saves_b = self.use_pc("pc-b")
+        with mock.patch.dict(gs._PC, {"id": "bbbb", "name": "pc-b", "os": "SteamOS", "device": "Steam Deck"}):
+            self.assertEqual(self.run_game(write.format(str(saves_b), "b")), 0)
+            feed = gs.activity_feed(cfg, gs.CloudCache())
+        seen = [(e["kind"], e["pc_name"], e["mine"]) for e in feed["events"] if e["kind"] != "session"]
+        self.assertIn(("upload", "pc-b", True), seen)
+        self.assertIn(("download", "pc-b", True), seen)
+        self.assertIn(("upload", "pc-a", False), seen)          # from the cloud: the other PC's
+        self.assertEqual(sum(1 for k, pc, _ in seen if k == "upload" and pc == "pc-b"), 1)   # not doubled
+        cloud = json.loads((self.cloud / "42/activity.json").read_text())["events"]
+        self.assertEqual([(e["kind"], e["pc_name"]) for e in cloud],
+                         [("upload", "pc-a"), ("download", "pc-b"), ("upload", "pc-b")])
 
     # ---- v0.20: named backups
     def test_named_backup_restore_and_delete(self):
@@ -1663,6 +1738,29 @@ class DashboardServerTests(FakeSteamCase):
         status, img, r = self.req("GET", "/api/games/42/art/header")
         self.assertEqual((status, r.getheader("Content-Type")), (200, "image/jpeg"))
         self.assertEqual(self.req("GET", "/api/games/42/art/../../etc")[0], 404)
+
+    def test_activity_page_and_bell(self):
+        old_state = gs.STATE_DIR
+        gs.STATE_DIR = self.tmp / "own-state"      # only this test's events
+        self.addCleanup(setattr, gs, "STATE_DIR", old_state)
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)
+        status, r, _ = self.req("GET", "/api/activity")
+        self.assertEqual(status, 200, r)
+        self.assertEqual([(e["kind"], e["text"], e["mine"]) for e in r["events"]],
+                         [("upload", "Uploaded saves (rev 1)", True)])
+        self.assertEqual(r["games"], [{"app": "42", "name": "Test Game"}])
+        self.assertEqual(self.req("GET", "/api/activity?kind=problem")[1]["events"], [])
+        self.assertEqual(self.req("GET", "/api/activity?app=999")[1]["events"], [])
+        cloud = json.loads((Path(self.cfg["remote"]) / "42/activity.json").read_text())
+        self.assertEqual([e["kind"] for e in cloud["events"]], ["upload"])
+        gs.record(game, "failed", "Upload failed: offline", "err", cloud=False)
+        status, o, _ = self.req("GET", "/api/overview")
+        self.assertEqual([n["title"] for n in o["needs"]], ["Sync failed"])
+        key = o["needs"][0]["key"]
+        self.assertEqual(self.req("POST", "/api/needs/dismiss", {"key": key})[0], 200)
+        self.assertEqual(self.req("GET", "/api/overview")[1]["needs"], [])
+        self.assertEqual(self.req("POST", "/api/needs/dismiss", {"key": "conflict:42:3"})[0], 409)
 
     def test_restore_backup(self):
         game = gs.Game("42", self.cfg)

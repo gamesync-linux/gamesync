@@ -878,6 +878,37 @@
         if (c.detail) box.appendChild(h("span", null, c.detail));
         body.appendChild(box);
       });
+      // the bell's list ("Needs you"); system problems are shown just above already
+      var needs = (last.needs || []).filter(function (x) { return x.key.indexOf("check:") !== 0; });
+      if (needs.length) body.appendChild(h("div", "gs-section", "Needs you"));
+      needs.forEach(function (x) {
+        var box = h("div", "gs-check" + (x.level === "err" ? " error" : ""));
+        box.appendChild(h("b", null, x.title));
+        box.appendChild(h("span", null, x.text));
+        var row = h("div", "gs-actions");
+        if (x.app) {
+          var show = h("button", "gs-btn primary", "Show");
+          show.type = "button";
+          show.addEventListener("click", function () {
+            focusApp = x.app;
+            expanded[x.app] = true;
+            loadDetail(x.app);
+            render();
+          });
+          row.appendChild(show);
+        }
+        if (x.can_dismiss) {
+          var dis = h("button", "gs-btn", "Dismiss");
+          dis.type = "button";
+          dis.addEventListener("click", function () {
+            dis.disabled = true;
+            call("POST", "/api/needs/dismiss", { key: x.key }).then(refresh, refresh);
+          });
+          row.appendChild(dis);
+        }
+        if (row.children.length) box.appendChild(row);
+        body.appendChild(box);
+      });
       var games = last.games || [];
       if (games.length) {
         body.appendChild(h("div", "gs-section", games.length === 1 ? "Synced game" : "Synced games"));

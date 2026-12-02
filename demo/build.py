@@ -367,13 +367,13 @@ def build():
         demo_history(gs, game, real_now)
 
         if g["story"] == "cloud-newer":   # the laptop played after this PC's last sync
-            seen = game.state().get("rev")
+            before_state, older = game.state(), (game.saves / "slot1.sav").read_bytes()
             t = real_now - 40 * 60
             gs.now, gs._DEMO_HOST = (lambda: t), "laptop"
             (game.saves / "slot1.sav").write_bytes(os.urandom(2048))
             gs.push_saves(game)
-            game.save_state(rev=seen)
-            (game.saves / "slot1.sav").write_bytes(os.urandom(2048))   # this PC still has the older save
+            game.save_state(**before_state)                    # this PC still saw the older revision…
+            (game.saves / "slot1.sav").write_bytes(older)      # …and still has that save
         if g["story"] == "elsewhere":
             game.remote.write_json({"host": "living-room-pc", "pid": 4242, "time": real_now - 25 * 60},
                                    *game.r("lock.json"))

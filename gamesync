@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1092,6 +1092,94 @@ def saves_digest(folder: Path) -> str:
     return h.hexdigest()
 
 
+# --------------------------------------------------------------------------- activity
+#
+# What gamesync did, for the Activity page and the bell. Every event goes to this PC's
+# activity.jsonl; the ones other PCs care about (uploads, downloads, backups…) also go to the
+# game's activity.json in the cloud (newest ACTIVITY_KEEP), so each PC sees the others'.
+# Play sessions aren't events: they come from playtime.json, which already has every PC's.
+
+ACTIVITY_FILE = "activity.json"
+ACTIVITY_KEEP = 300          # events per game in the cloud
+LOCAL_EVENTS_KEEP = 3000     # events in this PC's activity.jsonl
+_BATCH: dict[str, list] = {}
+_BATCH_LOCK = threading.Lock()
+
+
+def _events_file() -> Path:
+    return STATE_DIR / "activity.jsonl"
+
+
+def record(game: "Game", kind: str, text: str, level: str = "ok", cloud: bool = True, **data) -> None:
+    """Note an event (never fails: activity is nice to have, syncing is what matters)."""
+    if DRY_RUN:
+        return
+    me = this_pc()
+    ev = {"t": now(), "app": game.app, "name": game.name, "pc": me["id"], "pc_name": me["name"],
+          "kind": kind, "text": text, "level": level}
+    ev.update({k: v for k, v in data.items() if v is not None})
+    try:
+        path = _events_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:   # one short line: appends don't mix
+            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        if path.stat().st_size > 1_500_000:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOCAL_EVENTS_KEEP:]
+            write_atomic(path, ("\n".join(lines) + "\n").encode())
+    except OSError:
+        pass
+    if not cloud:
+        return
+    with _BATCH_LOCK:
+        if game.app in _BATCH:
+            _BATCH[game.app].append(ev)
+            return
+    _cloud_append(game, [ev])
+
+
+def _cloud_append(game: "Game", events: list[dict]) -> None:
+    try:
+        d = game.remote.read_json(*game.r(ACTIVITY_FILE)) or {}
+        old = d.get("events") if isinstance(d.get("events"), list) else []
+        game.remote.write_json({"events": (old + events)[-ACTIVITY_KEEP:]}, *game.r(ACTIVITY_FILE))
+    except (GameSyncError, AttributeError) as exc:
+        log(f"{game.name}: couldn't save the activity in the cloud: {exc}", echo=False)
+
+
+@contextlib.contextmanager
+def batched_events(game: "Game"):
+    """Collect this game's cloud events and write them in one go at the end (one read and one
+    write instead of two per event, so the wait around a game stays short)."""
+    with _BATCH_LOCK:
+        nested = game.app in _BATCH
+        if not nested:
+            _BATCH[game.app] = []
+    try:
+        yield
+    finally:
+        if not nested:
+            with _BATCH_LOCK:
+                events = _BATCH.pop(game.app, [])
+            if events:
+                _cloud_append(game, events)
+
+
+def local_events() -> list[dict]:
+    try:
+        lines = _events_file().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[-LOCAL_EVENTS_KEEP:]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and isinstance(e.get("t"), int) and e.get("app"):
+            out.append(e)
+    return out
+
+
 class SavesConflict(GameSyncError):
     """The saves changed on this PC and in the cloud since this PC last synced."""
 
@@ -1182,11 +1270,13 @@ def resolve_conflict(game: "Game", choice: str, meta: dict | None = None,
             keep_copy(game, "local", meta, extra)
             log(f"{game.name}: this PC's saves are kept as a backup in the cloud")
         pull_saves(game, force=True, meta=meta, extra=extra)
+        record(game, "resolved", "Kept the cloud saves; this PC's are kept as a backup")
     elif choice == "local":
         if int(meta.get("rev", 0)):
             keep_copy(game, "cloud", meta, extra)
             log(f"{game.name}: the cloud saves from {meta.get('host', 'another PC')} are kept as a backup")
         push_saves(game, force=True, meta=meta, backed_up=True, extra=extra)
+        record(game, "resolved", "Kept this PC's saves; the cloud's are kept as a backup")
     else:
         raise GameSyncError("Choose cloud or local")
 
@@ -1245,6 +1335,7 @@ def backup_now(game: "Game", label: str) -> str:
     game.remote.write_json(labels, *game.r(NAMED_FILE))
     log(f"{game.name}: backed up " + ("this PC's saves" if source == "pc" else "the cloud saves")
         + f" as \"{label}\" (kept until you delete it)")
+    record(game, "backup", f"Backup \"{label}\" made")
     return name
 
 
@@ -1262,6 +1353,8 @@ def delete_backup(game: "Game", name: str) -> None:
     if b["named"]:
         game.remote.write_json(labels, *game.r(NAMED_FILE))
     log(f"{game.name}: deleted the backup " + (f"\"{label}\"" if label else f"from {human_time(b['time'])}"))
+    record(game, "backup", "Backup " + (f"\"{label}\"" if label else f"from {human_time(b['time'])}")
+           + " deleted")
 
 
 CHOICE_WAIT = 120   # seconds a game launch waits for "which saves?" before starting anyway
@@ -1342,6 +1435,8 @@ def pull_saves(game: Game, force: bool = False, meta: dict | None = None,
         log(f"{game.name}: saves already up to date (rev {rev})")
         return False
     if not force and local_save_files(game, extra) and both_changed(game, meta, extra):
+        record(game, "conflict", f"Saves changed on this PC and on {meta.get('host', 'another PC')}: "
+               "waiting for your choice", "err", cloud=False, rev=rev)
         raise SavesConflict(
             f"{game.name}: the saves changed on this PC and on {meta.get('host', 'another PC')} "
             f"(rev {rev}) since the last sync. Nothing was overwritten. Choose which to keep in "
@@ -1353,6 +1448,7 @@ def pull_saves(game: Game, force: bool = False, meta: dict | None = None,
         pull_extra(game, extra)
     game.save_state(rev=rev, agreed=saves_fingerprint(game, extra), agreed_extra=extra)
     log(f"{game.name}: downloaded saves (rev {rev}, from {meta.get('host', '?')})")
+    record(game, "download", f"Downloaded saves (rev {rev}, from {meta.get('host', '?')})", rev=rev)
     return True
 
 
@@ -1377,11 +1473,15 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
         return False
     if rev > seen and not force:
         if both_changed(game, meta, extra):
+            record(game, "conflict", f"Saves changed on this PC and on {meta.get('host', 'another PC')}: "
+                   "nothing uploaded until you choose", "err", cloud=False, rev=rev)
             notify(f"{game.name}: saves changed on two PCs",
                    f"This PC and {meta.get('host', 'another PC')} both changed the saves since the "
                    "last sync. Nothing was overwritten. Choose which to keep in the gamesync "
                    "dashboard or in Steam (gamesync button).", urgent=True)
         else:
+            record(game, "refused", f"Not uploaded: {meta.get('host', 'another PC')} uploaded newer "
+                   f"saves (rev {rev})", "warn", cloud=False, rev=rev)
             notify(f"{game.name}: cloud has newer saves",
                    f"{meta.get('host', 'Another PC')} uploaded rev {rev} after this PC's last sync. "
                    f"Not uploading. Run 'gamesync pull {game.app}' or 'gamesync push --force {game.app}'.",
@@ -1390,6 +1490,8 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
     files = local_save_files(game, extra)
     size = sum(f.stat().st_size for f in files)
     if not force and shrinks(meta, len(files), size):
+        record(game, "held", f"Upload held: {len(files)} of {meta['files']} save files here", "warn",
+               cloud=False, files=len(files), cloud_files=meta["files"])
         notify(f"{game.name}: upload held",
                f"This PC has {len(files)} save files, the cloud has {meta['files']}. "
                "Files look deleted here, so nothing was uploaded. If that's what you wanted, "
@@ -1408,6 +1510,7 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
     game.remote.write_json(new, *game.r("meta.json"))
     game.save_state(rev=rev + 1, agreed=digest, agreed_extra=extra)
     log(f"{game.name}: uploaded saves (rev {rev + 1})")
+    record(game, "upload", f"Uploaded saves (rev {rev + 1})", rev=rev + 1, files=len(files))
     return True
 
 
@@ -1861,17 +1964,18 @@ def cmd_run(args, cfg) -> int:
             return 1
         lock_checked = True
         # 2. lock the game and download newer saves at the same time
-        try:
-            parallel(lambda: write_lock(game), lambda: pull_saves(game, meta=meta, extra=extra))
-        except SavesConflict:
-            # both PCs changed the saves: never overwrite either, ask which to keep
-            choice = wait_for_choice(game, meta)
-            if choice:
-                resolve_conflict(game, choice, meta=meta, extra=extra)
-                meta = cloud_meta(game)
-            else:
-                log(f"{game.name}: no choice made; playing with this PC's saves, "
-                    "they are not uploaded until you choose")
+        with batched_events(game):
+            try:
+                parallel(lambda: write_lock(game), lambda: pull_saves(game, meta=meta, extra=extra))
+            except SavesConflict:
+                # both PCs changed the saves: never overwrite either, ask which to keep
+                choice = wait_for_choice(game, meta)
+                if choice:
+                    resolve_conflict(game, choice, meta=meta, extra=extra)
+                    meta = cloud_meta(game)
+                else:
+                    log(f"{game.name}: no choice made; playing with this PC's saves, "
+                        "they are not uploaded until you choose")
         synced = True
         local = read_playtime(game.localconfig, app) if game.localconfig.exists() else {"minutes": 0}
         base_play = max(local["minutes"], int(cld_play.get("minutes", 0)))
@@ -1881,6 +1985,7 @@ def cmd_run(args, cfg) -> int:
         if rev:
             backup = bg.submit(backup_cloud_saves, game, rev)
     except GameSyncError as exc:
+        record(game, "failed", f"Cloud sync failed before the game: {exc}", "err", cloud=False)
         notify(f"{game.name}: cloud sync failed", f"Playing without sync. {exc}", urgent=True)
         if lock_checked:   # don't leave our lock behind when we won't sync
             try:
@@ -1917,6 +2022,7 @@ def cmd_run(args, cfg) -> int:
                     log(f"{game.name}: backup during play failed, retrying: {exc}")
             after_game(game, meta, extra, cld_stats, cld_play, base_play, start, end, backed_up)
         except GameSyncError as exc:
+            record(game, "failed", f"Upload failed: {exc}", "err", cloud=False)
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
     bg.shutdown(wait=False)
     return code
@@ -1926,10 +2032,16 @@ def after_game(game: Game, meta: dict, extra: list, cld_stats: dict | None, cld_
                base_play: int, start: int, end: int, backed_up: bool = False) -> None:
     """Steps 4-6 after a game closes: upload, update CloudRedirect's copy, unlock."""
     # 4. upload saves, achievements and playtime at the same time
-    uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up,
-                                                      extra=extra),
-                                   lambda: push_stats(game, cld=cld_stats),
-                                   lambda: push_session_playtime(game, base_play, start, end, cld_play))
+    with batched_events(game):
+        uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up,
+                                                          extra=extra),
+                                       lambda: push_stats(game, cld=cld_stats),
+                                       lambda: push_session_playtime(game, base_play, start, end, cld_play))
+        before, after = count_unlocked(cld_stats or {}), count_unlocked(merge_stats(cld_stats or {},
+                                                                                     local_stats(game)))
+        if after > before:
+            record(game, "achievements", f"+{after - before} achievement{'s' * (after - before != 1)} "
+                   f"({after} unlocked)", count=after - before)
     follow_playtime(game.app, played)   # the service uploads Steam's own number when it's saved
     # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
     #    writes its old copy over Steam's file when Steam next starts
@@ -2035,6 +2147,8 @@ class OutsideSessions:
         sess: dict = {"start": t, "seen": t, "synced": False}
         mark_running(app, True)   # cloud reads slow down, no update checks, like `gamesync run`
         log(f"{game.name}: started without gamesync (its Launch Options don't have it)")
+        record(game, "outside", "Started without gamesync (its Launch Options don't have it)", "warn",
+               cloud=False)
         try:
             lock, meta, cld_stats, cld_play, extra = parallel(
                 lambda: read_lock(game), lambda: cloud_meta(game), lambda: cloud_stats(game),
@@ -2068,6 +2182,7 @@ class OutsideSessions:
             after_game(game, sess["meta"], sess["extra"], sess["cld_stats"], sess["cld_play"],
                        sess["base"], sess["start"], end)
         except GameSyncError as exc:
+            record(game, "failed", f"Upload failed: {exc}", "err", cloud=False)
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
 
 
@@ -2711,6 +2826,134 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
     return checks
 
 
+# --------------------------------------------------------------------------- activity page and bell
+
+ACTIVITY_KINDS = {"sync": {"upload", "download", "resolved", "refused"},
+                  "play": {"session", "achievements", "outside"},
+                  "backup": {"backup", "restore"}}
+NEEDS_DAYS = 14   # how long a problem from the activity stays in the bell
+
+
+def activity_feed(cfg: dict, cache: CloudCache, app: str = "", kind: str = "",
+                  before: int | None = None, limit: int = 60) -> dict:
+    """Newest first: this PC's events, the other PCs' (from the cloud), and every PC's play
+    sessions. `kind`: sync, play, backup or problem."""
+    me = this_pc()["id"]
+    events = [e for e in local_events() if not app or e.get("app") == app]
+    try:
+        tracked = cache.get("apps", lambda: tracked_apps(cfg)) if cfg.get("remote") else []
+    except GameSyncError:
+        tracked = []
+    apps = [app] if app else sorted(set(tracked))
+
+    def cloud_part(a: str) -> list[dict]:
+        game = Game(a, cfg)
+        try:
+            act = cache.get(f"act:{a}", lambda: game.remote.read_json(*game.r(ACTIVITY_FILE)) or {})
+            snap = cache.get(a, lambda: cloud_snapshot(game))
+        except GameSyncError:
+            return []
+        name = (snap.get("meta") or {}).get("name") or game.name
+        out = [e for e in (act.get("events") or []) if isinstance(e, dict) and isinstance(e.get("t"), int)
+               and e.get("pc") != me]
+        play = snap.get("playtime") or {}
+        pcs = play.get("pcs") if isinstance(play.get("pcs"), dict) else {}
+        for x in game_sessions(play):
+            pc = pcs.get(x["pc"]) if isinstance(pcs.get(x["pc"]), dict) else {}
+            out.append({"t": x["start"] + x["seconds"], "app": a, "name": name, "pc": x["pc"],
+                        "pc_name": pc.get("name") or "", "kind": "session", "level": "ok",
+                        "start": x["start"], "seconds": x["seconds"], "text": ""})
+        return out
+    if apps:
+        for part in parallel(*[lambda a=a: cloud_part(a) for a in apps]):
+            events += part
+    seen_keys, unique = set(), []
+    for e in events:   # the same event from this PC's file and the cloud: once
+        key = (e["t"], e.get("app"), e.get("kind"), e.get("pc"), e.get("text"))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique.append(e)
+    events = unique
+    names = {e["app"]: e.get("name") for e in sorted(events, key=lambda e: e["t"]) if e.get("name")}
+    if kind == "problem":
+        events = [e for e in events if e.get("level") in ("warn", "err")]
+    elif kind in ACTIVITY_KINDS:
+        events = [e for e in events if e.get("kind") in ACTIVITY_KINDS[kind]]
+    if before:
+        events = [e for e in events if e["t"] < before]
+    events.sort(key=lambda e: e["t"], reverse=True)
+    page = events[:limit]
+    for e in page:
+        e["mine"] = e.get("pc") == me
+        e["name"] = names.get(e["app"]) or e.get("name") or f"App {e['app']}"
+    return {"events": page, "more": len(events) > limit,
+            "games": sorted(({"app": a, "name": n} for a, n in names.items()), key=lambda g: g["name"].lower())}
+
+
+def _dismissed_file() -> Path:
+    return STATE_DIR / "dismissed.json"
+
+
+def dismissed_needs() -> dict:
+    try:
+        d = json.loads(_dismissed_file().read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dismiss_need(key: str) -> None:
+    if not key or len(key) > 200 or key.split(":", 1)[0] in ("conflict", "held"):
+        raise GameSyncError("This one can't be dismissed: it needs your choice")
+    d = dismissed_needs()
+    d[key] = now()
+    d = dict(sorted(d.items(), key=lambda kv: kv[1])[-300:])
+    write_atomic(_dismissed_file(), json.dumps(d).encode())
+
+
+def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
+    """The bell: what needs the player right now. Built from the games' current state, so an
+    item goes away by itself once it's dealt with."""
+    t, dismissed, items = now(), dismissed_needs(), []
+    last: dict[str, dict[str, dict]] = {}
+    for i, e in enumerate(local_events()):   # file order: later lines happened later
+        if e["t"] >= t - NEEDS_DAYS * 86400:
+            last.setdefault(e["app"], {})[e.get("kind", "")] = {**e, "_i": i}
+
+    def add(key, level, title, text, app=None, action=None, can_dismiss=True):
+        if key not in dismissed:
+            items.append({"key": key, "level": level, "title": title, "text": text, "app": app,
+                          "action": action, "can_dismiss": can_dismiss})
+    for g in games:
+        app, name, s = g["app"], g["name"], g.get("saves") or {}
+        ev = last.get(app, {})
+        if g["state"] == "conflict":
+            add(f"conflict:{app}:{s.get('cloud_rev')}", "err", "Which saves do you want to keep?",
+                f"{name}: the saves changed on this PC and on {s.get('cloud_host') or 'another PC'}",
+                app, "open", False)
+        elif g["state"] == "held":
+            add(f"held:{app}:{s.get('cloud_rev')}", "warn", "Upload held: save files are missing here",
+                f"{name}: this PC has {s.get('files', 0)}, the cloud has {s.get('cloud_files')}", app, "open", False)
+        lock = g.get("lock") or {}
+        if g["state"] == "elsewhere" and int(lock.get("time") or t) < t - 6 * 3600:
+            add(f"lock:{app}:{lock.get('time')}", "warn", f"Still open on {lock.get('host')}?",
+                f"{name} is marked as open there since {human_time(lock.get('time'))}. If that PC "
+                "crashed or is off, remove the lock.", app, "open")
+        out = ev.get("outside")
+        if out and g.get("installed") and not g.get("configured"):
+            add(f"outside:{app}:{out['t']}", "warn", "Started without gamesync",
+                f"{name}: its Launch Options don't have gamesync, so its saves aren't checked before "
+                "it starts. Set it up.", app, "setup")
+        fail = ev.get("failed")
+        done = max((ev[k]["_i"] for k in ("upload", "download", "resolved") if k in ev), default=-1)
+        if fail and fail["_i"] > done:
+            add(f"failed:{app}:{fail['t']}", "err", "Sync failed", f"{name}: {fail.get('text', '')}", app, "open")
+    for c in checks:
+        if c.get("level") == "error":
+            add(f"check:{c['id']}", "err", c["title"], c.get("detail") or "")
+    return items
+
+
 def build_overview(cfg: dict, cache: CloudCache) -> dict:
     root = find_steam_root()
     acct = find_account_id(root, cfg)
@@ -2736,6 +2979,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
+            "needs": needs_you(games, checks),
             "update": update_status(cfg), "history": play_history(played),
             "lang": cfg.get("lang") if cfg.get("lang") in ("en", "pt") else "auto",
             # the welcome wizard: no cloud yet, or a new install that hasn't picked games
@@ -2821,6 +3065,7 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
                 pull_extra(game, extra, src=game.r("backups", b["name"], "extra"))
             push_saves(game, force=True, extra=extra)
             log(f"{game.name}: restored the saves from {human_time(b['time'])}")
+            record(game, "restore", f"Restored the saves from {human_time(b['time'])}")
 
         def extra():
             keys = [str(k) for k in body.get("keys") or []]
@@ -4890,6 +5135,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if n > 65536:
                     return self._json(413, {"error": "too large"})
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            else:   # GET: the query string, one value per name
+                body = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
             return self._route(method, path, body)
         except GameSyncError as exc:
             return self._json(409, {"error": str(exc)})
@@ -4902,6 +5149,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if method == "GET":
             if path == "/api/overview":
                 return self._json(200, build_overview(cfg, cache))
+            if path == "/api/activity":
+                before = str(body.get("before", ""))
+                return self._json(200, activity_feed(cfg, cache, app=str(body.get("app", "")),
+                                                     kind=str(body.get("kind", "")),
+                                                     before=int(before) if before.isdigit() else None))
             if path == "/api/cloud":
                 c = self.server.connect.snapshot()
                 if c.get("status") == "done":
@@ -5024,6 +5276,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                                         f"gamesync {st['latest']} is available" if st["available"]
                                         else "You have the latest version" if st["latest"]
                                         else "Couldn't check right now"})
+            if path == "/api/needs/dismiss":
+                dismiss_need(str(body.get("key", "")))
+                return self._json(200, {"ok": True})
             if path == "/api/welcome/skip":
                 save_config({"setup_done": True})
                 cfg["setup_done"] = True
@@ -5059,7 +5314,8 @@ BINDING = "__gamesyncCall"
 STEAM_ALLOWED = [("GET", re.compile(r"/api/overview")),
                  ("GET", re.compile(r"/api/games/\d+")),
                  ("POST", re.compile(r"/api/games/\d+/(push|pull|unlock|keep-cloud|keep-local)")),
-                 ("POST", re.compile(r"/api/refresh"))]
+                 ("POST", re.compile(r"/api/refresh")),
+                 ("POST", re.compile(r"/api/needs/dismiss"))]
 _BRIDGE: "SteamBridge | None" = None
 
 

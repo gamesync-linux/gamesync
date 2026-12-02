@@ -18,7 +18,9 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   from your computer. To show playtime per PC, that includes each PC's name, its type
   (Desktop, Laptop, Steam Deck…), its system name (e.g. "Fedora Linux") and an ID made from
   a one-way hash of the PC's machine ID (the machine ID itself is never sent). For your play history it also
-  keeps, for each game session, when it started, how long it lasted and which PC it was on.
+  keeps, for each game session, when it started, how long it lasted and which PC it was on. For the Activity page it keeps a short list of what each PC did with each game
+  (for example "Uploaded saves (rev 7)", with the time and the PC's name), the newest 300 per
+  game, and the names you give to backups.
 - Achievement icons are downloaded from Steam's public image server.
 - **Game info** (optional, on by default): to show scores and ratings, the dashboard asks
   Steam (Metacritic and review scores, how many players have each achievement),

@@ -4,6 +4,19 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.21.0 — 2026-12-02
+
+- **Activity page.** Everything gamesync did, for all your games and on all your PCs, newest
+  first: uploads, downloads, play sessions, new achievements, backups, conflicts and problems.
+  Filter by game or by kind (syncs, play, backups, problems). Open it with **Activity** at the
+  top of the dashboard. Each PC also keeps its events in the game's `activity.json` in the
+  cloud, so you see what your other PCs did too.
+- **The bell: what needs you.** A bell at the top of the dashboard counts what's waiting for
+  you: a "which saves?" choice, a held upload, a game started without gamesync, a sync that
+  failed, a lock left by a PC that may have crashed, a cloud you can't reach. Each item has an
+  **Open** or **Set up** button, goes away by itself once it's dealt with, and can be dismissed
+  (except choices only you can make). The same list is at the top of the panel inside Steam.
+
 ## 0.20.0 — 2026-12-02
 
 - **Named backups.** **Back up now** in a game's details (or `gamesync backup APPID NAME`)
