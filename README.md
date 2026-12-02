@@ -64,8 +64,17 @@ No. It can only see the files it creates itself (a folder called `GameSync`). No
 sent anywhere except your own cloud. See the [privacy policy](PRIVACY.md).
 
 **How do I update?**
-The dashboard tells you when a new version is out (it checks GitHub once a day) and has an
-**Update now** button. You can also run the install line again. Your settings are kept.
+The dashboard tells you when a new version is out (it checks GitHub's releases once a day),
+shows what's new, and has an **Update now** button. You can also run the install line again.
+Your settings are kept. Only published [releases](https://github.com/gamesync-linux/gamesync/releases)
+are installed, and each download is checked against the release's SHA256SUMS first. What
+changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
+**I started a game and gamesync says "started without gamesync".**
+That game's Launch Options don't have `gamesync run` (Steam reset them, or the game was
+reinstalled). gamesync still locks it and uploads the saves when you close the game, but it
+couldn't download newer saves first. Press **Set up** on the game in the dashboard so the
+next start goes through gamesync.
 
 **I played on two PCs and something looks wrong.**
 Open the dashboard, click the game, and use **Restore** on a backup. Your current saves are
@@ -158,8 +167,8 @@ hand: `gamesync run %command%` (keep anything you already had around it, e.g.
 `MANGOHUD=1 gamesync run %command% --some-flag`), and upload the first time with
 `gamesync push <APPID>`.
 
-Installer options (environment variables for `get.sh`): `GAMESYNC_REF=v0.5.0` (a specific
-version), `GAMESYNC_NO_PACKAGES=1` (never use the package manager), `GAMESYNC_NO_SERVICE=1`,
+Installer options (environment variables for `get.sh`): `GAMESYNC_REF=v0.19.0` (a specific
+release; `GAMESYNC_REF=main` installs unreleased work, unchecked), `GAMESYNC_NO_PACKAGES=1` (never use the package manager), `GAMESYNC_NO_SERVICE=1`,
 `GAMESYNC_NO_OPEN=1`.
 
 ## Dashboard
@@ -385,6 +394,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
 | `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
+| `watch_outside` | (optional) `false` stops watching for gamesync games started without `gamesync run` |
 | `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |
 | `setup_done` | `false` shows the welcome page again |
 
@@ -395,6 +405,9 @@ Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_N
 
 - **Lock**: while a game runs on one PC, the other PC refuses to start it and tells you why.
   If a PC crashed and left the lock behind: `gamesync unlock <APPID>`.
+- **Games started without gamesync**: the service notices a gamesync game running without
+  `gamesync run` (Steam puts the game's AppID in its processes' environment), tells you, locks
+  it and uploads when it closes. Turn it off with `"watch_outside": false` in the config.
 - **Newer cloud saves are never overwritten**: if another PC uploaded after this PC last
   synced, the upload is refused with a notification. Decide with `gamesync pull` or `gamesync push --force`.
 - **This PC's progress is never overwritten either**: gamesync remembers the saves this PC

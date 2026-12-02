@@ -43,9 +43,11 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   GameMode are installed, on your computer only. Nothing is downloaded while a game is
   running. Turn it off with **Turn off** in a game's Launch options tab, or
   `"launch_tips": false` in `~/.config/gamesync/config.json`.
-- **Update check** (optional, on by default): once a day the background service downloads the
-  first few kilobytes of gamesync from GitHub (`raw.githubusercontent.com`) to see if there is
-  a newer version. Nothing about you or your games is sent; GitHub sees your IP address.
+- **Update check** (optional, on by default): once a day the background service asks GitHub
+  (`api.github.com`) for the newest gamesync release and its notes (a few kilobytes). **Update
+  now** downloads that release from GitHub (`github.com`) and checks it against the release's
+  SHA256SUMS before installing it. Nothing about you or your games is sent; GitHub sees your
+  IP address.
   Nothing is checked while a game is running. Turn it off with **Turn off** on the update
   notice, or `"update_check": false` in `~/.config/gamesync/config.json`.
 - **Nothing is sent to the gamesync authors or to anyone else** besides the services above. gamesync has no server, no

@@ -262,11 +262,13 @@ function updateBanner(o) {
   const how = u.how === "auto" ? null : u.how === "git"
     ? h("span", "Update with ", h("code", "git pull"), " in ", h("code", u.dir))
     : h("span", "Run the install command again to update.");
+  const notes = (u.notes || []).length
+    ? h("ul.notes", ...u.notes.map((n) => h("li", n))) : null;
   const kids = [h("span.icon", icon("up")),
     h("div.text", h("strong", `gamesync ${u.latest} is available`),
       h("span", `You have ${u.current}. `,
         h("a", { href: u.changes, target: "_blank", rel: "noopener noreferrer" }, "See what's new"),
-        how ? " · " : "", how))];
+        how ? " · " : "", how), notes)];
   if (u.how === "auto") {
     const b = h("button.btn.small.primary", { type: "button" }, updating ? "Updating…" : "Update now");
     b.disabled = updating;

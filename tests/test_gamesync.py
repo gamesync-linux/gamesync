@@ -36,8 +36,13 @@ def _offline(app):
     raise OSError("tests never go online")
 for _src in gs.INFO_FETCH:                    # game info: no Steam/ProtonDB requests in tests
     gs.INFO_FETCH[_src] = _offline
-_real_latest_version = gs.latest_version
-gs.latest_version = lambda: _offline(None)    # update checks: never ask GitHub in tests
+_real_latest_release = gs.latest_release
+gs.latest_release = lambda: _offline(None)    # update checks: never ask GitHub in tests
+
+
+def _rel(version):
+    return {"version": version, "notes": "- **Faster** sync\n- `gamesync resolve`\n\nmore",
+            "url": gs.RELEASES_URL + "/tag/v" + version}
 
 T0, T1, T2, T24, T27 = 1795737625, 1795796971, 1795798169, 1795793719, 1795795397
 
@@ -392,6 +397,29 @@ class SafetyHelperTests(unittest.TestCase):
         self.assertEqual((b["rev"], b["kept"]), (3, False))
         self.assertIsNone(gs.parse_backup("20260101-120000-kept-"))
 
+    def test_finds_processes_steam_started_for_a_game(self):
+        proc = Path(tempfile.mkdtemp())
+        def fake(pid, comm, args, env):
+            d = proc / str(pid)
+            d.mkdir()
+            (d / "comm").write_text(comm + "\n")
+            (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+            (d / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in env.items()) + b"\0")
+        fake(10, "Game.exe", ["Z:\\Game.exe"], {"HOME": "/h", "SteamAppId": "42"})
+        fake(11, "fossilize_repla", ["fossilize_replay"], {"SteamAppId": "42"})
+        fake(12, "fossilize_replay", ["fossilize_replay"], {"SteamAppId": "42"})
+        fake(13, "bash", ["bash"], {"HOME": "/h"})
+        fake(14, "wineserver", ["wineserver"], {"STEAM_COMPAT_APP_ID": "99", "SteamAppId": "0"})
+        (proc / "self").mkdir()
+        found = gs.steam_game_procs(proc)
+        shutil.rmtree(proc)
+        self.assertEqual(sorted(found), ["42", "99"])
+        self.assertEqual(found["99"], [["wineserver"]])
+        self.assertNotIn(["fossilize_replay"], found["42"])
+        self.assertFalse(gs.launched_by_gamesync(found["42"]))
+        self.assertTrue(gs.launched_by_gamesync([["python3", "/x/gamesync", "run", "%command%"]]))
+        self.assertFalse(gs.launched_by_gamesync([["python3", "/x/gamesync", "serve"]]))
+
     def test_shrinks(self):
         meta = {"files": 12, "bytes": 16000}
         self.assertTrue(gs.shrinks(meta, 0, 0))
@@ -543,6 +571,37 @@ class RunEndToEndTests(unittest.TestCase):
         game.state_file.write_text(json.dumps(st))     # as gamesync 0.17 left it
         gs.pull_saves(game)                             # up to date: learns it from the cloud
         self.assertEqual(game.state()["agreed"], gs.cloud_meta(game)["digest"])
+
+    # ---- v0.19: a game started without gamesync
+    def test_game_started_without_gamesync_is_uploaded_when_it_closes(self):
+        saves_a = self.use_pc("pc-a")
+        (saves_a / "slot.save").write_text("played without the wrapper")
+        cfg = {"remote": str(self.cloud)}
+        procs = {"42": [["/usr/bin/wine", "Game.exe"]], "777": [["other.exe"]]}
+        clock = [gs.now()]
+        watch = gs.OutsideSessions(cfg, lambda: ["42"], procs=lambda: procs)
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            self.assertEqual(watch.tick(), ["42"])                     # 777 isn't a gamesync game
+            self.assertTrue(any("started without gamesync" in n for n in self.notes))
+            self.assertEqual(json.loads((self.cloud / "42/lock.json").read_text())["host"],
+                             gs.socket.gethostname())
+            self.assertIn("42", gs.games_running())
+            procs.clear()
+            clock[0] += 5
+            self.assertEqual(watch.tick(), [])                         # a short gap isn't the end
+            clock[0] += gs.OUTSIDE_GRACE
+            self.assertEqual(watch.tick(), ["42"])
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "played without the wrapper")
+        self.assertFalse((self.cloud / "42/lock.json").exists())
+        self.assertNotIn("42", gs.games_running())
+
+    def test_launches_through_gamesync_are_left_alone(self):
+        self.use_pc("pc-a")
+        procs = {"42": [["/usr/bin/python3", "/home/me/.local/bin/gamesync", "run", "gamemoderun", "x"],
+                        ["Game.exe"]]}
+        watch = gs.OutsideSessions({"remote": str(self.cloud)}, lambda: ["42"], procs=lambda: procs)
+        self.assertEqual(watch.tick(), [])
+        self.assertEqual(self.notes, [])
 
     # ---- v0.18: an upload that would delete most of the cloud saves
     def test_upload_held_when_save_files_vanish(self):
@@ -929,70 +988,140 @@ class UpdateTests(unittest.TestCase):
         self.assertGreater(gs.version_tuple("0.10.0"), gs.version_tuple("0.9.9"))
         self.assertEqual(gs.version_tuple("junk"), ())
         self.assertEqual(gs.version_tuple(gs.VERSION) > (), True)
-        with self.fake_get(b'#!/usr/bin/env python3\nVERSION = "1.2.3"\nrest') as get:
-            self.assertEqual(_real_latest_version(), "1.2.3")
-            self.assertEqual(get.call_args[0][0].get_header("Range"), "bytes=0-8191")
-        with self.fake_get(b"<html>rate limited</html>"), self.assertRaises(ValueError):
-            _real_latest_version()
-        # the real file keeps VERSION near the top, so the small download finds it
+        rel = {"tag_name": "v1.2.3", "body": "- **New** thing\n- `x`\n", "draft": False,
+               "prerelease": False, "html_url": gs.RELEASES_URL + "/tag/v1.2.3"}
+        with self.fake_get(json.dumps(rel).encode()) as get:
+            self.assertEqual(_real_latest_release(),
+                             {"version": "1.2.3", "notes": rel["body"], "url": rel["html_url"]})
+            self.assertEqual(get.call_args[0][0].full_url, gs.RELEASE_API)
+        with self.fake_get(json.dumps({**rel, "html_url": "https://evil.example/x"}).encode()):
+            self.assertEqual(_real_latest_release()["url"], gs.RELEASES_URL)
+        for bad in (b"<html>rate limited</html>", json.dumps({**rel, "prerelease": True}).encode(),
+                    json.dumps({**rel, "tag_name": "nightly"}).encode()):
+            with self.fake_get(bad), self.assertRaises(ValueError):
+                _real_latest_release()
+        self.assertEqual(gs.release_notes("intro\n- **New** thing\n* `x` y\n- \n"), ["New", "x y"])
+        self.assertEqual(gs.release_notes((HERE.parent / "CHANGELOG.md").read_text().split("## 0.18.0")[0]
+                                          .split(f"## {gs.VERSION} ")[1])[0], "Games started without gamesync are caught.")
+        self.assertEqual(gs.release_notes("- One. Two\n  wrapped.\n- Plain item\n  goes on"),
+                         ["One.", "Plain item goes on"])
+        # the real file keeps VERSION near the top, where the update check of a release reads it
         head = (HERE.parent / "gamesync").read_bytes()[:8192]
         self.assertRegex(head.decode("utf-8", "replace"), r'(?m)^VERSION = "\d+\.\d+\.\d+"$')
+        # every version has its section in the changelog (the release workflow refuses otherwise)
+        self.assertIn(f"## {gs.VERSION} ", (HERE.parent / "CHANGELOG.md").read_text())
 
     def test_checks_once_a_day(self):
         cfg = {}
-        with mock.patch.object(gs, "latest_version", return_value="99.0.0") as latest, \
+        with mock.patch.object(gs, "latest_release", return_value=_rel("99.0.0")) as latest, \
              mock.patch.object(gs, "games_running", return_value=[]):
             self.assertTrue(gs.update_check_tick(cfg))
             self.assertFalse(gs.update_check_tick(cfg))           # not again today
             self.assertEqual(latest.call_count, 1)
             u = gs.update_status(cfg)
             self.assertEqual((u["latest"], u["available"], u["how"]), ("99.0.0", True, "git"))
+            self.assertEqual(u["notes"], ["Faster", "gamesync resolve"])
+            self.assertEqual(u["changes"], gs.RELEASES_URL + "/tag/v99.0.0")
             with mock.patch.object(gs, "now", return_value=gs.now() + gs.UPDATE_EVERY + 1):
                 self.assertTrue(gs.update_check_tick(cfg))
             self.assertFalse(gs.update_check_tick({"update_check": False}, force=True))
             self.assertFalse(gs.update_status({"update_check": False})["available"])
-        with mock.patch.object(gs, "latest_version", return_value=gs.VERSION):
+        with mock.patch.object(gs, "latest_release", return_value=_rel(gs.VERSION)):
             gs.update_check_tick(cfg, force=True)
             self.assertFalse(gs.update_status(cfg)["available"])  # same version: nothing to do
 
     def test_no_check_while_playing_and_retry_after_failure(self):
         with mock.patch.object(gs, "games_running", return_value=["42"]), \
-             mock.patch.object(gs, "latest_version", return_value="99.0.0") as latest:
+             mock.patch.object(gs, "latest_release", return_value=_rel("99.0.0")) as latest:
             self.assertFalse(gs.update_check_tick({}))
             latest.assert_not_called()
         with mock.patch.object(gs, "games_running", return_value=[]), \
-             mock.patch.object(gs, "latest_version", side_effect=OSError("offline")):
+             mock.patch.object(gs, "latest_release", side_effect=OSError("offline")):
             self.assertTrue(gs.update_check_tick({}))
         self.assertTrue(gs._read_update()["failed"])
         with mock.patch.object(gs, "games_running", return_value=[]), \
-             mock.patch.object(gs, "latest_version", return_value="99.0.0"), \
+             mock.patch.object(gs, "latest_release", return_value=_rel("99.0.0")), \
              mock.patch.object(gs, "now", return_value=gs.now() + gs.UPDATE_RETRY + 1):
             self.assertTrue(gs.update_check_tick({}))              # retried after 6 h, not 24 h
-        self.assertEqual(gs._read_update(), {"checked": gs._read_update()["checked"], "latest": "99.0.0"})
+        d = gs._read_update()
+        self.assertEqual((d["latest"], d.get("failed")), ("99.0.0", None))
 
-    def test_update_runs_the_installer_and_hands_over_the_login(self):
+    def release(self, script=b'#!/usr/bin/env bash\nREPO="gamesync-linux/gamesync"\n', version="99.0.0"):
+        """A release download like the workflow builds: gamesync/... in gamesync.tar.gz."""
+        import io
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, data in (("gamesync/gamesync", f'#!/usr/bin/env python3\nVERSION = "{version}"\n'.encode()),
+                               ("gamesync/get.sh", script)):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    def serve(self, files):
+        """urlopen answering release downloads from a dict: file name -> bytes."""
+        def urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else req
+            name = url.rsplit("/", 1)[-1]
+            self.urls.append(url)
+            if name not in files:
+                raise gs.urllib.error.URLError("404")
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.side_effect = lambda n=-1: files[name]
+            return r
+        self.urls = []
+        return mock.patch.object(gs.urllib.request, "urlopen", side_effect=urlopen)
+
+    def test_update_installs_only_a_checked_release(self):
         token = "t" * 43
         with mock.patch.object(gs, "install_kind", return_value="git"), self.assertRaises(gs.GameSyncError):
             gs.start_update(token)
-        script = b'#!/usr/bin/env bash\nREPO="gamesync-linux/gamesync"\n'
-        with mock.patch.object(gs, "install_kind", return_value="auto"), self.fake_get(script), \
+        gs._update_dir().mkdir(parents=True, exist_ok=True)
+        (gs._update_dir() / "status.json").write_text(json.dumps({"latest": "99.0.0"}))
+        script = b'#!/usr/bin/env bash\nREPO="gamesync-linux/gamesync"\necho installing\n'
+        tar = self.release(script)
+        sums = (gs.hashlib.sha256(tar).hexdigest() + "  gamesync.tar.gz\n").encode()
+        with mock.patch.object(gs, "install_kind", return_value="auto"), \
+             self.serve({"gamesync.tar.gz": tar, "SHA256SUMS": sums}), \
              mock.patch.object(gs.shutil, "which", return_value="/usr/bin/systemd-run"), \
              mock.patch.object(gs.subprocess, "Popen") as popen:
             gs.start_update(token)
+        self.assertTrue(all("/releases/download/v99.0.0/" in u for u in self.urls), self.urls)
         cmd = popen.call_args[0][0]
         self.assertEqual(cmd[:3], ["systemd-run", "--user", "--collect"])
         self.assertIn("--setenv=GAMESYNC_NO_PACKAGES=1", cmd)
+        self.assertIn(f"--setenv=GAMESYNC_TARBALL={gs.STATE_DIR / 'update/gamesync.tar.gz'}", cmd)
         self.assertEqual(cmd[-2], str(gs.STATE_DIR / "update/get.sh"))
-        self.assertEqual((gs.STATE_DIR / "update/get.sh").read_bytes(), script)
+        self.assertEqual((gs.STATE_DIR / "update/get.sh").read_bytes(), script)   # from the checked file
+        self.assertEqual((gs.STATE_DIR / "update/gamesync.tar.gz").read_bytes(), tar)
         handover = gs.STATE_DIR / "update/handover.json"
         self.assertEqual(handover.stat().st_mode & 0o777, 0o600)
         self.assertEqual(gs.take_handover_token(), token)
         self.assertIsNone(gs.take_handover_token())               # used once
-        with mock.patch.object(gs, "install_kind", return_value="auto"), self.fake_get(b"<html>"), \
-             self.assertRaises(gs.GameSyncError):
-            gs.start_update(token)                                # a broken download never runs
         handover.write_text(json.dumps({"token": token, "until": gs.now() - 1}))
         self.assertIsNone(gs.take_handover_token())               # too old
+
+    def test_update_refuses_downloads_that_dont_check_out(self):
+        token = "t" * 43
+        tar = self.release()
+        good = (gs.hashlib.sha256(tar).hexdigest() + "  gamesync.tar.gz\n").encode()
+        bad_tar = self.release(b"<html>not a script</html>")
+        cases = [
+            {"gamesync.tar.gz": tar + b"x", "SHA256SUMS": good},                  # changed on the way
+            {"gamesync.tar.gz": tar, "SHA256SUMS": b"<html>404</html>"},          # no checksum list
+            {"gamesync.tar.gz": tar},                                             # no SHA256SUMS at all
+            {"gamesync.tar.gz": b"junk", "SHA256SUMS": (gs.hashlib.sha256(b"junk").hexdigest()
+                                                         + "  gamesync.tar.gz\n").encode()},   # not a tarball
+            {"gamesync.tar.gz": bad_tar, "SHA256SUMS": (gs.hashlib.sha256(bad_tar).hexdigest()
+                                                         + "  gamesync.tar.gz\n").encode()},   # wrong contents
+        ]
+        for files in cases:
+            with mock.patch.object(gs, "install_kind", return_value="auto"), self.serve(files), \
+                 mock.patch.object(gs.subprocess, "Popen") as popen, self.assertRaises(gs.GameSyncError):
+                gs.start_update(token)
+            popen.assert_not_called()
+            self.assertIn("/releases/latest/download/", self.urls[0])   # no version known: the newest
 
 
 class CloudRedirectGuardTests(FakeSteamCase):
@@ -1410,7 +1539,7 @@ class DashboardServerTests(FakeSteamCase):
 
     def test_update_settings(self):
         with mock.patch.object(gs, "CONFIG_FILE", self.tmp / "cfg.json"), \
-             mock.patch.object(gs, "latest_version", return_value="99.0.0"):
+             mock.patch.object(gs, "latest_release", return_value=_rel("99.0.0")):
             u = self.req("GET", "/api/overview")[1]["update"]
             self.assertEqual(u["current"], gs.VERSION)
             r = self.req("POST", "/api/update/check", {})[1]

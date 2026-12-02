@@ -1,0 +1,42 @@
+# Pushing a tag like v0.19.0 publishes a release: gamesync.tar.gz (the files of that tag)
+# and SHA256SUMS, with the notes from that version's section in CHANGELOG.md.
+# get.sh and the dashboard's "Update now" only install releases, after checking SHA256SUMS.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version and the changelog
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "VERSION = \"$v\"" gamesync || { echo "::error::gamesync says $(grep -m1 '^VERSION' gamesync), the tag is $GITHUB_REF_NAME"; exit 1; }
+          grep -q "^## $v " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $v"; exit 1; }
+
+      - name: Run the tests
+        run: |
+          sudo apt-get install -y -qq rclone >/dev/null
+          python3 -m unittest discover -s tests
+
+      - name: Build the download
+        run: |
+          git archive --format=tar.gz --prefix=gamesync/ -o gamesync.tar.gz HEAD
+          sha256sum gamesync.tar.gz > SHA256SUMS
+          awk -v v="${GITHUB_REF_NAME#v}" 'index($0, "## " v " ") == 1 {on = 1; next} /^## / {if (on) exit} on' CHANGELOG.md > notes.md
+          cat SHA256SUMS notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" gamesync.tar.gz SHA256SUMS \
+            --title "gamesync ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

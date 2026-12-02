@@ -8,8 +8,12 @@
 # package manager after asking once, downloads gamesync and opens a welcome page where
 # you connect your cloud and pick your games. Run it again any time to update.
 #
+# It installs the newest release from github.com/gamesync-linux/gamesync/releases and checks
+# it against the SHA256SUMS published with that release before using it.
+#
 # Options (environment variables):
-#   GAMESYNC_REF=v0.5.0    install that version instead of the latest (main)
+#   GAMESYNC_REF=v0.19.0   install that release instead of the newest one
+#   GAMESYNC_REF=main      install a branch (work in progress, for testing; not checked)
 #   GAMESYNC_SRC=/path     install from a local copy of the repository (for testing)
 #   GAMESYNC_YES=1         don't ask before installing packages
 #   GAMESYNC_NO_OPEN=1     don't open the welcome page at the end
@@ -18,7 +22,7 @@
 set -euo pipefail
 
 REPO="gamesync-linux/gamesync"
-REF="${GAMESYNC_REF:-main}"
+REF="${GAMESYNC_REF:-}"     # empty: the newest release
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}/gamesync"
 APP_DIR="$DATA/app"
 BIN_DIR="$DATA/bin"
@@ -199,11 +203,29 @@ if [ -n "${GAMESYNC_SRC:-}" ]; then
     mkdir -p "$APP_DIR.new"
     (cd "$GAMESYNC_SRC" && tar --exclude=.git --exclude=__pycache__ -cf - .) | tar -xf - -C "$APP_DIR.new"
     ok "from $GAMESYNC_SRC"
+elif [ -n "${GAMESYNC_TARBALL:-}" ]; then
+    # "Update now" in the dashboard: gamesync already downloaded the release and checked it
+    [ -f "$GAMESYNC_TARBALL" ] || die "the update download is missing; try again"
+    mkdir -p "$APP_DIR.new"
+    tar -xzf "$GAMESYNC_TARBALL" -C "$APP_DIR.new" --strip-components=1
+    ok "update downloaded and checked by gamesync"
+elif [ -z "$REF" ] || printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    # a release: download it and its checksum list, and only use it if they match
+    if [ -z "$REF" ]; then base="https://github.com/$REPO/releases/latest/download"
+    else base="https://github.com/$REPO/releases/download/$REF"; fi
+    fetch "$base/gamesync.tar.gz" "$TMP/gamesync.tar.gz" || die "couldn't download gamesync${REF:+ $REF}; check your internet connection and try again"
+    fetch "$base/SHA256SUMS" "$TMP/SHA256SUMS" || die "couldn't download gamesync's checksum list; try again"
+    want="$(grep -E '^[0-9a-f]{64}  \*?gamesync\.tar\.gz$' "$TMP/SHA256SUMS" | awk '{print $1}')"
+    got="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/gamesync.tar.gz")"
+    [ -n "$want" ] && [ "$want" = "$got" ] || die "the gamesync download didn't match its checksum, so it wasn't installed; try again later"
+    mkdir -p "$APP_DIR.new"
+    tar -xzf "$TMP/gamesync.tar.gz" -C "$APP_DIR.new" --strip-components=1
+    ok "downloaded the ${REF:-newest} release from github.com/$REPO (checksum verified)"
 else
     fetch "https://codeload.github.com/$REPO/tar.gz/$REF" "$TMP/gamesync.tar.gz"
     mkdir -p "$APP_DIR.new"
     tar -xzf "$TMP/gamesync.tar.gz" -C "$APP_DIR.new" --strip-components=1
-    ok "downloaded $REF from github.com/$REPO"
+    note "installed $REF from github.com/$REPO: work in progress, not a release"
 fi
 [ -f "$APP_DIR.new/gamesync" ] && [ -f "$APP_DIR.new/install.sh" ] || die "the download looks broken; try again"
 rm -rf "$APP_DIR.old"

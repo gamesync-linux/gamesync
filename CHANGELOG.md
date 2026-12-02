@@ -1,0 +1,97 @@
+# Changelog
+
+What changed in each version of gamesync. Each version is also a
+[release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
+dashboard's update notice shows the first lines of its section.
+
+## 0.19.0 — 2026-12-02
+
+- **Games started without gamesync are caught.** If a game's Launch Options lost
+  `gamesync run` (Steam reset them, a reinstall, a new PC), the game used to run with no sync
+  at all. Now the gamesync service notices it, tells you (in Steam and on the desktop), locks
+  the game like `gamesync run` does, and uploads the saves, achievements and playtime when
+  you close it. Press **Set up** in the dashboard to fix the Launch Options for next time.
+- **Updates come only from releases, and are checked.** The update notice and **Update now**
+  use the published releases on GitHub, never unfinished work. The download is checked
+  against the release's SHA256SUMS before anything is installed, and only the installer from
+  inside that checked download runs. The installer command does the same.
+- **What's new is shown.** The update notice lists the main changes of the new version.
+- This changelog.
+
+## 0.18.0 — 2026-12-02
+
+- **This PC's progress is never overwritten.** gamesync remembers the saves this PC and the
+  cloud last had in common. If both changed since then (for example you played here
+  offline), it asks which to keep instead of downloading over this PC's saves: in Steam
+  (gamesync button), in the dashboard, or with `gamesync resolve APPID cloud|local`. The
+  game's start waits up to 2 minutes for the answer. The side you don't pick is kept as a
+  backup in the cloud ("kept"), which is never removed with the other backups.
+- **Uploads that would delete most of your cloud saves are held.** If this PC has half the
+  save files (and half the size) or less compared to the cloud, nothing is uploaded and the
+  dashboard offers **Download the cloud saves** or **Upload anyway**.
+
+## 0.17.0 — 2026-12-01
+
+- Launch option tips that are in use can be unchecked to take them out again.
+
+## 0.16.2 — 2026-12-01
+
+- Fixed "0 achievements" in the Steam library after a Steam restart (with Lumen).
+
+## 0.16.1 — 2026-12-01
+
+- Changing Launch Options no longer gets stuck when Steam leaves a helper process behind.
+
+## 0.16.0 — 2026-12-01
+
+- Launch option tips match your graphics card's generation (NVIDIA RTX/GTX, AMD RDNA 1-4).
+
+## 0.15.0 — 2026-12-01
+
+- Launch option tips from ProtonDB reports, for your kind of graphics card.
+
+## 0.14.0 — 2026-12-01
+
+- **Remove from gamesync** in a game's details.
+- Steam and the browser are started outside the gamesync service, so restarting or updating
+  the service never closes them.
+
+## 0.13.0 — 2026-11-30
+
+- Themes: Auto, Dark, Light, Steam, Catppuccin Mocha and Latte, OLED.
+
+## 0.12.0 — 2026-11-30
+
+- The dashboard and the Steam panel in Brazilian Portuguese.
+
+## 0.11.0 — 2026-11-30
+
+- Other save folders: saves a game keeps outside Steam's cloud folder (found with the
+  Ludusavi list) can be synced too.
+
+## 0.10.0 — 2026-11-30
+
+- Play history: sessions, a 30-day chart, streaks.
+
+## 0.9.0 — 2026-11-30
+
+- Easiest achievements left, more details in the Steam panel, and an update notice.
+
+## 0.8.0 — 2026-11-30
+
+- How long players usually play a game (SteamSpy).
+
+## 0.7.1 — 2026-11-30
+
+- Steam's own playtime number is uploaded after a game, once Steam saves it.
+
+## 0.7.0 — 2026-11-30
+
+- Playtime per PC.
+
+## 0.1.0 – 0.6.0 — 2026-11-27 to 2026-11-30
+
+- The first versions: `gamesync run` (download saves before a game, upload after),
+  achievements and playtime, the dashboard and background service, the gamesync button and
+  game badge inside Steam, the one-line installer with a welcome page, and game info
+  (Metacritic, Steam reviews, ProtonDB, achievement rarity).

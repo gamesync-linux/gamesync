@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1787,28 +1787,160 @@ def cmd_run(args, cfg) -> int:
                     backed_up = True
                 except GameSyncError as exc:
                     log(f"{game.name}: backup during play failed, retrying: {exc}")
-            # 4. upload saves, achievements and playtime at the same time
-            uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up,
-                                                              extra=extra),
-                                      lambda: push_stats(game, cld=cld_stats),
-                                      lambda: push_session_playtime(game, base_play, start, end, cld_play))
-            follow_playtime(app, played)   # the service uploads Steam's own number when it's saved
-            # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
-            #    writes its old copy over Steam's file when Steam next starts
-            try:
-                cloudredirect_update(game, merge_stats(local_stats(game), cld_stats or {}))
-            except (GameSyncError, OSError, ValueError) as exc:   # must not keep the lock
-                log(f"{game.name}: couldn't update CloudRedirect's copy: {exc}")
-            # 6. unlock last, so the other PC never sees the lock gone before the new saves
-            game.remote.delete(*game.r("lock.json"))
-            log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
-            n = count_unlocked(local_stats(game))
-            steam_toast(game.name, ("Saves uploaded" if uploaded else "Saves already in the cloud")
-                        + f" · {n} achievement{'s' * (n != 1)} · {now() - end} s", "ok")
+            after_game(game, meta, extra, cld_stats, cld_play, base_play, start, end, backed_up)
         except GameSyncError as exc:
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
     bg.shutdown(wait=False)
     return code
+
+
+def after_game(game: Game, meta: dict, extra: list, cld_stats: dict | None, cld_play: dict,
+               base_play: int, start: int, end: int, backed_up: bool = False) -> None:
+    """Steps 4-6 after a game closes: upload, update CloudRedirect's copy, unlock."""
+    # 4. upload saves, achievements and playtime at the same time
+    uploaded, _, played = parallel(lambda: push_saves(game, meta=meta, backed_up=backed_up,
+                                                      extra=extra),
+                                   lambda: push_stats(game, cld=cld_stats),
+                                   lambda: push_session_playtime(game, base_play, start, end, cld_play))
+    follow_playtime(game.app, played)   # the service uploads Steam's own number when it's saved
+    # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
+    #    writes its old copy over Steam's file when Steam next starts
+    try:
+        cloudredirect_update(game, merge_stats(local_stats(game), cld_stats or {}))
+    except (GameSyncError, OSError, ValueError) as exc:   # must not keep the lock
+        log(f"{game.name}: couldn't update CloudRedirect's copy: {exc}")
+    # 6. unlock last, so the other PC never sees the lock gone before the new saves
+    game.remote.delete(*game.r("lock.json"))
+    log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
+    n = count_unlocked(local_stats(game))
+    steam_toast(game.name, ("Saves uploaded" if uploaded else "Saves already in the cloud")
+                + f" · {n} achievement{'s' * (n != 1)} · {now() - end} s", "ok")
+
+
+# --------------------------------------------------------------------------- games started without gamesync
+#
+# Launch Options can lose `gamesync run` (Steam reset them, a reinstall, a new PC). Then the
+# game runs with no sync at all and nobody notices. The service looks for processes Steam
+# started for a gamesync game (Steam puts SteamAppId in their environment) where no
+# `gamesync run` is part of the launch (Steam's reaper keeps it on its command line for the
+# whole session). It tells the player, locks the game like `gamesync run` would, and uploads
+# when the game closes.
+
+OUTSIDE_IGNORE = {"fossilize_replay", "gameoverlayui", "steamwebhelper"}   # not the game itself
+OUTSIDE_GRACE = 15   # seconds without the game's processes before the session counts as over
+
+
+def steam_game_procs(proc: Path = Path("/proc")) -> dict[str, list[list[str]]]:
+    """AppID -> command lines of this user's processes that Steam started for that game."""
+    out: dict[str, list[list[str]]] = {}
+    uid = os.getuid()
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return out
+    for d in entries:
+        if not d.name.isdigit():
+            continue
+        try:
+            if d.stat().st_uid != uid:
+                continue
+            env = (d / "environ").read_bytes()
+            if b"SteamAppId=" not in env and b"STEAM_COMPAT_APP_ID=" not in env:
+                continue
+            comm = (d / "comm").read_text(errors="replace").strip()
+            args = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue   # gone already, or not ours to read
+        if comm[:15] in {n[:15] for n in OUTSIDE_IGNORE}:   # the kernel keeps 15 characters
+            continue
+        vars_ = dict(x.split(b"=", 1) for x in env.split(b"\0") if b"=" in x)
+        for key in (b"SteamAppId", b"STEAM_COMPAT_APP_ID"):
+            app = vars_.get(key, b"").decode(errors="replace")
+            if app.isdigit() and app != "0":
+                out.setdefault(app, []).append(args)
+                break
+    return out
+
+
+def launched_by_gamesync(cmdlines: list[list[str]]) -> bool:
+    """`gamesync run` is part of this launch (on its own command line or Steam's reaper's)."""
+    for args in cmdlines:
+        for a, b in zip(args, args[1:]):
+            if os.path.basename(a) == "gamesync" and b == "run":
+                return True
+    return False
+
+
+class OutsideSessions:
+    """Watches for gamesync games started without `gamesync run` (see above)."""
+
+    def __init__(self, cfg: dict, tracked, procs=steam_game_procs):
+        self.cfg, self.tracked, self.procs = cfg, tracked, procs
+        self.sessions: dict[str, dict] = {}
+
+    def tick(self) -> list[str]:
+        """Returns the games whose session started or ended."""
+        procs = self.procs()
+        if not procs and not self.sessions:
+            return []
+        apps, changed, t = set(self.tracked()), [], now()
+        for app, cmds in procs.items():
+            if app not in apps or launched_by_gamesync(cmds):
+                continue
+            if app in self.sessions:
+                self.sessions[app]["seen"] = t
+            else:
+                self.sessions[app] = self.begin(app, t)
+                changed.append(app)
+        for app, sess in list(self.sessions.items()):
+            if app in procs and not launched_by_gamesync(procs[app]):
+                continue
+            if t - sess["seen"] < OUTSIDE_GRACE:
+                continue
+            del self.sessions[app]
+            self.end(app, sess, t)
+            changed.append(app)
+        return changed
+
+    def begin(self, app: str, t: int) -> dict:
+        game = Game(app, self.cfg)
+        sess: dict = {"start": t, "seen": t, "synced": False}
+        mark_running(app, True)   # cloud reads slow down, no update checks, like `gamesync run`
+        log(f"{game.name}: started without gamesync (its Launch Options don't have it)")
+        try:
+            lock, meta, cld_stats, cld_play, extra = parallel(
+                lambda: read_lock(game), lambda: cloud_meta(game), lambda: cloud_stats(game),
+                lambda: cloud_playtime(game), lambda: cloud_extra(game))
+            if lock and lock.get("host") != socket.gethostname():
+                notify(f"{game.name}: also open on {lock.get('host')}",
+                       "This game was started without gamesync while another PC has it open. "
+                       "gamesync won't upload this session; close one of them.", urgent=True)
+                return sess
+            write_lock(game)
+            local = read_playtime(game.localconfig, app) if game.localconfig.exists() else {"minutes": 0}
+            sess.update(synced=True, meta=meta, cld_stats=cld_stats, cld_play=cld_play, extra=extra,
+                        base=max(local["minutes"], int(cld_play.get("minutes", 0))))
+        except GameSyncError as exc:
+            log(f"{game.name}: couldn't read the cloud: {exc}")
+        notify(f"{game.name}: started without gamesync",
+               "Its Launch Options don't have gamesync, so the saves weren't checked before it "
+               "started. gamesync uploads them when you close the game. To fix it for next time, "
+               "press Set up in the gamesync dashboard.")
+        return sess
+
+    def end(self, app: str, sess: dict, t: int) -> None:
+        mark_running(app, False)
+        if not sess.get("synced"):
+            return
+        game = Game(app, self.cfg)
+        end = sess["seen"]
+        log(f"{game.name}: game closed (started without gamesync) after {(end - sess['start']) // 60} min",
+            echo=False)
+        try:
+            after_game(game, sess["meta"], sess["extra"], sess["cld_stats"], sess["cld_play"],
+                       sess["base"], sess["start"], end)
+        except GameSyncError as exc:
+            notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
 
 
 def tracked_apps(cfg: dict) -> list[str]:
@@ -4272,12 +4404,17 @@ def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: boo
 
 # --------------------------------------------------------------------------- updates
 #
-# The service checks once a day if a newer gamesync is on GitHub (one small request; turn
-# it off with "update_check": false). Installs made by get.sh can update from the dashboard:
-# it runs get.sh again, which downloads the new version and restarts the service.
+# The service checks once a day for a newer gamesync release on GitHub (one small request;
+# turn it off with "update_check": false). Only published releases count, never work in
+# progress on the main branch. Installs made by get.sh can update from the dashboard: it
+# downloads the release, checks it against the release's SHA256SUMS, and runs the get.sh
+# from inside that checked download, which installs it and restarts the service.
 
-REPO_RAW = "https://raw.githubusercontent.com/gamesync-linux/gamesync/main"
-CHANGES_URL = "https://github.com/gamesync-linux/gamesync/commits/main"
+REPO = "gamesync-linux/gamesync"
+RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_URL = f"https://github.com/{REPO}/releases"
+CHANGES_URL = RELEASES_URL
+RELEASE_FILE = "gamesync.tar.gz"   # the release's download, listed in its SHA256SUMS
 UPDATE_EVERY = 86400        # look for a new version once a day
 UPDATE_RETRY = 6 * 3600     # after a failed check, try again in 6 hours
 HANDOVER_TTL = 300          # the updated service keeps the old login for this long
@@ -4292,16 +4429,41 @@ def version_tuple(v: str) -> tuple:
     return tuple(int(x) for x in m.groups()) if m else ()
 
 
-def latest_version() -> str:
-    """The VERSION line of gamesync on GitHub (only the start of the file is downloaded)."""
-    req = urllib.request.Request(f"{REPO_RAW}/gamesync", headers={
-        "User-Agent": f"gamesync/{VERSION}", "Range": "bytes=0-8191"})
+def latest_release() -> dict:
+    """The newest published release on GitHub: {"version", "notes", "url"}."""
+    req = urllib.request.Request(RELEASE_API, headers={
+        "User-Agent": f"gamesync/{VERSION}", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=10) as r:
-        text = r.read(1_000_000).decode("utf-8", "replace")
-    m = re.search(r'^VERSION = "(\d+\.\d+\.\d+)"$', text, re.M)
-    if not m:
-        raise ValueError("no version found")
-    return m.group(1)
+        d = json.loads(r.read(2_000_000))
+    m = re.fullmatch(r"v(\d+\.\d+\.\d+)", str(d.get("tag_name") or "")) if isinstance(d, dict) else None
+    if not m or d.get("draft") or d.get("prerelease"):
+        raise ValueError("no release found")
+    url = str(d.get("html_url") or "")
+    return {"version": m.group(1), "notes": str(d.get("body") or "")[:4000],
+            "url": url if url.startswith(RELEASES_URL + "/") else RELEASES_URL}
+
+
+def release_notes(notes: str, limit: int = 6) -> list[str]:
+    """The main points of a release's notes, for the update notice: each "- " item's bold
+    headline (or its first sentence), without Markdown."""
+    items: list[str] = []
+    for line in notes.splitlines():
+        if line.startswith(("- ", "* ")):
+            items.append(line[2:].strip())
+        elif items and line.startswith("  ") and line.strip():
+            items[-1] += " " + line.strip()   # an item wrapped over several lines
+        elif not line.strip() and len(items) >= limit:
+            break
+    out = []
+    for item in items:
+        m = re.match(r"\*\*(.+?)\*\*", item)
+        text = m.group(1) if m else re.split(r"(?<=\.)\s", item, 1)[0]
+        text = re.sub(r"\*\*|__|`", "", text).strip()
+        if text:
+            out.append(text if len(text) <= 160 else text[:157].rstrip() + "…")
+        if len(out) >= limit:
+            break
+    return out
 
 
 def install_kind() -> str:
@@ -4330,7 +4492,8 @@ def update_check_tick(cfg: dict, force: bool = False) -> bool:
     if not force and (t - int(d.get("checked", 0)) < wait or games_running()):
         return False
     try:
-        d = {"checked": t, "latest": latest_version()}
+        rel = latest_release()
+        d = {"checked": t, "latest": rel["version"], "notes": rel["notes"], "url": rel["url"]}
     except (urllib.error.URLError, OSError, ValueError) as exc:
         d = {**d, "checked": t, "failed": True}
         log(f"update check failed: {exc}", echo=False)
@@ -4350,43 +4513,85 @@ def update_status(cfg: dict) -> dict:
     return {"current": VERSION, "latest": latest, "enabled": enabled, "checked": int(d.get("checked", 0)),
             "available": enabled and version_tuple(latest) > version_tuple(VERSION),
             "how": kind, "dir": str(Path(__file__).resolve().parent) if kind == "git" else "",
-            "changes": CHANGES_URL}
+            "changes": str(d.get("url") or CHANGES_URL), "notes": release_notes(str(d.get("notes") or ""))}
+
+
+def _download(url: str, limit: int) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"gamesync/{VERSION}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read(limit + 1)
+    except (urllib.error.URLError, OSError) as exc:
+        raise GameSyncError(f"Couldn't download the update: {exc}") from None
+    if len(data) > limit:
+        raise GameSyncError("The update download is too big; try again later")
+    return data
+
+
+def fetch_release(version: str, folder: Path) -> Path:
+    """Download a release, check it against its SHA256SUMS, and return the saved file."""
+    base = f"{RELEASES_URL}/download/v{version}" if version_tuple(version) else f"{RELEASES_URL}/latest/download"
+    sums = _download(f"{base}/SHA256SUMS", 100_000).decode("utf-8", "replace")
+    want = next((ln.split()[0] for ln in sums.splitlines()
+                 if re.fullmatch(rf"[0-9a-f]{{64}}  \*?{re.escape(RELEASE_FILE)}", ln.strip())), None)
+    data = _download(f"{base}/{RELEASE_FILE}", 50_000_000)
+    if not want or hashlib.sha256(data).hexdigest() != want:
+        raise GameSyncError("The update download didn't match its checksum, so it wasn't installed. "
+                            "Try again later.")
+    path = folder / RELEASE_FILE
+    write_atomic(path, data)
+    return path
+
+
+def release_get_sh(tarball: Path) -> bytes:
+    """get.sh from inside a checked release (so only checked code runs)."""
+    import tarfile
+    try:
+        with tarfile.open(tarball, "r:gz") as tar:
+            names = {m.name: m for m in tar.getmembers() if m.isfile()}
+            top = {n.split("/", 1)[0] for n in names}
+            if len(top) != 1:
+                raise GameSyncError("The update download looks wrong; try again later")
+            root = top.pop()
+            head = tar.extractfile(names[f"{root}/gamesync"]).read(8192).decode("utf-8", "replace")
+            script = tar.extractfile(names[f"{root}/get.sh"]).read(1_000_000)
+    except (tarfile.TarError, KeyError, OSError, AttributeError):
+        raise GameSyncError("The update download looks wrong; try again later") from None
+    if not re.search(r'(?m)^VERSION = "\d+\.\d+\.\d+"$', head) or \
+            not script.startswith(b"#!/usr/bin/env bash") or f'REPO="{REPO}"'.encode() not in script:
+        raise GameSyncError("The update download looks wrong; try again later")
+    return script
 
 
 def start_update(token: str) -> str:
-    """Run the installer again in the background (it restarts this service when done)."""
+    """Install the newest release in the background (the installer restarts this service)."""
     if install_kind() != "auto":
         raise GameSyncError("This copy of gamesync wasn't installed by the installer, so it "
                             "can't update itself. Run the install command again.")
-    req = urllib.request.Request(f"{REPO_RAW}/get.sh", headers={"User-Agent": f"gamesync/{VERSION}"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            script = r.read(1_000_000)
-    except (urllib.error.URLError, OSError) as exc:
-        raise GameSyncError(f"Couldn't download the update: {exc}") from None
-    if not script.startswith(b"#!/usr/bin/env bash") or b'REPO="gamesync-linux/gamesync"' not in script:
-        raise GameSyncError("The update download looks wrong; try again later")
     folder = _update_dir()
     folder.mkdir(parents=True, exist_ok=True)
+    tarball = fetch_release(str(_read_update().get("latest") or ""), folder)
     get_sh, out = folder / "get.sh", folder / "update.log"
-    write_atomic(get_sh, script)
+    write_atomic(get_sh, release_get_sh(tarball))
     # the new service takes over this login, so the open dashboard keeps working
     handover = folder / "handover.json"
     write_atomic(handover, json.dumps({"token": token, "until": now() + HANDOVER_TTL}).encode())
     os.chmod(handover, 0o600)
     cmd = ["bash", "-c", 'bash "$1" >"$2" 2>&1', "gamesync-update", str(get_sh), str(out)]
-    env = {**os.environ, "GAMESYNC_NO_OPEN": "1", "GAMESYNC_NO_PACKAGES": "1"}
+    env = {**os.environ, "GAMESYNC_NO_OPEN": "1", "GAMESYNC_NO_PACKAGES": "1",
+           "GAMESYNC_TARBALL": str(tarball)}
     if shutil.which("systemd-run"):
         # its own unit, so restarting gamesync.service doesn't stop the update halfway
         cmd = ["systemd-run", "--user", "--collect", "--quiet", f"--unit=gamesync-update-{now()}",
-               "--setenv=GAMESYNC_NO_OPEN=1", "--setenv=GAMESYNC_NO_PACKAGES=1", *cmd]
+               "--setenv=GAMESYNC_NO_OPEN=1", "--setenv=GAMESYNC_NO_PACKAGES=1",
+               f"--setenv=GAMESYNC_TARBALL={tarball}", *cmd]
     try:
         subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
         handover.unlink(missing_ok=True)
         raise GameSyncError(f"Couldn't start the update: {exc}") from None
-    log("updating gamesync (running the installer again)")
+    log("updating gamesync (installing the checked release)")
     return "Updating… the page reloads by itself in about a minute"
 
 
@@ -5173,6 +5378,23 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(5)
     threading.Thread(target=playtime_follow, daemon=True).start()
+
+    def outside_watch():   # gamesync games started without `gamesync run`
+        watch = OutsideSessions(cfg, lambda: httpd.cache.get("apps", lambda: tracked_apps(cfg))
+                                if cfg.get("remote") else [])
+        last_err = ""
+        while True:
+            try:
+                if cfg.get("watch_outside", True):
+                    for app in watch.tick():
+                        httpd.cache.drop(app)
+                last_err = ""
+            except Exception as exc:   # never let it die
+                if str(exc) != last_err:
+                    log(f"outside games: {type(exc).__name__}: {exc}", echo=False)
+                    last_err = str(exc)
+            time.sleep(5)
+    threading.Thread(target=outside_watch, daemon=True).start()
 
     def update_checker():   # once a day: is there a newer gamesync?
         time.sleep(60)
