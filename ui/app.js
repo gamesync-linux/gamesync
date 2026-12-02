@@ -1162,6 +1162,7 @@ function timeline(g) {
         h("div.when", `${s.cloud_time ? fmtFull.format(new Date(s.cloud_time * 1000)) : ""} · from ${s.cloud_host || "?"}`)),
       h("div")));
   }
+  const busy = g.state === "playing" || g.lock;
   for (const b of g.backup_list) {
     const restore = h("button.btn.small.go", { type: "button" }, icon("restore"), "Restore");
     restore.addEventListener("click", async () => {
@@ -1170,24 +1171,59 @@ function timeline(g) {
         `Your current saves (rev ${s.cloud_rev}) are backed up first, so you can go back.`, "Restore");
       if (ok) act(g.app, "restore", { backup: b.name }, restore);
     });
-    if (g.state === "playing" || g.lock) { restore.disabled = true; restore.title = T("Close the game first"); }
-    const same = b.rev && b.rev === s.cloud_rev;   // copy of what is already current
-    out.push(h("div.tl",
+    if (busy) { restore.disabled = true; restore.title = T("Close the game first"); }
+    const same = !b.named && b.rev && b.rev === s.cloud_rev;   // copy of what is already current
+    let title = b.rev ? `Backup of rev ${b.rev}` : "Backup", badge = same ? h("span.badge", "same as current") : null;
+    if (b.kept) {
+      title = b.rev ? `Kept: rev ${b.rev} from ${b.host}` : `Kept: saves from ${b.host}`;
+      badge = h("span.badge", { title: T("Kept when you chose between two versions. Not removed with the other backups.") }, "kept");
+    } else if (b.named) {
+      title = document.createTextNode(b.label);   // the player's own words: not translated
+      badge = h("span.badge.named", { title: T("A backup you named. gamesync never deletes it; you can.") }, "named");
+    }
+    const sub = [fmtFull.format(new Date(b.time * 1000))];
+    if (b.named && b.host) sub.push(b.source === "cloud" ? `cloud saves${b.rev ? ` (rev ${b.rev})` : ""}` : `saves from ${b.host}`);
+    const buttons = h("div.tl-buttons", same ? null : restore);
+    if (b.kept || b.named) {
+      const del = h("button.btn.small.subtle-danger", { type: "button", "aria-label": "Delete this backup", title: "Delete this backup" }, icon("trash"));
+      del.addEventListener("click", async () => {
+        if (await confirmBox("Delete this backup?", `${b.named ? `"${b.label}"` : title} will be deleted from the cloud. This can't be undone.`, "Delete", true))
+          act(g.app, "delete-backup", { backup: b.name }, del);
+      });
+      buttons.append(del);
+    }
+    out.push(h("div.tl" + (b.named ? ".named" : ""),
       h("div.shot", shotImg(g, b.shot)),
-      h("div", h("div.what", b.kept ? (b.rev ? `Kept: rev ${b.rev} from ${b.host}` : `Kept: saves from ${b.host}`)
-        : b.rev ? `Backup of rev ${b.rev}` : "Backup",
-        same ? h("span.badge", "same as current") : b.kept ? h("span.badge", { title: T("Kept when you chose between two versions. Not removed with the other backups.") }, "kept") : null),
-        h("div.when", fmtFull.format(new Date(b.time * 1000)))),
-      same ? h("div") : restore));
+      h("div", h("div.what", title, badge), h("div.when", sub.join(" · "))),
+      buttons));
   }
   if (!out.length) out.push(h("div.empty", "No saves in the cloud yet."));
   const extra = extraSaves(g);
-  const list = [...(extra ? [extra] : []), h("div.timeline", ...out)];
+  const list = [...(extra ? [extra] : []), backupNow(g, busy), h("div.timeline", ...out)];
   if (g.events.length) {
     list.push(h("div.sub-head", "Activity on this PC"),
       h("div.events", ...g.events.map((e) => h("div.ev", h("time", when(e.time)), h("span", e.text)))));
   }
   return list;
+}
+
+// "Back up now" with a name: kept until you delete it
+function backupNow(g, busy) {
+  if (!g.saves.files && !g.saves.cloud_rev) return null;
+  const input = h("input", { type: "text", maxlength: "60", placeholder: "Name it, like: before the final boss",
+    "aria-label": "Backup name" });
+  const btn = h("button.btn.small.primary", { type: "button" }, icon("up"), "Back up now");
+  const go = () => {
+    const label = input.value.trim();
+    if (!label) { input.focus(); toast("Give the backup a name", true); return; }
+    act(g.app, "backup", { label }, btn);
+  };
+  btn.addEventListener("click", go);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  if (busy) { btn.disabled = input.disabled = true; btn.title = T("Close the game first"); }
+  return h("div.backup-now", input, btn,
+    h("div.hint", g.saves.files ? "Backs up the saves on this PC. gamesync never deletes named backups."
+      : "Backs up the cloud saves. gamesync never deletes named backups."));
 }
 
 let achSort = "recent";

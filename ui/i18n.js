@@ -245,6 +245,35 @@
       "Os saves do backup de {d} viram os saves atuais em todos os seus PCs.\n\nSeus saves atuais (rev {c}) ganham um backup antes, então dá para voltar.",
     "Backup of rev {n}": "Backup da rev {n}",
     "same as current": "igual ao atual",
+    // ---------- named backups, Game Mode (v0.20)
+    "Name it, like: before the final boss": "Dê um nome, tipo: antes do chefe final",
+    "Backup name": "Nome do backup",
+    "Back up now": "Fazer backup agora",
+    "Give the backup a name": "Dê um nome para o backup",
+    "Backs up the saves on this PC. gamesync never deletes named backups.":
+      "Faz backup dos saves deste PC. O gamesync nunca apaga backups com nome.",
+    "Backs up the cloud saves. gamesync never deletes named backups.":
+      "Faz backup dos saves da nuvem. O gamesync nunca apaga backups com nome.",
+    "A backup you named. gamesync never deletes it; you can.":
+      "Um backup que você nomeou. O gamesync nunca apaga; você pode apagar.",
+    "named": "com nome",
+    "Delete this backup": "Apagar este backup",
+    "Delete": "Apagar",
+    "Delete this backup?": "Apagar este backup?",
+    "{x} will be deleted from the cloud. This can't be undone.": "{x} será apagado da nuvem. Não dá para desfazer.",
+    "cloud saves (rev {n})": "saves da nuvem (rev {n})",
+    "cloud saves": "saves da nuvem",
+    "saves from {host}": "saves de {host}",
+    "backed up this PC's saves as {x} (kept until you delete it)": "backup dos saves deste PC feito como {x} (guardado até você apagar)",
+    "backed up the cloud saves as {x} (kept until you delete it)": "backup dos saves da nuvem feito como {x} (guardado até você apagar)",
+    "deleted the backup {x}": "backup {x} apagado",
+    "gamesync keeps running in Game Mode": "O gamesync continua rodando no Modo de Jogo",
+    "It stays on when you switch between Desktop and Game Mode": "Ele continua ligado quando você troca entre o Modo Desktop e o Modo de Jogo",
+    "gamesync may stop in Game Mode": "O gamesync pode parar no Modo de Jogo",
+    "Switching between Desktop and Game Mode can stop background programs. Keep gamesync running so it syncs there too.":
+      "Trocar entre o Modo Desktop e o Modo de Jogo pode parar programas em segundo plano. Mantenha o gamesync rodando para ele sincronizar lá também.",
+    "Keep it running": "Manter rodando",
+    "Done: gamesync keeps running when you switch to Game Mode.": "Pronto: o gamesync continua rodando quando você muda para o Modo de Jogo.",
     // ---------- both changed / upload held (v0.18)
     "Changed here and in the cloud": "Mudou aqui e na nuvem",
     "Upload held: files missing here": "Envio segurado: faltam arquivos aqui",

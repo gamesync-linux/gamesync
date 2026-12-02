@@ -420,6 +420,49 @@ class SafetyHelperTests(unittest.TestCase):
         self.assertTrue(gs.launched_by_gamesync([["python3", "/x/gamesync", "run", "%command%"]]))
         self.assertFalse(gs.launched_by_gamesync([["python3", "/x/gamesync", "serve"]]))
 
+    def test_named_backups_are_never_pruned(self):
+        b = gs.parse_backup("20260101-120000-named")
+        self.assertEqual((b["named"], b["kept"], b["rev"]), (True, False, None))
+        rem = FakeRemote(["20260101-000000-named", "20260102-000000-rev1", "20260103-000000-rev2"])
+        gs.backup_cloud_saves(FakeGame(rem), 3)
+        self.assertIn("20260101-000000-named", rem.dirs)
+        self.assertEqual(gs.clean_label("  before\tthe\n boss \x07 "), "before the boss")
+        self.assertEqual(len(gs.clean_label("x" * 200)), 60)
+
+    def test_game_mode_systems(self):
+        tmp = Path(tempfile.mkdtemp())
+        dmi = tmp / "dmi"
+        dmi.mkdir()
+        osr = tmp / "os-release"
+        cases = [('ID=steamos\nID_LIKE=arch\n', "", True), ('ID=bazzite\nVARIANT_ID=bazzite-deck\n', "", True),
+                 ('ID=arch\n', "Jupiter", True), ('ID=arch\n', "", False), ('ID=ubuntu\nID_LIKE=debian\n', "", False)]
+        for text, board, want in cases:
+            osr.write_text(text)
+            (dmi / "board_name").write_text(board)
+            (dmi / "board_vendor").write_text("Valve" if board else "")
+            self.assertEqual(gs.game_mode_system(str(osr), str(dmi)), want, (text, board))
+        shutil.rmtree(tmp)
+        with mock.patch.object(gs, "game_mode_system", return_value=True):
+            with mock.patch.object(gs, "linger_on", return_value=False):
+                c = gs.game_mode_check()
+                self.assertEqual((c["level"], c["fix"]["id"]), ("warn", "linger"))
+            with mock.patch.object(gs, "linger_on", return_value=True):
+                self.assertEqual(gs.game_mode_check()["level"], "ok")
+            with mock.patch.object(gs, "linger_on", return_value=None):
+                self.assertIsNone(gs.game_mode_check())
+        with mock.patch.object(gs, "game_mode_system", return_value=False):
+            self.assertIsNone(gs.game_mode_check())                 # a desktop: nothing to say
+
+    def test_linger_fix(self):
+        ok = mock.MagicMock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(gs.subprocess, "run", return_value=ok) as run, \
+             mock.patch.object(gs, "linger_on", return_value=True):
+            self.assertIn("keeps running", gs.do_fix("linger", {}))
+        self.assertEqual(run.call_args[0][0], ["loginctl", "enable-linger"])
+        bad = mock.MagicMock(returncode=1, stdout="", stderr="denied")
+        with mock.patch.object(gs.subprocess, "run", return_value=bad), self.assertRaises(gs.GameSyncError):
+            gs.do_fix("linger", {})
+
     def test_shrinks(self):
         meta = {"files": 12, "bytes": 16000}
         self.assertTrue(gs.shrinks(meta, 0, 0))
@@ -602,6 +645,39 @@ class RunEndToEndTests(unittest.TestCase):
         watch = gs.OutsideSessions({"remote": str(self.cloud)}, lambda: ["42"], procs=lambda: procs)
         self.assertEqual(watch.tick(), [])
         self.assertEqual(self.notes, [])
+
+    # ---- v0.20: named backups
+    def test_named_backup_restore_and_delete(self):
+        saves_a = self.use_pc("pc-a")
+        write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text({!r})"
+        self.assertEqual(self.run_game(write.format(str(saves_a), "before boss")), 0)
+        self.assertEqual(gs.main(["backup", "42", "before", "the", "boss"]), 0)
+        cfg = {"remote": str(self.cloud)}
+        game = gs.Game("42", cfg)
+        named = [d.name for d in (self.cloud / "42/backups").iterdir() if d.name.endswith("-named")]
+        self.assertEqual(len(named), 1)
+        self.assertEqual((self.cloud / "42/backups" / named[0] / "saves/slot.save").read_text(), "before boss")
+        label = gs.named_labels(game)[named[0]]
+        self.assertEqual((label["label"], label["from"], label["rev"]), ("before the boss", "pc", 1))
+        # played on, many times: the named one stays, the normal ones get pruned
+        for i in range(7):
+            self.assertEqual(self.run_game(write.format(str(saves_a), f"after {i}")), 0)
+        self.assertTrue((self.cloud / "42/backups" / named[0]).is_dir())
+        # restore it, then delete it
+        gs.do_action("42", "restore", {"backup": named[0]}, cfg)
+        self.assertEqual((saves_a / "slot.save").read_text(), "before boss")
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "before boss")
+        normal = next(d.name for d in (self.cloud / "42/backups").iterdir() if d.name.endswith(tuple("0123456789")))
+        with self.assertRaises(gs.GameSyncError):
+            gs.delete_backup(game, normal)                            # gamesync cleans those up itself
+        gs.do_action("42", "delete-backup", {"backup": named[0]}, cfg)
+        self.assertFalse((self.cloud / "42/backups" / named[0]).exists())
+        self.assertEqual(gs.named_labels(game), {})
+        with self.assertRaises(gs.GameSyncError):
+            gs.backup_now(game, "   ")                                # needs a name
+        gs.write_lock(game)
+        with self.assertRaises(gs.GameSyncError):
+            gs.backup_now(game, "mid-game")                           # the game is open here
 
     # ---- v0.18: an upload that would delete most of the cloud saves
     def test_upload_held_when_save_files_vanish(self):
@@ -958,7 +1034,8 @@ class TranslationTests(unittest.TestCase):
     def test_states_and_checks_are_translated(self):
         for text in gs.STATE_TEXT.values():
             self.assertIn(text, self.keys)
-        for text in ("No cloud connected", "Cloud connected", "Steam found", "Fast sync engine",
+        for text in ("gamesync keeps running in Game Mode", "gamesync may stop in Game Mode", "Keep it running",
+                     "No cloud connected", "Cloud connected", "Steam found", "Fast sync engine",
                      "Steam can find gamesync", "\"Steam (gamesync)\" launcher installed"):
             self.assertIn(text, self.keys)
 
@@ -1002,7 +1079,7 @@ class UpdateTests(unittest.TestCase):
                 _real_latest_release()
         self.assertEqual(gs.release_notes("intro\n- **New** thing\n* `x` y\n- \n"), ["New", "x y"])
         self.assertEqual(gs.release_notes((HERE.parent / "CHANGELOG.md").read_text().split("## 0.18.0")[0]
-                                          .split(f"## {gs.VERSION} ")[1])[0], "Games started without gamesync are caught.")
+                                          .split("## 0.19.0 ")[1])[0], "Games started without gamesync are caught.")
         self.assertEqual(gs.release_notes("- One. Two\n  wrapped.\n- Plain item\n  goes on"),
                          ["One.", "Plain item goes on"])
         # the real file keeps VERSION near the top, where the update check of a release reads it

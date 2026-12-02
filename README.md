@@ -41,6 +41,14 @@ seconds. If something goes wrong, you get a notification.
 > Omarchy, EndeavourOS, Manjaro, openSUSE and SteamOS (Steam Deck).
 > Not supported yet: the **Flatpak** version of Steam.
 
+**Steam Deck:** install it in Desktop Mode (Konsole) with the same line. The installer asks
+once to keep gamesync running when you switch to Game Mode (`loginctl enable-linger`); the
+dashboard shows a **Keep it running** button if that's off. Games then sync in Game Mode too.
+In Game Mode you don't see the dashboard, so a "Which saves do you want to keep?" question
+(both PCs changed the saves) starts the game with the Deck's saves after 2 minutes and waits
+for your choice in the dashboard next time you're in Desktop Mode. *Not tested on a real Deck
+yet; tell us how it goes.*
+
 ## On your other PC
 
 Do the same three steps. Sign in to the **same cloud account** and pick the **same games**.
@@ -179,7 +187,8 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
   the right button for each case (Sync now, Download, Set up, Remove lock).
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
-  up first), what gamesync did on this PC, and the full achievement list with unlock dates
+  up first), **Back up now** to keep a backup under your own name ("before the final boss";
+  gamesync never deletes those, you can), what gamesync did on this PC, and the full achievement list with unlock dates
   and how many players have each one (rare ones in yellow). Sort it by recent, most common or
   rarest, and see the **easiest achievements left** (the locked ones most players have).
   Locked hidden achievements stay hidden.
@@ -338,6 +347,7 @@ gamesync steam [args]      Start Steam with playtime/achievement sync
 gamesync status [APPID]    What's on this PC vs. in the cloud
 gamesync push APPID        Upload now           (--force: ignore "cloud is newer")
 gamesync pull APPID        Download now         (--force: re-download even if up to date)
+gamesync backup APPID NAME  Back up the saves under a name (never deleted by gamesync)
 gamesync resolve APPID cloud|local   Saves changed here and in the cloud: keep one
                            (the other is kept as a cloud backup)
 gamesync unlock APPID      Remove a lock left by a PC that crashed

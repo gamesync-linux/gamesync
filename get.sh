@@ -238,6 +238,26 @@ ok "version $("$APP_DIR/gamesync" --version | awk '{print $2}') in $APP_DIR"
 step "Setting up"
 bash "$APP_DIR/install.sh" --quiet ${GAMESYNC_NO_SERVICE:+--no-service}
 
+# Steam Deck and other Game Mode systems: switching between Desktop and Game Mode can stop
+# background services. "Linger" keeps gamesync running (asked once; the page can do it later).
+gamemode=0
+case " ${ID:-} ${ID_LIKE:-} " in *" steamos "*|*" chimeraos "*|*" holoiso "*) gamemode=1 ;; esac
+case "${VARIANT_ID:-}" in *deck*) gamemode=1 ;; esac
+board="${GAMESYNC_DMI_BOARD-$(cat /sys/class/dmi/id/board_name 2>/dev/null || true)}"   # overridable for tests
+case "$board" in Jupiter|Galileo) gamemode=1 ;; esac
+if [ $gamemode = 1 ] && [ "${GAMESYNC_NO_SERVICE:-}" != 1 ] && have loginctl \
+        && [ "$(loginctl show-user "$(id -u)" -p Linger --value 2>/dev/null)" != yes ]; then
+    step "Keeping gamesync running in Game Mode"
+    printf '    Switching between Desktop and Game Mode can stop background programs.\n'
+    printf '    This keeps gamesync running. It will run:\n      %sloginctl enable-linger%s\n' "$dim" "$off"
+    if ask "Keep gamesync running?"; then
+        if loginctl enable-linger 2>/dev/null; then ok "gamesync keeps running in Game Mode"
+        else note "couldn't turn it on; run this yourself: sudo loginctl enable-linger $(id -un)"; fi
+    else
+        note "skipped (the gamesync page can turn it on later)"
+    fi
+fi
+
 # ---------------------------------------------------------------- 6. welcome page
 step "Almost done"
 if [ "${GAMESYNC_NO_OPEN:-}" != 1 ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; } && have xdg-open; then

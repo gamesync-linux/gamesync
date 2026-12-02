@@ -4,6 +4,18 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.20.0 — 2026-12-02
+
+- **Named backups.** **Back up now** in a game's details (or `gamesync backup APPID NAME`)
+  keeps a backup under your own name, like "before the final boss". gamesync never deletes
+  named backups; you can, with the trash button. Kept copies (from choosing between two
+  versions) can be deleted the same way. It backs up the saves on this PC, or the cloud's
+  when this PC has none.
+- **Steam Deck: gamesync keeps running in Game Mode.** Switching between Desktop and Game
+  Mode can stop background programs. On SteamOS and handhelds the installer asks once to keep
+  gamesync running (`loginctl enable-linger`), and the dashboard shows a **Keep it running**
+  button when that's off.
+
 ## 0.19.0 — 2026-12-02
 
 - **Games started without gamesync are caught.** If a game's Launch Options lost

@@ -613,3 +613,13 @@ body.wizard #main, body.wizard #foot { display: none; }
 .choice .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .alert .notes { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
 .alert .notes li { margin: 2px 0; }
+
+/* ---------- named backups */
+.backup-now { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-bottom: 12px; }
+.backup-now input { min-width: 0; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line-soft);
+  background: var(--surface-2); color: var(--text); font: inherit; font-size: 13.5px; }
+.backup-now input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.backup-now .hint { grid-column: 1 / -1; font-size: 12.5px; color: var(--muted); }
+.tl-buttons { display: flex; gap: 6px; align-items: center; }
+.tl.named { border-color: color-mix(in srgb, var(--accent) 25%, var(--line-soft)); }
+.badge.named { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }

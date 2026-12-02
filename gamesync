@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1191,6 +1191,79 @@ def resolve_conflict(game: "Game", choice: str, meta: dict | None = None,
         raise GameSyncError("Choose cloud or local")
 
 
+# --------------------------------------------------------------------------- named backups
+#
+# "Back up now" with a name ("before the final boss"): a backup the normal clean-up never
+# removes. Stored like the others, as backups/<date>-named/{saves,extra}; the names live in
+# <app>/named.json, which only the details page reads.
+
+NAMED_FILE = "named.json"
+
+
+def clean_label(label: str) -> str:
+    label = "".join(c for c in re.sub(r"\s+", " ", str(label)) if c.isprintable())
+    label = re.sub(r" +", " ", label).strip()
+    return label[:60].rstrip()
+
+
+def named_labels(game: "Game") -> dict:
+    d = game.remote.read_json(*game.r(NAMED_FILE)) or {}
+    return {k: v for k, v in d.items() if isinstance(v, dict) and BACKUP_RE.match(k)}
+
+
+def backup_now(game: "Game", label: str) -> str:
+    """Back up this PC's saves (or the cloud's, when this PC has none) under a name."""
+    label = clean_label(label)
+    if not label:
+        raise GameSyncError("Give the backup a name")
+    lock, meta, extra = parallel(lambda: read_lock(game), lambda: cloud_meta(game),
+                                 lambda: cloud_extra(game))
+    if lock and lock.get("host") == socket.gethostname():
+        raise GameSyncError("Close the game first: it may be writing its saves right now")
+    files = local_save_files(game, extra)
+    rev = int(meta.get("rev", 0))
+    name = f"{stamp()}-named"
+    dest = game.r("backups", name)
+    if files:
+        source = "pc"
+        same = saves_fingerprint(game, extra) == meta.get("digest")
+        if game.saves.is_dir():
+            game.remote.sync_up(game.saves, *dest, "saves")
+        if extra:
+            push_extra(game, extra, dest=dest + ["extra"])
+    elif rev:
+        source, same = "cloud", True
+        have = set(game.remote.list_dirs(*game.r()))
+        for part in ("saves", "extra"):
+            if part in have:
+                game.remote.server_copy(game.r(part), dest + [part])
+    else:
+        raise GameSyncError("There are no saves to back up yet")
+    labels = named_labels(game)
+    labels[name] = {"label": label, "host": socket.gethostname(), "time": now(), "from": source,
+                    "rev": rev if same and rev else None}
+    game.remote.write_json(labels, *game.r(NAMED_FILE))
+    log(f"{game.name}: backed up " + ("this PC's saves" if source == "pc" else "the cloud saves")
+        + f" as \"{label}\" (kept until you delete it)")
+    return name
+
+
+def delete_backup(game: "Game", name: str) -> None:
+    """Delete a named or kept backup (the others are cleaned up by gamesync itself)."""
+    b = parse_backup(name)
+    if not b or not (b["named"] or b["kept"]):
+        raise GameSyncError("Only named and kept backups can be deleted; the others are "
+                            "cleaned up by gamesync")
+    if name not in game.remote.list_dirs(*game.r("backups")):
+        raise GameSyncError("That backup isn't there anymore")
+    game.remote.purge(*game.r("backups", name))
+    labels = named_labels(game)
+    label = (labels.pop(name, None) or {}).get("label")
+    if b["named"]:
+        game.remote.write_json(labels, *game.r(NAMED_FILE))
+    log(f"{game.name}: deleted the backup " + (f"\"{label}\"" if label else f"from {human_time(b['time'])}"))
+
+
 CHOICE_WAIT = 120   # seconds a game launch waits for "which saves?" before starting anyway
 
 
@@ -1349,7 +1422,8 @@ def backup_cloud_saves(game: Game, rev: int) -> None:
         if part in have:
             game.remote.server_copy(game.r(part), game.r("backups", name, part))
     keep = int(game.cfg.get("keep_backups", 5))
-    dirs = sorted(d for d in dirs + [name] if "-kept-" not in d)   # kept copies stay
+    dirs = sorted(d for d in dirs + [name]                         # kept and named copies stay
+                  if "-kept-" not in d and not d.endswith("-named"))
     for old in dirs[:-keep] if keep > 0 else dirs:
         game.remote.purge(*game.r("backups", old))
 
@@ -1426,11 +1500,65 @@ def _read(path: str) -> str:
 
 def os_name(os_release: str = "/etc/os-release") -> str:
     """The system's own short name: Omarchy, CachyOS Linux, SteamOS, Bazzite, Ubuntu…"""
+    fields = os_fields(os_release)
+    return (fields.get("NAME") or fields.get("PRETTY_NAME") or "Linux")[:40]
+
+
+def os_fields(os_release: str = "/etc/os-release") -> dict:
     fields = {}
     for line in _read(os_release).splitlines():
         k, _, v = line.partition("=")
         fields[k.strip()] = v.strip().strip('"').strip("'")
-    return (fields.get("NAME") or fields.get("PRETTY_NAME") or "Linux")[:40]
+    return fields
+
+
+# --------------------------------------------------------------------------- Game Mode (Steam Deck)
+#
+# Switching between Desktop and Game Mode on SteamOS ends one login session and starts another;
+# in between, systemd can stop the user's background services, gamesync's included. "Linger"
+# keeps the user's services running regardless. Turned on by the installer (it asks) or by the
+# dashboard's fix, only on SteamOS-like systems and handhelds.
+
+GAME_MODE_OS = {"steamos", "chimeraos", "holoiso"}
+
+
+def game_mode_system(os_release: str = "/etc/os-release", dmi: str = "/sys/class/dmi/id") -> bool:
+    f = os_fields(os_release)
+    ids = set(f"{f.get('ID', '')} {f.get('ID_LIKE', '')}".lower().split())
+    return bool(ids & GAME_MODE_OS) or "deck" in f.get("VARIANT_ID", "").lower() \
+        or device_kind(dmi) in ("Steam Deck", "Handheld")
+
+
+def linger_on() -> bool | None:
+    """Does systemd keep this user's services running between logins? None: can't tell."""
+    try:
+        r = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip() in ("yes", "no"):
+            return r.stdout.strip() == "yes"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        import pwd
+        folder = Path("/var/lib/systemd/linger")
+        return (folder / pwd.getpwuid(os.getuid()).pw_name).exists() if folder.is_dir() else None
+    except (KeyError, OSError):
+        return None
+
+
+def game_mode_check() -> dict | None:
+    if not game_mode_system():
+        return None
+    on = linger_on()
+    if on is None:
+        return None
+    if on:
+        return {"level": "ok", "title": "gamesync keeps running in Game Mode",
+                "detail": "It stays on when you switch between Desktop and Game Mode"}
+    return {"level": "warn", "title": "gamesync may stop in Game Mode",
+            "detail": "Switching between Desktop and Game Mode can stop background programs. "
+                      "Keep gamesync running so it syncs there too.",
+            "fix": {"id": "linger", "label": "Keep it running"}}
 
 
 def device_kind(dmi: str = "/sys/class/dmi/id") -> str:
@@ -2017,6 +2145,12 @@ def cmd_pull(args, cfg) -> int:
     return 0
 
 
+def cmd_backup(args, cfg) -> int:
+    game = Game(args.app, cfg)
+    backup_now(game, " ".join(args.name))
+    return 0
+
+
 def cmd_resolve(args, cfg) -> int:
     game = Game(args.app, cfg)
     choose_saves(game, args.choice)
@@ -2105,7 +2239,7 @@ def cmd_doctor(args, cfg) -> int:
 
 DEFAULT_PORT = 47816
 STEAM_TOOLS = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common Redistributables|SteamVR)\b")
-BACKUP_RE = re.compile(r"^(\d{8}-\d{6})(?:-rev(\d+))?(?:-kept-([\w.-]+))?$")
+BACKUP_RE = re.compile(r"^(\d{8}-\d{6})(?:-rev(\d+))?(?:-kept-([\w.-]+)|-(named))?$")
 LOG_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] (.*)$")
 ART_FILES = {"portrait": "library_600x900", "header": "library_header", "hero": "library_hero",
              "logo": "logo"}
@@ -2284,7 +2418,7 @@ def parse_backup(name: str) -> dict | None:
         return None
     ts = int(_dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").timestamp())
     return {"name": name, "time": ts, "rev": int(m.group(2)) if m.group(2) else None,
-            "kept": bool(m.group(3)), "host": m.group(3)}
+            "kept": bool(m.group(3)), "host": m.group(3), "named": bool(m.group(4))}
 
 
 def log_events(name: str, limit: int = 40) -> list[dict]:
@@ -2455,8 +2589,13 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
 
         def shot_before(ts):
             return next((s["name"] for s in shots if ts and s["time"] <= ts), None)
+        labels = named_labels(game) if any(b["named"] for b in backups) else {}
         for b in backups:
             b["shot"] = shot_before(b["time"])
+            if b["named"]:
+                info_ = labels.get(b["name"]) or {}
+                b.update(label=info_.get("label") or "Named backup", host=info_.get("host"),
+                         source=info_.get("from"), rev=info_.get("rev"))
         report.update({
             "launch_options": opts, "suggested_launch_options": with_gamesync(opts),
             "backup_list": backups, "events": log_events(name),
@@ -2559,6 +2698,9 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
     sb = steam_button_check(cfg)
     if sb:
         add("steam-button", sb["level"], sb["title"], sb["detail"], sb.get("fix"))
+    gm = game_mode_check()
+    if gm:
+        add("game-mode", gm["level"], gm["title"], gm["detail"], gm.get("fix"))
     which = shutil.which("gamesync") or (Path.home() / ".local/bin/gamesync").exists()
     add("command", "ok" if which else "warn", "Steam can find gamesync" if which else "gamesync not in PATH",
         "Launch Options can use 'gamesync run %command%'" if which
@@ -2690,7 +2832,9 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
                 push_saves(game, extra=cloud_extra(game))
 
         steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore,
-                 "extra": extra, "keep-cloud": lambda: choose_saves(game, "cloud"),
+                 "extra": extra, "backup": lambda: backup_now(game, str(body.get("label", ""))),
+                 "delete-backup": lambda: delete_backup(game, str(body.get("backup", ""))),
+                 "keep-cloud": lambda: choose_saves(game, "cloud"),
                  "keep-local": lambda: choose_saves(game, "local")}
         if action not in steps:
             raise GameSyncError("Unknown action")
@@ -2721,6 +2865,16 @@ def do_fix(fix: str, cfg: dict) -> str:
             time.sleep(2)
         open_steam_link("steam://open/games")
         return "Steam is opening again. The gamesync button shows a few seconds after it's open."
+    if fix == "linger":
+        try:
+            r = subprocess.run(["loginctl", "enable-linger"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise GameSyncError(f"Couldn't turn it on: {exc}") from None
+        if r.returncode != 0 or linger_on() is False:
+            raise GameSyncError("Couldn't turn it on here. In a terminal (Konsole), run: "
+                                "sudo loginctl enable-linger $USER")
+        log("gamesync keeps running in Game Mode now (linger turned on from the dashboard)")
+        return "Done: gamesync keeps running when you switch to Game Mode."
     if fix == "cloudredirect-sync":
         added = cr_guard_tick(cfg, {})
         return (f"Added {added} achievement{'s' * (added != 1)} to CloudRedirect's copy."
@@ -4777,7 +4931,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if not self.headers.get("X-GameSync-Token"):
                     return self._json(403, {"error": "token header required"})
                 return self._json(200, {"code": self.server.new_code()})
-            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|keep-cloud|keep-local)", path)
+            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|backup|delete-backup|keep-cloud|keep-local)", path)
             if m:
                 try:
                     msg = do_action(m.group(1), m.group(2), body, cfg)
@@ -5504,6 +5658,9 @@ def main(argv: list[str] | None = None) -> int:
         x = sub.add_parser(name, help=helptext)
         x.add_argument("app")
         x.add_argument("--force", action="store_true", help="ignore revision checks")
+    bk = sub.add_parser("backup", help="back up a game's saves under a name (never deleted by itself)")
+    bk.add_argument("app")
+    bk.add_argument("name", nargs="+")
     rs = sub.add_parser("resolve", help="the saves changed on this PC and in the cloud: keep one "
                                          "(the other is kept as a cloud backup)")
     rs.add_argument("app")
@@ -5522,7 +5679,7 @@ def main(argv: list[str] | None = None) -> int:
     DRY_RUN = args.dry_run
     cfg = load_config()
     handler = {"run": cmd_run, "steam": cmd_steam, "push": cmd_push, "pull": cmd_pull,
-               "unlock": cmd_unlock, "resolve": cmd_resolve, "status": cmd_status, "doctor": cmd_doctor,
+               "unlock": cmd_unlock, "resolve": cmd_resolve, "backup": cmd_backup, "status": cmd_status, "doctor": cmd_doctor,
                "serve": cmd_serve, "ui": cmd_ui}[args.cmd]
     try:
         return handler(args, cfg)
