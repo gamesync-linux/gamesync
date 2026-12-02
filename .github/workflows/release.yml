@@ -1,4 +1,5 @@
-# Pushing a tag like v0.19.0 publishes a release: gamesync.tar.gz (the files of that tag)
+# Pushing a tag like v0.19.0 publishes a release (or start it by hand in the Actions tab,
+# "Run workflow", with the tag): gamesync.tar.gz (the files of that tag)
 # and SHA256SUMS, with the notes from that version's section in CHANGELOG.md.
 # get.sh and the dashboard's "Update now" only install releases, after checking SHA256SUMS.
 name: release
@@ -6,20 +7,32 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish, like v0.19.0"
+        required: true
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Check the version and the changelog
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          grep -qx "VERSION = \"$v\"" gamesync || { echo "::error::gamesync says $(grep -m1 '^VERSION' gamesync), the tag is $GITHUB_REF_NAME"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version tag: $TAG"; exit 1; }
+          git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
+          v="${TAG#v}"
+          grep -qx "VERSION = \"$v\"" gamesync || { echo "::error::gamesync says $(grep -m1 '^VERSION' gamesync), the tag is $TAG"; exit 1; }
           grep -q "^## $v " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $v"; exit 1; }
 
       - name: Run the tests
@@ -31,12 +44,12 @@ jobs:
         run: |
           git archive --format=tar.gz --prefix=gamesync/ -o gamesync.tar.gz HEAD
           sha256sum gamesync.tar.gz > SHA256SUMS
-          awk -v v="${GITHUB_REF_NAME#v}" 'index($0, "## " v " ") == 1 {on = 1; next} /^## / {if (on) exit} on' CHANGELOG.md > notes.md
+          awk -v v="${TAG#v}" 'index($0, "## " v " ") == 1 {on = 1; next} /^## / {if (on) exit} on' CHANGELOG.md > notes.md
           cat SHA256SUMS notes.md
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" gamesync.tar.gz SHA256SUMS \
-            --title "gamesync ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
+          gh release create "$TAG" gamesync.tar.gz SHA256SUMS \
+            --title "gamesync ${TAG#v}" --notes-file notes.md --verify-tag
