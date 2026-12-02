@@ -373,6 +373,35 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(len(rem.dirs), 2)
 
 
+class SafetyHelperTests(unittest.TestCase):
+    """v0.18: both PCs changed the saves / an upload that deletes most cloud files."""
+
+    def test_kept_copies_are_never_pruned_with_backups(self):
+        rem = FakeRemote(["20260101-000000-rev1-kept-deck", "20260102-000000-rev1",
+                          "20260103-000000-rev2"])
+        gs.backup_cloud_saves(FakeGame(rem), 3)
+        self.assertIn(("purge", "42/backups/20260102-000000-rev1"), rem.calls)
+        self.assertIn("20260101-000000-rev1-kept-deck", rem.dirs)
+
+    def test_backup_names(self):
+        b = gs.parse_backup("20260101-120000-rev7-kept-marcelo-pc")
+        self.assertEqual((b["rev"], b["kept"], b["host"]), (7, True, "marcelo-pc"))
+        b = gs.parse_backup("20260101-120000-kept-steamdeck")
+        self.assertEqual((b["rev"], b["kept"], b["host"]), (None, True, "steamdeck"))
+        b = gs.parse_backup("20260101-120000-rev3")
+        self.assertEqual((b["rev"], b["kept"]), (3, False))
+        self.assertIsNone(gs.parse_backup("20260101-120000-kept-"))
+
+    def test_shrinks(self):
+        meta = {"files": 12, "bytes": 16000}
+        self.assertTrue(gs.shrinks(meta, 0, 0))
+        self.assertTrue(gs.shrinks(meta, 5, 7000))
+        self.assertFalse(gs.shrinks(meta, 5, 15000))    # files merged: same size
+        self.assertFalse(gs.shrinks(meta, 10, 1000))    # one save slot deleted
+        self.assertFalse(gs.shrinks({"files": 3, "bytes": 300}, 2, 100))   # only 1 file fewer
+        self.assertFalse(gs.shrinks({"rev": 4}, 0, 0))  # uploaded before v0.18: unknown
+
+
 @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
 class RunEndToEndTests(unittest.TestCase):
     """Two fake PCs share a local folder as the 'cloud' (rclone accepts local paths)."""
@@ -435,6 +464,99 @@ class RunEndToEndTests(unittest.TestCase):
         check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_b)!r}, 'slot.save').read_text() == 'level 2' else 3)"
         self.assertEqual(self.run_game(check), 0)
         self.assertEqual(self.notes, [])
+
+    # ---- v0.18: both PCs changed the saves
+    def _two_pcs_changed(self):
+        """pc-a saves 'level 1'; pc-b continues to 'b progress'; pc-a played offline meanwhile."""
+        write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text({!r})"
+        saves_a = self.use_pc("pc-a")
+        self.assertEqual(self.run_game(write.format(str(saves_a), "level 1")), 0)
+        saves_b = self.use_pc("pc-b")
+        self.assertEqual(self.run_game(write.format(str(saves_b), "b progress")), 0)
+        saves_a = self.use_pc("pc-a")
+        (saves_a / "slot.save").write_text("a offline")   # never uploaded
+        return saves_a
+
+    def test_both_changed_nothing_is_overwritten_without_a_choice(self):
+        saves_a = self._two_pcs_changed()
+        check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_a)!r}, 'slot.save').read_text() == 'a offline' else 3)"
+        with mock.patch.object(gs, "CHOICE_WAIT", 1):
+            self.assertEqual(self.run_game(check), 0)   # no choice: plays this PC's saves
+        self.assertIn("Test: which saves do you want?".replace("Test", gs.Game("42", {"remote": str(self.cloud)}).name),
+                      self.notes)
+        self.assertTrue(any("saves changed on two PCs" in n for n in self.notes))
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "b progress")
+        self.assertFalse((self.cloud / "42/lock.json").exists())
+        self.assertFalse(any((gs.STATE_DIR / "conflicts").glob("*")))
+
+        # the dashboard shows it, and the choice keeps the other side as a backup
+        game = gs.Game("42", {"remote": str(self.cloud)})
+        meta = gs.cloud_meta(game)
+        self.assertTrue(gs.both_changed(game, meta, []))
+        self.assertEqual(gs.main(["resolve", "42", "cloud"]), 0)
+        self.assertEqual((saves_a / "slot.save").read_text(), "b progress")
+        kept = [d for d in (self.cloud / "42/backups").iterdir() if "-kept-" in d.name]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0] / "saves/slot.save").read_text(), "a offline")
+        self.assertFalse(gs.both_changed(game, gs.cloud_meta(game), []))
+
+    def test_both_changed_keep_this_pc_during_launch(self):
+        saves_a = self._two_pcs_changed()
+        check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_a)!r}, 'slot.save').read_text() == 'a offline' else 3)"
+        with mock.patch.object(gs, "wait_for_choice", lambda game, meta: "local"):
+            self.assertEqual(self.run_game(check), 0)
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "a offline")
+        kept = [d for d in (self.cloud / "42/backups").iterdir() if "-kept-" in d.name]
+        self.assertEqual(len(kept), 1)
+        self.assertRegex(kept[0].name, r"-rev2-kept-")
+        self.assertEqual((kept[0] / "saves/slot.save").read_text(), "b progress")
+        self.assertFalse(any("two PCs" in n for n in self.notes))
+
+    def test_only_cloud_changed_still_downloads_quietly(self):
+        write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text({!r})"
+        saves_a = self.use_pc("pc-a")
+        self.run_game(write.format(str(saves_a), "level 1"))
+        saves_b = self.use_pc("pc-b")
+        self.run_game(write.format(str(saves_b), "b progress"))
+        saves_a = self.use_pc("pc-a")
+        check = f"import pathlib,sys; sys.exit(0 if pathlib.Path({str(saves_a)!r}, 'slot.save').read_text() == 'b progress' else 3)"
+        self.assertEqual(self.run_game(check), 0)
+        self.assertEqual(self.notes, [])
+
+    def test_choice_from_the_dashboard_reaches_the_waiting_launch(self):
+        self.use_pc("pc-a")
+        game = gs.Game("42", {"remote": str(self.cloud)})
+        ask, ans = gs._conflict_files("42")
+        gs.write_atomic(ask, json.dumps({"pid": os.getpid(), "until": gs.now() + 60}).encode())
+        self.assertTrue(gs.launch_waiting("42"))
+        gs.choose_saves(game, "cloud")
+        self.assertEqual(ans.read_text(), "cloud")
+        ask.unlink()
+        self.assertIsNone(gs.launch_waiting("42"))
+
+    def test_older_gamesync_state_learns_the_common_saves(self):
+        saves_a = self.use_pc("pc-a")
+        self.run_game("import pathlib; pathlib.Path({!r}, 'slot.save').write_text('x')".format(str(saves_a)))
+        game = gs.Game("42", {"remote": str(self.cloud)})
+        st = game.state()
+        st.pop("agreed")
+        game.state_file.write_text(json.dumps(st))     # as gamesync 0.17 left it
+        gs.pull_saves(game)                             # up to date: learns it from the cloud
+        self.assertEqual(game.state()["agreed"], gs.cloud_meta(game)["digest"])
+
+    # ---- v0.18: an upload that would delete most of the cloud saves
+    def test_upload_held_when_save_files_vanish(self):
+        saves_a = self.use_pc("pc-a")
+        make = "import pathlib\nfor i in range(4): pathlib.Path({!r}, f's{{i}}.save').write_text('x' * 500)"
+        self.assertEqual(self.run_game(make.format(str(saves_a))), 0)
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["files"], 4)
+        wipe = "import pathlib\nfor i in range(1, 4): pathlib.Path({!r}, f's{{i}}.save').unlink()"
+        self.assertEqual(self.run_game(wipe.format(str(saves_a))), 0)
+        self.assertIn("{}: upload held".format(gs.Game("42", {"remote": str(self.cloud)}).name), self.notes)
+        self.assertEqual(len(list((self.cloud / "42/saves").iterdir())), 4)
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["rev"], 1)
+        self.assertEqual(gs.main(["push", "--force", "42"]), 0)   # "Upload anyway"
+        self.assertEqual(len(list((self.cloud / "42/saves").iterdir())), 1)
 
 
 def make_steam(root: Path, launch="MANGOHUD=1 %command%"):
@@ -737,7 +859,7 @@ class SaveFinderTests(FakeSteamCase):
         self.assertEqual((backup / "extra/winAppData/TestGame/Saves/slot1.sav").read_text(), "level 3")
         # a PC without the files gets them back where they belong
         shutil.rmtree(self.saves)
-        game.save_state(rev=0)
+        game.save_state(rev=0, agreed=None)                         # as a PC that never synced it
         self.assertTrue(gs.pull_saves(game, extra=extra))
         self.assertEqual((self.saves / "slot1.sav").read_text(), "level 4")
         # a folder chosen elsewhere but never uploaded doesn't break the download or touch this PC

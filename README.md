@@ -71,6 +71,13 @@ The dashboard tells you when a new version is out (it checks GitHub once a day) 
 Open the dashboard, click the game, and use **Restore** on a backup. Your current saves are
 backed up first, so you can always go back.
 
+**gamesync asks "Which saves do you want to keep?"**
+The saves changed on this PC *and* on another PC since this PC last synced (for example you
+played here offline). gamesync doesn't guess: it holds the game's start (up to 2 minutes) and
+asks in Steam (gamesync button) and in the dashboard. Pick one; the other one is kept as a
+backup in the cloud ("kept"), so nothing is lost. No choice: the game starts with this PC's
+saves and nothing is uploaded until you choose.
+
 **How do I stop syncing one game?**
 Open the game in the dashboard and press **Remove from gamesync**. It takes `gamesync run`
 out of the game's Launch Options (Steam closes and opens again if it's open) and the game
@@ -130,9 +137,11 @@ What is stored in the cloud, per game:
   extra/           the other save folders, by place: extra/winAppData/Game/Saves/...
   playtime.json    {"minutes": ..., "last_played": ..., "pcs": {per PC: name, system, seconds played},
                     "sessions": [{start, seconds, pc}, ... the newest 1000]}
-  meta.json        save revision, which PC uploaded it, when
+  meta.json        save revision, which PC uploaded it, when, how many files / bytes
   lock.json        only while the game is running somewhere
   backups/<date>-rev<N>/  previous saves (last 5 kept by default)
+  backups/<date>[-rev<N>]-kept-<PC>/  the side you didn't pick when both PCs changed the saves
+                                      (not removed with the others; the newest 10 stay)
 ```
 
 ### Manual install (developers)
@@ -320,6 +329,8 @@ gamesync steam [args]      Start Steam with playtime/achievement sync
 gamesync status [APPID]    What's on this PC vs. in the cloud
 gamesync push APPID        Upload now           (--force: ignore "cloud is newer")
 gamesync pull APPID        Download now         (--force: re-download even if up to date)
+gamesync resolve APPID cloud|local   Saves changed here and in the cloud: keep one
+                           (the other is kept as a cloud backup)
 gamesync unlock APPID      Remove a lock left by a PC that crashed
 gamesync doctor            Check rclone, Steam folder, account, config
 gamesync ui                Open the dashboard  (--no-open: print the link)
@@ -386,6 +397,12 @@ Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_N
   If a PC crashed and left the lock behind: `gamesync unlock <APPID>`.
 - **Newer cloud saves are never overwritten**: if another PC uploaded after this PC last
   synced, the upload is refused with a notification. Decide with `gamesync pull` or `gamesync push --force`.
+- **This PC's progress is never overwritten either**: gamesync remembers the saves this PC
+  and the cloud last had in common. If both changed since then, it asks which to keep instead
+  of downloading over this PC's saves, and keeps the other side as a backup.
+- **Uploads that would delete most of your cloud saves are held**: if this PC has half the
+  save files (and half the size) or less compared to the cloud, nothing is uploaded and the
+  dashboard offers **Download the cloud saves** or **Upload anyway**.
 - **Backups**: the cloud keeps the last 5 save versions (`backups/`); before changing any
   local file gamesync copies it to `~/.local/state/gamesync/backups/`.
 - Only the `Playtime` / `LastPlayed` lines of Steam's `localconfig.vdf` are edited; the rest

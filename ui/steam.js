@@ -119,7 +119,7 @@
   var STATE_LEVEL = {
     "synced": "ok", "playing": "info", "elsewhere": "warn", "cloud-newer": "info",
     "changed": "warn", "not-uploaded": "warn", "not-setup": "warn", "not-installed": "muted",
-    "error": "err"
+    "error": "err", "conflict": "err", "held": "warn"
   };
 
   function overall(ov) {
@@ -200,7 +200,7 @@
       ".gs-btn.primary{background:var(--gs-accent);border-color:var(--gs-accent);color:var(--gs-accent-ink);}",
       ".gs-btn.primary:hover:not(:disabled){background:#7ff0de;color:var(--gs-accent-ink);}",
       ".gs-note{margin-top:6px;font-size:12px;color:var(--gs-muted);white-space:pre-line;}",
-      ".gs-note.ok{color:var(--gs-ok);}.gs-note.err{color:var(--gs-err);}",
+      ".gs-note.ok{color:var(--gs-ok);}.gs-note.err{color:var(--gs-err);}.gs-note.warn{color:var(--gs-warn);}",
       ".gs-check{margin:4px 14px 8px;padding:9px 11px;border-radius:6px;background:rgba(251,191,36,.08);",
       "border-left:3px solid var(--gs-warn);}",
       ".gs-check.error{background:rgba(248,113,113,.08);border-left-color:var(--gs-err);}",
@@ -632,12 +632,12 @@
     });
   }
 
-  function act(game, action) {
+  function act(game, action, body) {
     busy[game.app] = action;
     delete notes[game.app];
     paintButton();
     render();
-    call("POST", "/api/games/" + game.app + "/" + action, {}).then(function (r) {
+    call("POST", "/api/games/" + game.app + "/" + action, body || {}).then(function (r) {
       var msg = String((r && r.message) || "Done").split("\n").map(function (l) {
         return l.charAt(0).toUpperCase() + l.slice(1);
       }).join("\n");
@@ -782,15 +782,26 @@
     var actions = h("div", "gs-actions");
     var running = busy[g.app];
     var playing = g.state === "playing";
-    function button(label, action, primary) {
+    function button(label, action, primary, body) {
       var b = h("button", "gs-btn" + (primary ? " primary" : ""),
         running === action ? (action === "pull" ? "Downloading…" : action === "push" ? "Uploading…" : "Working…") : label);
       b.type = "button";
       b.disabled = !!running || playing;
-      b.addEventListener("click", function () { act(g, action); });
+      b.addEventListener("click", function () { act(g, action, body); });
       actions.appendChild(b);
     }
-    if (g.state === "elsewhere") button("Unlock", "unlock", false);
+    var host = s.cloud_host || "another PC";
+    if (g.state === "conflict") {
+      info.appendChild(h("div", "gs-note err", (s.waiting ? "The game is waiting for your choice. " : "") +
+        "The saves changed on this PC and on " + host + " since the last sync. Keep one; the other is kept as a backup in the cloud."));
+      button("Use the cloud saves (" + host + ")", "keep-cloud", true);
+      button("Keep this PC's saves", "keep-local", false);
+    } else if (g.state === "held") {
+      info.appendChild(h("div", "gs-note warn", "Upload held: this PC has " + s.files + " save files, the cloud has " +
+        s.cloud_files + ". Files look deleted here."));
+      button("Download the cloud saves", "pull", true, { force: true });
+      button("Upload anyway", "push", false, { force: true });
+    } else if (g.state === "elsewhere") button("Unlock", "unlock", false);
     else if (g.installed) {
       button("Upload now", "push", g.state === "changed" || g.state === "not-uploaded");
       if (s.cloud_rev) button("Download", "pull", g.state === "cloud-newer");
@@ -926,6 +937,18 @@
     if (last) refresh();   // a game just synced: update the dot
   }
   window.__gamesyncToast = toast;
+
+  // a game launch waits for "which saves?": open the panel on that game
+  window.__gamesyncFocus = function (app) {
+    app = String(app);
+    focusApp = app;
+    expanded[app] = true;
+    if (panelOpen()) closePanel();
+    focusApp = app;   // closePanel() forgets it
+    openPanel();
+    loadDetail(app);
+    refresh();
+  };
 
   // ── start / stop ──────────────────────────────────────────────────────────
   window.__gamesyncTeardown = function () {

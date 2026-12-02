@@ -245,6 +245,38 @@
       "Os saves do backup de {d} viram os saves atuais em todos os seus PCs.\n\nSeus saves atuais (rev {c}) ganham um backup antes, então dá para voltar.",
     "Backup of rev {n}": "Backup da rev {n}",
     "same as current": "igual ao atual",
+    // ---------- both changed / upload held (v0.18)
+    "Changed here and in the cloud": "Mudou aqui e na nuvem",
+    "Upload held: files missing here": "Envio segurado: faltam arquivos aqui",
+    "Choose saves": "Escolher saves",
+    "Check": "Verificar",
+    "Which saves do you want to keep?": "Quais saves você quer manter?",
+    "The saves changed on this PC and on {host} since the last sync. Pick one. The other one is kept as a backup in the cloud, so you can go back.":
+      "Os saves mudaram neste PC e em {host} desde a última sincronização. Escolha um. O outro fica guardado como backup na nuvem, então dá para voltar.",
+    "The game is waiting for your choice.": "O jogo está esperando a sua escolha.",
+    "Use the cloud saves ({host})": "Usar os saves da nuvem ({host})",
+    "Keep this PC's saves": "Manter os saves deste PC",
+    "Upload held: save files are missing here": "Envio segurado: faltam arquivos de save aqui",
+    "{n} save file": "{n} arquivo de save",
+    "{n} save files": "{n} arquivos de save",
+    "This PC has {x}, the cloud has {n}. Uploading would delete them in the cloud too, so gamesync waits for you.":
+      "Este PC tem {x}, a nuvem tem {n}. Enviar apagaria eles na nuvem também, então o gamesync espera por você.",
+    "Download the cloud saves": "Baixar os saves da nuvem",
+    "Upload anyway": "Enviar mesmo assim",
+    "Upload anyway?": "Enviar mesmo assim?",
+    "The cloud saves become this PC's {x} on all your PCs. The cloud saves you have now are backed up first.":
+      "Os saves deste PC ({x}) passam a ser os da nuvem em todos os seus PCs. Os saves que estão na nuvem agora são guardados em backup antes.",
+    "Kept: rev {n} from {host}": "Guardado: rev {n} de {host}",
+    "Kept: saves from {host}": "Guardado: saves de {host}",
+    "kept": "guardado",
+    "Kept when you chose between two versions. Not removed with the other backups.":
+      "Guardado quando você escolheu entre duas versões. Não é apagado junto com os outros backups.",
+    "The saves changed on this PC and on {host} since the last sync. Keep one; the other is kept as a backup in the cloud.":
+      "Os saves mudaram neste PC e em {host} desde a última sincronização. Mantenha um; o outro fica como backup na nuvem.",
+    "The game is waiting for your choice. The saves changed on this PC and on {host} since the last sync. Keep one; the other is kept as a backup in the cloud.":
+      "O jogo está esperando a sua escolha. Os saves mudaram neste PC e em {host} desde a última sincronização. Mantenha um; o outro fica como backup na nuvem.",
+    "Upload held: this PC has {n} save files, the cloud has {m}. Files look deleted here.":
+      "Envio segurado: este PC tem {n} arquivos de save, a nuvem tem {m}. Parece que arquivos foram apagados aqui.",
     "No saves in the cloud yet.": "Nenhum save na nuvem ainda.",
     "No saves in the cloud yet": "Nenhum save na nuvem ainda",
     "Activity on this PC": "Atividade neste PC",

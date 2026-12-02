@@ -85,6 +85,7 @@ const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(
 const TONE = {
   synced: "ok", playing: "live", elsewhere: "warn", "cloud-newer": "info", changed: "warn",
   "not-uploaded": "warn", "not-setup": "warn", "not-installed": "", error: "err",
+  conflict: "err", held: "warn",
 };
 
 // ---------- API
@@ -180,6 +181,7 @@ function primaryAction(g, steamRunning) {
     synced: ["Sync now", "push", "sync"], changed: ["Upload", "push", "up"], "not-uploaded": ["Upload", "push", "up"],
     "cloud-newer": ["Download", "pull", "down"], "not-setup": ["Set up", "setup", "wrench"],
     elsewhere: ["Remove lock", "unlock", "lock"],
+    conflict: ["Choose saves", "choose", "warn"], held: ["Check", "choose", "warn"],
   };
   const a = map[g.state];
   if (!a) return null;
@@ -191,6 +193,7 @@ function primaryAction(g, steamRunning) {
   }
   btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
+    if (action === "choose") { openDetail(g.app); return; }
     if (action === "unlock" && !(await confirmBox("Remove the lock?",
       `${g.name} is marked as open on ${g.lock?.host || "another PC"} since ${when(g.lock?.time)}.\n` +
       "Only remove the lock if that PC crashed or is off. Otherwise its progress could be overwritten.", "Remove lock", true))) return;
@@ -860,7 +863,7 @@ async function openDetail(app, keepTab = false) {
     btn("Upload", "up", "push", { cls: ".primary", disabled: busyHere }),
     btn("Download", "down", "pull", {
       disabled: busyHere,
-      confirm: g.state === "changed" ? ["Download from the cloud?",
+      confirm: g.state === "changed" || g.state === "conflict" ? ["Download from the cloud?",
         "This PC has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.", "Download"] : null,
       body: { force: true },
     }),
@@ -897,9 +900,49 @@ async function openDetail(app, keepTab = false) {
     t.addEventListener("click", () => { detailTab = id; openDetail(app, true); });
     tabs.append(t);
   }
+  const choice = choiceBox(g);
+  if (choice) panel.append(choice);
   panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)]
     : detailTab === "launch" ? launchTips(g) : achievements(g)));
   dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
+}
+
+// "both changed" and "upload held": the player decides, nothing is overwritten before that
+function choiceBox(g) {
+  const s = g.saves;
+  const host = s.cloud_host || "another PC";
+  const choose = (label, ic, action, opts = {}) => {
+    const b = h("button.btn" + (opts.cls || ""), { type: "button" }, icon(ic), label);
+    b.addEventListener("click", async () => {
+      if (opts.confirm && !(await confirmBox(...opts.confirm))) return;
+      act(g.app, action, opts.body || {}, b);
+    });
+    return b;
+  };
+  if (g.state === "conflict") {
+    return h("div.choice.error",
+      h("div.text", h("strong", "Which saves do you want to keep?"),
+        h("span", `The saves changed on this PC and on ${host} since the last sync. ` +
+          "Pick one. The other one is kept as a backup in the cloud, so you can go back."),
+        s.waiting ? h("span.waiting", "The game is waiting for your choice.") : null),
+      h("div.buttons",
+        choose(`Use the cloud saves (${host})`, "down", "keep-cloud", { cls: ".primary" }),
+        choose("Keep this PC's saves", "up", "keep-local")));
+  }
+  if (g.state === "held") {
+    return h("div.choice",
+      h("div.text", h("strong", "Upload held: save files are missing here"),
+        h("span", `This PC has ${plural(s.files, "save file")}, the cloud has ${s.cloud_files}. ` +
+          "Uploading would delete them in the cloud too, so gamesync waits for you.")),
+      h("div.buttons",
+        choose("Download the cloud saves", "down", "pull", { cls: ".primary", body: { force: true } }),
+        choose("Upload anyway", "up", "push", {
+          body: { force: true },
+          confirm: ["Upload anyway?", `The cloud saves become this PC's ${plural(s.files, "file")} on all your PCs. ` +
+            "The cloud saves you have now are backed up first.", "Upload anyway", true],
+        })));
+  }
+  return null;
 }
 
 function shotImg(g, name) {
@@ -1129,7 +1172,9 @@ function timeline(g) {
     const same = b.rev && b.rev === s.cloud_rev;   // copy of what is already current
     out.push(h("div.tl",
       h("div.shot", shotImg(g, b.shot)),
-      h("div", h("div.what", b.rev ? `Backup of rev ${b.rev}` : "Backup", same ? h("span.badge", "same as current") : null),
+      h("div", h("div.what", b.kept ? (b.rev ? `Kept: rev ${b.rev} from ${b.host}` : `Kept: saves from ${b.host}`)
+        : b.rev ? `Backup of rev ${b.rev}` : "Backup",
+        same ? h("span.badge", "same as current") : b.kept ? h("span.badge", { title: T("Kept when you chose between two versions. Not removed with the other backups.") }, "kept") : null),
         h("div.when", fmtFull.format(new Date(b.time * 1000)))),
       same ? h("div") : restore));
   }
