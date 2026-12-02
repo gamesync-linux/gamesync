@@ -293,6 +293,19 @@
     "{name}: its Launch Options don't have gamesync, so its saves aren't checked before it starts. Set it up.":
       "{name}: as Opções de Inicialização não têm o gamesync, então os saves não são conferidos antes de começar. Configure.",
     "Sync failed": "A sincronização falhou",
+    // ---------- Steam's playtime behind the cloud's (v0.22)
+    "Steam's playtime is behind": "O tempo de jogo da Steam está atrasado",
+    "{name}: Steam shows {a}, the cloud has {b}": "{name}: a Steam mostra {a}, a nuvem tem {b}",
+    "Steam shows {a}, the cloud has {b}": "A Steam mostra {a}, a nuvem tem {b}",
+    "Fix in Steam": "Corrigir na Steam",
+    "Fix Steam's playtime?": "Corrigir o tempo de jogo da Steam?",
+    "Steam closes for a moment and opens again by itself, so the cloud's playtime can be written into it.":
+      "A Steam fecha por um instante e abre de novo sozinha, para o tempo de jogo da nuvem ser gravado nela.",
+    "Steam's playtime fixed: {a} -> {b}": "Tempo de jogo da Steam corrigido: {a} -> {b}",
+    "Steam's playtime is already up to date ({a})": "O tempo de jogo da Steam já está em dia ({a})",
+    "The game is open. Close it first.": "O jogo está aberto. Feche primeiro.",
+    "Fix it in the gamesync dashboard (Steam closes for a moment).":
+      "Corrija no painel do gamesync (a Steam fecha por um instante).",
     // ---------- named backups, Game Mode (v0.20)
     "Name it, like: before the final boss": "Dê um nome, tipo: antes do chefe final",
     "Backup name": "Nome do backup",

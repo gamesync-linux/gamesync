@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1923,6 +1923,42 @@ def restore_playtime(game: Game) -> None:
         log(f"{game.name}: restored playtime ({loc['minutes']} -> {minutes} min)")
 
 
+# Steam can miss a session (seen 2026-12: a 2-hour session never reached its counter), and
+# a second PC only gets the cloud's playtime when Steam starts through gamesync. The
+# dashboard offers to fix it when Steam's number is this many minutes behind the cloud's.
+PLAYTIME_BEHIND = 5
+
+
+def hours_text(minutes: int) -> str:
+    """Like the dashboard: "16 h" from 10 hours up, "9.4 h" below."""
+    return f"{round(minutes / 60)} h" if minutes >= 600 else f"{minutes / 60:.1f} h"
+
+
+def steam_playtime_behind(app: str, local: int, cloud: int, state: str, installed: bool) -> bool:
+    """Steam's playtime on this PC is lower than the cloud's, and it isn't about to catch up."""
+    if not installed or state in ("playing", "elsewhere", "error", "not-installed"):
+        return False
+    if (_follow_dir() / app).exists():
+        return False   # the game just closed: Steam adds the session in a moment
+    return cloud - local >= PLAYTIME_BEHIND
+
+
+def fix_steam_playtime(game: Game) -> None:
+    """Write the cloud's playtime into Steam. Steam has to be closed for that, so it is closed
+    and opened again if it's running."""
+    if game.app in games_running():
+        raise GameSyncError("The game is open. Close it first.")
+    loc = read_playtime(game.localconfig, game.app)["minutes"]
+    cld = int(cloud_playtime(game).get("minutes", 0))
+    if cld <= loc:
+        log(f"{game.name}: Steam's playtime is already up to date ({hours_text(loc)})")
+        return
+    with steam_closed(True, f"fix the playtime of {game.name}"):
+        restore_playtime(game)
+    after = read_playtime(game.localconfig, game.app)["minutes"]
+    record(game, "playtime", f"Steam's playtime fixed: {hours_text(loc)} -> {hours_text(after)}", cloud=False)
+
+
 # --------------------------------------------------------------------------- commands
 
 def detect_app(argv: list[str]) -> str | None:
@@ -2691,6 +2727,8 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
                          "total": len(schema)},
         "playtime": {"local": lpt["minutes"], "cloud": int(c["playtime"].get("minutes", 0)),
                      "last_played": max(lpt["last_played"], int(c["playtime"].get("last_played", 0))),
+                     "steam_behind": steam_playtime_behind(app, lpt["minutes"], int(c["playtime"].get("minutes", 0)),
+                                                           state, app in installed),
                      **playtime_by_pc(c["playtime"], max(lpt["minutes"], int(c["playtime"].get("minutes", 0))))},
         "backups": len(backups),
         "art": sorted(find_art(game.root, app)),
@@ -2829,7 +2867,7 @@ def system_checks(cfg: dict, cache: CloudCache) -> list[dict]:
 # --------------------------------------------------------------------------- activity page and bell
 
 ACTIVITY_KINDS = {"sync": {"upload", "download", "resolved", "refused"},
-                  "play": {"session", "achievements", "outside"},
+                  "play": {"session", "achievements", "outside", "playtime"},
                   "backup": {"backup", "restore"}}
 NEEDS_DAYS = 14   # how long a problem from the activity stays in the bell
 
@@ -2944,6 +2982,11 @@ def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
             add(f"outside:{app}:{out['t']}", "warn", "Started without gamesync",
                 f"{name}: its Launch Options don't have gamesync, so its saves aren't checked before "
                 "it starts. Set it up.", app, "setup")
+        pt = g.get("playtime") or {}
+        if pt.get("steam_behind"):
+            add(f"playtime:{app}:{pt.get('cloud')}", "warn", "Steam's playtime is behind",
+                f"{name}: Steam shows {hours_text(pt.get('local', 0))}, the cloud has "
+                f"{hours_text(pt.get('cloud', 0))}", app, "fix-playtime")
         fail = ev.get("failed")
         done = max((ev[k]["_i"] for k in ("upload", "download", "resolved") if k in ev), default=-1)
         if fail and fail["_i"] > done:
@@ -3079,6 +3122,7 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
         steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore,
                  "extra": extra, "backup": lambda: backup_now(game, str(body.get("label", ""))),
                  "delete-backup": lambda: delete_backup(game, str(body.get("backup", ""))),
+                 "fix-playtime": lambda: fix_steam_playtime(game),
                  "keep-cloud": lambda: choose_saves(game, "cloud"),
                  "keep-local": lambda: choose_saves(game, "local")}
         if action not in steps:
@@ -5183,7 +5227,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if not self.headers.get("X-GameSync-Token"):
                     return self._json(403, {"error": "token header required"})
                 return self._json(200, {"code": self.server.new_code()})
-            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|backup|delete-backup|keep-cloud|keep-local)", path)
+            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|backup|delete-backup|fix-playtime|keep-cloud|keep-local)", path)
             if m:
                 try:
                     msg = do_action(m.group(1), m.group(2), body, cfg)

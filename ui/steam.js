@@ -885,6 +885,8 @@
         var box = h("div", "gs-check" + (x.level === "err" ? " error" : ""));
         box.appendChild(h("b", null, x.title));
         box.appendChild(h("span", null, x.text));
+        // fixing it closes Steam, and this panel lives in Steam: that's done from the dashboard
+        if (x.action === "fix-playtime") box.appendChild(h("span", null, "Fix it in the gamesync dashboard (Steam closes for a moment)."));
         var row = h("div", "gs-actions");
         if (x.app) {
           var show = h("button", "gs-btn primary", "Show");

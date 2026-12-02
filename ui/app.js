@@ -451,6 +451,24 @@ function usualPlay(g) {
     h("div.usual-sub", h("span", note), h("span", `You: ${hours(mine)}`)));
 }
 
+// ---------- Steam's playtime lower than the cloud's: fix it (Steam has to close for that)
+async function fixPlaytime(g, btn) {
+  if (overview && overview.steam_running && !await confirmBox(T("Fix Steam's playtime?"),
+    T("Steam closes for a moment and opens again by itself, so the cloud's playtime can be written into it."),
+    T("Fix in Steam"))) return;
+  await act(g.app, "fix-playtime", {}, btn);
+}
+
+function steamBehind(g) {
+  const p = g.playtime;
+  if (!p.steam_behind) return null;
+  const b = h("button.btn.small.primary", { type: "button" }, icon("wrench"), "Fix in Steam");
+  b.addEventListener("click", () => fixPlaytime(g, b));
+  return h("div.behind", h("span.ico", icon("warn")),
+    h("div.behind-text", h("strong", "Steam's playtime is behind"),
+      h("span", T(`Steam shows ${hours(p.local)}, the cloud has ${hours(p.cloud)}`))), b);
+}
+
 // ---------- playtime per PC
 function pcPlaytime(g) {
   const p = g.playtime;
@@ -891,7 +909,7 @@ async function openDetail(app, keepTab = false) {
     g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
     h("div", "Save folder: ", h("code", s.folder)));
 
-  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), pcPlaytime(g), ratings(g), actions, info);
+  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), steamBehind(g), pcPlaytime(g), ratings(g), actions, info);
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
@@ -1310,6 +1328,10 @@ function fillBell(o) {
       const b = h("button.btn.small.primary", { type: "button" }, icon("wrench"), "Set up");
       if (o.steam_running) { b.disabled = true; b.title = T("Close Steam first: Steam rewrites Launch Options when it exits"); }
       b.addEventListener("click", () => act(x.app, "setup", {}, b));
+      btns.push(b);
+    } else if (x.action === "fix-playtime" && x.app) {
+      const b = h("button.btn.small.primary", { type: "button" }, icon("wrench"), "Fix in Steam");
+      b.addEventListener("click", () => { close(); fixPlaytime({ app: x.app }, b); });
       btns.push(b);
     }
     if (x.can_dismiss) {

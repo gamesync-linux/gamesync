@@ -377,6 +377,11 @@ dialog::backdrop { background: rgba(3, 6, 9, 0.62); backdrop-filter: blur(3px); 
 
 /* ---------- playtime per PC */
 .pcs { display: grid; gap: 10px; padding: 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-soft); }
+.behind { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 10px 12px;
+  border-radius: 12px; background: var(--warn-bg); border: 1px solid var(--line-soft); }
+.behind .ico { color: var(--warn); display: flex; }
+.behind-text strong { display: block; font-size: 13px; }
+.behind-text span { display: block; color: var(--muted); font-size: 12px; }
 .pcs > .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 650; }
 .pc { display: grid; grid-template-columns: 22px 1fr auto; column-gap: 10px; align-items: center; }
 .pc-ico { color: var(--muted); display: grid; }

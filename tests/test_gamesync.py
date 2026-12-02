@@ -1,5 +1,6 @@
 """Unit tests for gamesync. Run: python3 -m unittest discover -s tests"""
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import http.client
@@ -811,8 +812,8 @@ class FakeSteamCase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-class PlaytimeFollowTests(FakeSteamCase):
-    """After a game, the service uploads Steam's own playtime once Steam saves it."""
+class PlaytimeCase(FakeSteamCase):
+    """A fake Steam with game 42 and 100 minutes of playtime in the cloud."""
 
     def setUp(self):
         super().setUp()
@@ -831,6 +832,10 @@ class PlaytimeFollowTests(FakeSteamCase):
         gs.write_playtime(self.lc, "42", minutes, 5)
         t = self.lc.stat().st_mtime_ns + bump * 10**9
         os.utime(self.lc, ns=(t, t))
+
+
+class PlaytimeFollowTests(PlaytimeCase):
+    """After a game, the service uploads Steam's own playtime once Steam saves it."""
 
     def test_uploads_steams_number_when_it_appears(self):
         self.steam_saves(100, 1)
@@ -867,6 +872,48 @@ class PlaytimeFollowTests(FakeSteamCase):
             self.assertEqual(gs.playtime_follow_tick(self.cfg), [])
         self.assertEqual(push.call_count, 1)
         self.assertTrue((gs.STATE_DIR / "playtime-follow/42").exists())
+
+
+class SteamPlaytimeBehindTests(PlaytimeCase):
+    """Steam can miss a session: the dashboard offers to write the cloud's number into Steam."""
+
+    def test_when_steam_is_behind(self):
+        behind = gs.steam_playtime_behind
+        self.assertTrue(behind("42", 90, 100, "synced", True))
+        self.assertFalse(behind("42", 96, 100, "synced", True))       # a few minutes is rounding
+        self.assertFalse(behind("42", 100, 90, "synced", True))       # Steam ahead: uploaded later
+        self.assertFalse(behind("42", 0, 100, "synced", False))       # not installed here
+        for state in ("playing", "elsewhere", "error"):
+            self.assertFalse(behind("42", 0, 100, state, True))
+        gs.follow_playtime("42", 100)                                  # just closed: Steam catches up
+        self.assertFalse(behind("42", 0, 100, "synced", True))
+
+    def test_bell_item_and_text(self):
+        g = {"app": "42", "name": "Answer", "state": "synced", "installed": True, "configured": True,
+             "lock": None, "saves": {}, "playtime": {"local": 960, "cloud": 1077, "steam_behind": True}}
+        [n] = gs.needs_you([g], [])
+        self.assertEqual((n["key"], n["action"], n["can_dismiss"]), ("playtime:42:1077", "fix-playtime", True))
+        self.assertEqual(n["text"], "Answer: Steam shows 16 h, the cloud has 18 h")
+        self.assertEqual(gs.hours_text(563), "9.4 h")
+
+    def test_fix_closes_steam_writes_and_reopens(self):
+        self.steam_saves(60, 1)
+        events = []
+
+        @contextlib.contextmanager
+        def closed(restart, why):
+            events.append(("close", restart))
+            yield True
+            events.append(("open",))
+        with mock.patch.object(gs, "steam_closed", closed), mock.patch.object(gs, "games_running", return_value=[]):
+            gs.fix_steam_playtime(gs.Game("42", self.cfg))
+            self.assertEqual(events, [("close", True), ("open",)])
+            self.assertEqual(gs.read_playtime(self.lc, "42")["minutes"], 100)
+            gs.fix_steam_playtime(gs.Game("42", self.cfg))             # nothing to do: Steam left alone
+            self.assertEqual(len(events), 2)
+        with mock.patch.object(gs, "games_running", return_value=["42"]):
+            with self.assertRaises(gs.GameSyncError):
+                gs.fix_steam_playtime(gs.Game("42", self.cfg))
 
 
 class PlayHistoryTests(unittest.TestCase):
@@ -1111,7 +1158,8 @@ class TranslationTests(unittest.TestCase):
             self.assertIn(text, self.keys)
         for text in ("gamesync keeps running in Game Mode", "gamesync may stop in Game Mode", "Keep it running",
                      "No cloud connected", "Cloud connected", "Steam found", "Fast sync engine",
-                     "Steam can find gamesync", "\"Steam (gamesync)\" launcher installed"):
+                     "Steam can find gamesync", "\"Steam (gamesync)\" launcher installed",
+                     "Steam's playtime is behind", "{name}: Steam shows {a}, the cloud has {b}"):
             self.assertIn(text, self.keys)
 
     def test_steam_panel_gets_the_translations(self):

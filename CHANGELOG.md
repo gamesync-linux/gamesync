@@ -4,6 +4,16 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.22.0 — 2026-12-02
+
+- **Fix Steam's playtime from the dashboard.** Steam sometimes misses a session (it happened
+  here: a 2-hour session never reached Steam's counter, while gamesync had it in the cloud).
+  When Steam's playtime on this PC is 5 or more minutes behind the cloud's, the bell and the
+  game's page say so, with a **Fix in Steam** button: Steam closes for a moment, gamesync writes
+  the cloud's playtime into it, and Steam opens again. Not shown while the game is open, or right
+  after it closes (Steam adds the session a few seconds later). Inside Steam, the panel shows the
+  same item and points to the dashboard, since fixing it closes Steam.
+
 ## 0.21.0 — 2026-12-02
 
 - **Activity page.** Everything gamesync did, for all your games and on all your PCs, newest
