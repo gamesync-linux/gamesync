@@ -4,6 +4,13 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.22.1 — 2026-12-03
+
+- **Achievement pictures show again for new games.** Steam moved achievement icons to a new
+  address. Older games are at both the old and the new address, but newer games (Football
+  Manager 27, for example) are only at the new one, so their achievements had no picture.
+  gamesync now tries the new address first and the old one after it.
+
 ## 0.22.0 — 2026-12-02
 
 - **Fix Steam's playtime from the dashboard.** Steam sometimes misses a session (it happened

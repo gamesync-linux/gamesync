@@ -2352,5 +2352,35 @@ class LaunchTipsTests(FakeSteamCase):
         self.assertFalse(gs.pdb_refresh({"launch_tips": False}, force=True))
 
 
+class AchievementIconTests(unittest.TestCase):
+    def test_new_address_first_then_old(self):
+        import io
+        jpeg = b"\xff\xd8\xff\xe0 fake"
+        asked = []
+
+        def fake_open(url, timeout=0):
+            asked.append(url)
+            if "shared.akamai" in url:                  # new address missing: older-style game
+                raise gs.urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            return io.BytesIO(jpeg)
+        name = "a" * 40 + ".jpg"
+        with mock.patch.object(gs.urllib.request, "urlopen", fake_open):
+            path = gs.cached_icon("111", name)
+        self.assertEqual(path.read_bytes(), jpeg)
+        self.assertEqual([u.split("/")[2] for u in asked],
+                         ["shared.akamai.steamstatic.com", "cdn.akamai.steamstatic.com"])
+
+    def test_new_address_only(self):
+        import io
+        name = "b" * 40 + ".jpg"
+
+        def fake_open(url, timeout=0):          # old address gives an HTML error page
+            return io.BytesIO(b"\xff\xd8ok" if "shared.akamai" in url else b"<html>404")
+        with mock.patch.object(gs.urllib.request, "urlopen", fake_open):
+            self.assertIsNotNone(gs.cached_icon("4530370", name))
+        with mock.patch.object(gs.urllib.request, "urlopen", side_effect=OSError("offline")):
+            self.assertIsNone(gs.cached_icon("4530370", "c" * 40 + ".jpg"))
+
+
 if __name__ == "__main__":
     unittest.main()

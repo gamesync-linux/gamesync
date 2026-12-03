@@ -48,7 +48,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.22.0"
+VERSION = "0.22.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -2395,7 +2395,10 @@ LOG_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] (.*)$")
 ART_FILES = {"portrait": "library_600x900", "header": "library_header", "hero": "library_hero",
              "logo": "logo"}
 LEGACY_ART = {"portrait": "library_600x900", "header": "header", "hero": "library_hero", "logo": "logo"}
-ICON_CDN = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app}/{name}"
+# Steam moved achievement icons; newer games (e.g. Football Manager 27) exist only at the
+# first address, older ones at both. Tried in order.
+ICON_CDNS = ("https://shared.akamai.steamstatic.com/community_assets/images/apps/{app}/{name}",
+             "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app}/{name}")
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "gamesync"
 DESKTOP_FILE = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "applications/gamesync-steam.desktop"
 
@@ -3491,15 +3494,16 @@ def cached_icon(app: str, name: str) -> Path | None:
     path = CACHE_DIR / "icons" / app / name
     if path.exists():
         return path
-    try:
-        with urllib.request.urlopen(ICON_CDN.format(app=app, name=name), timeout=10) as r:
-            data = r.read(2_000_000)
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    if not data.startswith(b"\xff\xd8"):    # not a JPEG
-        return None
-    write_atomic(path, data)
-    return path
+    for url in ICON_CDNS:
+        try:
+            with urllib.request.urlopen(url.format(app=app, name=name), timeout=10) as r:
+                data = r.read(2_000_000)
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        if data.startswith(b"\xff\xd8"):    # a JPEG
+            write_atomic(path, data)
+            return path
+    return None
 
 
 # --------------------------------------------------------------------------- game info
