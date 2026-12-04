@@ -379,7 +379,7 @@
     "Looking up where this game keeps its saves…": "Procurando onde este jogo guarda os saves…",
     "not on this PC yet · comes with the next download": "ainda não está neste PC · vem no próximo download",
     "too broad to sync safely": "ampla demais para sincronizar com segurança",
-    "too big (over 2,000 files or 500 MB)": "grande demais (mais de 2.000 arquivos ou 500 MB)",
+    "too big (over 2,000 files or 2 GB)": "grande demais (mais de 2.000 arquivos ou 2 GB)",
     "inside another folder in this list": "dentro de outra pasta desta lista",
     "This game also keeps something in the Windows registry. gamesync can't sync that part.":
       "Este jogo também guarda algo no registro do Windows. O gamesync não consegue sincronizar essa parte.",
@@ -402,6 +402,38 @@
     "Save finder turned on": "Localizador de saves ligado",
     "Save finder turned off": "Localizador de saves desligado",
     "Not a save folder gamesync can sync: {p}": "Não é uma pasta de saves que o gamesync pode sincronizar: {p}",
+    "not on this PC": "não está neste PC",
+    "the game saved here while you played": "o jogo salvou aqui enquanto você jogava",
+    "the game wrote here while you played": "o jogo escreveu aqui enquanto você jogava",
+    "None found yet. gamesync looks again after you play. If you know where the game saves, add the folder below.":
+      "Nenhuma encontrada ainda. O gamesync procura de novo depois que você joga. Se você sabe onde o jogo salva, adicione a pasta abaixo.",
+    "Folder to sync": "Pasta para sincronizar",
+    "Folder path, e.g. C:\\Users\\steamuser\\Documents\\My Game\\Saves": "Caminho da pasta, ex.: C:\\Users\\steamuser\\Documents\\Meu Jogo\\Saves",
+    "Add folder": "Adicionar pasta",
+    "Sync this folder too?": "Sincronizar esta pasta também?",
+    "gamesync uploads it now and keeps it in step on all your PCs, with backups like your other saves. It must be inside this game's Proton folder or game folder.":
+      "O gamesync envia ela agora e a mantém igual em todos os seus PCs, com backups como seus outros saves. Ela precisa estar dentro da pasta do Proton ou da pasta do jogo.",
+    "Sync it": "Sincronizar",
+    "(PCGamingWiki) and from what the game wrote while you played ·": "(PCGamingWiki) e do que o jogo escreveu enquanto você jogava ·",
+    "Ludusavi's save list is off.": "A lista de saves do Ludusavi está desligada.",
+    "Turn on the save list": "Ligar a lista de saves",
+    "Saves not synced?": "Saves não sincronizados?",
+    "{name} saved files in {where}, which gamesync doesn't sync yet. Open the game to sync them.":
+      "{name} salvou arquivos em {where}, que o gamesync ainda não sincroniza. Abra o jogo para sincronizar.",
+    "{where} (and {n} more folder)": "{where} (e mais {n} pasta)",
+    "{where} (and {n} more folders)": "{where} (e mais {n} pastas)",
+    "No saves synced": "Nenhum save sincronizado",
+    "{name}: gamesync found no save files for this game. If it has saves, open the game and add their folder.":
+      "{name}: o gamesync não encontrou arquivos de save deste jogo. Se ele tem saves, abra o jogo e adicione a pasta.",
+    "{x} is inside another folder you chose": "{x} está dentro de outra pasta que você escolheu",
+    "Type or paste the folder's path": "Digite ou cole o caminho da pasta",
+    "Not found on this PC: {p}": "Não encontrada neste PC: {p}",
+    "{x} is too broad to sync safely: pick the game's own folder inside it":
+      "{x} é ampla demais para sincronizar com segurança: escolha a pasta do próprio jogo dentro dela",
+    "That folder isn't inside this game's Proton folder or game folder (or a game's own hidden folder in your home)":
+      "Essa pasta não está dentro da pasta do Proton ou da pasta do jogo (nem é uma pasta oculta do próprio jogo na sua home)",
+    "Use the full path, like ~/.local/share/… or C:\\Users\\…": "Use o caminho completo, como ~/.local/share/… ou C:\\Users\\…",
+    "Only folders on C: (inside the game's Proton folder) can be synced": "Só pastas no C: (dentro da pasta do Proton do jogo) podem ser sincronizadas",
 
     // ---------- achievements
     "Recent": "Recentes",

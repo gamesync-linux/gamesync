@@ -36,6 +36,9 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   nothing about you or your games is sent, and GitHub sees your IP address. Folders it finds
   are synced only after you choose them. Turn it off with **Turn off** under the list in a
   game's details, or `"save_finder": false` in `~/.config/gamesync/config.json`.
+  After you play, gamesync also looks at which folders the game wrote to in its own Proton and
+  game folders, to suggest save folders. That happens only on your computer; nothing is sent.
+  Turn it off with `"watch_saves": false`.
 - **Launch option tips** (optional, on by default): once a week the background service looks
   at the list of [ProtonDB's monthly report files](https://github.com/bdefore/protondb-data)
   on GitHub (`api.github.com`), and when there is a new one it downloads it

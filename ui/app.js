@@ -982,31 +982,31 @@ function extraSaves(g) {
   const x = g.extra_saves;
   if (!x) return null;
   const head = h("div.sub-head", "Other save folders");
-  if (!x.enabled) {
-    const on = h("button.linkish", { type: "button" }, "Turn on the save finder");
-    on.addEventListener("click", () => setSaveFinder(true, g.app));
-    return x.synced.length ? h("div.extra", head, h("div.muted", "The save finder is off. ", on)) : null;
-  }
-  if (!x.ready) {
-    return h("div.extra", head, h("div.muted", "Looking up where this game keeps its saves…"));
-  }
-  if (!x.found.length && !x.registry) return null;
+  const kids = [head];
   const syncedNow = new Set(x.synced);
   const rows = [];
   const picks = [];
-  for (const f of x.found) {
+  const listed = x.enabled && x.ready ? x.found : x.found.filter((f) => f.synced);
+  const seen = x.seen || [];
+  if (x.enabled && !x.ready) kids.push(h("div.muted", "Looking up where this game keeps its saves…"));
+  for (const f of [...listed, ...seen]) {
     const size = f.missing ? "not on this PC yet · comes with the next download"
       : `${plural(f.files, "file")} · ${bytes(f.bytes)}`;
     const box = h("input", { type: "checkbox", disabled: !f.ok, "aria-label": f.label });
-    box.checked = f.ok && (syncedNow.size ? syncedNow.has(f.key) : true);
+    // nothing synced yet: tick what the list knows, and what looks like saves
+    box.checked = f.ok && (syncedNow.size ? syncedNow.has(f.key) : (!f.seen || f.likely));
     if (f.ok) picks.push([f.key, box]);
+    const from = f.seen ? (f.likely ? "the game saved here while you played" : "the game wrote here while you played") : null;
     rows.push(h("label.xrow" + (f.ok ? "" : ".off"),
       box,
       h("div.xtext", h("code", { title: f.label }, f.label),
-        h("div.xsub", f.ok ? size : f.why)),
+        h("div.xsub", f.ok ? size : f.why, from ? ` · ${T(from)}` : "")),
       f.synced ? h("span.badge", "synced") : null));
   }
-  const kids = [head, h("div.xlist", ...rows)];
+  if (rows.length) kids.push(h("div.xlist", ...rows));
+  else if (x.ready || !x.enabled) {
+    kids.push(h("div.muted", "None found yet. gamesync looks again after you play. If you know where the game saves, add the folder below."));
+  }
   if (x.registry) {
     kids.push(h("div.xnote", "This game also keeps something in the Windows registry. gamesync can't sync that part."));
   }
@@ -1026,7 +1026,6 @@ function extraSaves(g) {
         `gamesync will upload ${plural(keys.length, "folder")} now and keep ${keys.length === 1 ? "it" : "them"} in step on all your PCs, `
         + "with backups like your other saves.", "Sync them"))) return;
       await act(g.app, "extra", { keys }, btn);
-      openDetail(g.app, true);
     });
     const actions = [btn];
     if (syncedNow.size) {
@@ -1035,17 +1034,39 @@ function extraSaves(g) {
         if (!(await confirmBox("Stop syncing these folders?",
           "They stay on this PC and in the cloud. gamesync just stops keeping them in step.", "Stop syncing"))) return;
         await act(g.app, "extra", { keys: [] }, stop);
-        openDetail(g.app, true);
       });
       actions.push(stop);
     }
     kids.push(h("div.xactions", ...actions));
   }
-  const off = h("button.linkish", { type: "button" }, "Turn off");
-  off.addEventListener("click", () => setSaveFinder(false, g.app));
-  kids.push(h("div.rates-foot", "Save locations from ",
-    h("a", { href: "https://github.com/mtkennerly/ludusavi-manifest", target: "_blank", rel: "noopener noreferrer" }, "Ludusavi"),
-    " (PCGamingWiki) · only saves, not settings · ", off));
+  // a folder the player knows about
+  const input = h("input.xadd-path", { type: "text", spellcheck: "false", "aria-label": "Folder to sync",
+    placeholder: T("Folder path, e.g. C:\\Users\\steamuser\\Documents\\My Game\\Saves") });
+  const add = h("button.btn.small", { type: "button" }, "Add folder");
+  const sync = () => { add.disabled = !input.value.trim(); };
+  input.addEventListener("input", sync);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !add.disabled) add.click(); });
+  sync();
+  add.addEventListener("click", async () => {
+    if (!(await confirmBox("Sync this folder too?",
+      "gamesync uploads it now and keeps it in step on all your PCs, with backups like your other saves. "
+      + "It must be inside this game's Proton folder or game folder.", "Sync it"))) return;
+    await act(g.app, "extra", { add: input.value }, add);
+  });
+  kids.push(h("div.xadd", input, add));
+  const foot = [];
+  if (x.enabled) {
+    const off = h("button.linkish", { type: "button" }, "Turn off");
+    off.addEventListener("click", () => setSaveFinder(false, g.app));
+    foot.push("Save locations from ",
+      h("a", { href: "https://github.com/mtkennerly/ludusavi-manifest", target: "_blank", rel: "noopener noreferrer" }, "Ludusavi"),
+      " (PCGamingWiki) and from what the game wrote while you played · ", off);
+  } else {
+    const on = h("button.linkish", { type: "button" }, "Turn on the save list");
+    on.addEventListener("click", () => setSaveFinder(true, g.app));
+    foot.push("Ludusavi's save list is off. ", on);
+  }
+  kids.push(h("div.rates-foot", ...foot));
   return h("div.extra", ...kids);
 }
 
@@ -1217,7 +1238,7 @@ function timeline(g) {
   }
   if (!out.length) out.push(h("div.empty", "No saves in the cloud yet."));
   const extra = extraSaves(g);
-  const list = [...(extra ? [extra] : []), backupNow(g, busy), h("div.timeline", ...out)];
+  const list = [extra, backupNow(g, busy), h("div.timeline", ...out)].filter(Boolean);
   if (g.events.length) {
     list.push(h("div.sub-head", "Activity on this PC"),
       h("div.events", ...g.events.map((e) => h("div.ev", h("time", when(e.time)), h("span", e.text)))));

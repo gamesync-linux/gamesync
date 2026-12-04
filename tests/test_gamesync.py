@@ -1134,6 +1134,102 @@ class SaveFinderTests(FakeSteamCase):
         self.assertNotEqual(gs.saves_fingerprint(game, [{"key": "winAppData/TestGame/Saves", "kind": "dir"}]),
                             gs.saves_digest(game.saves))
 
+    def test_finds_folders_the_game_wrote_while_it_ran(self):
+        game = gs.Game("42", self.cfg)
+        t0 = 1_800_000_000
+        docs = self.user / "Documents/Studio/My Game"
+        wrote = {docs / "games/career.fm": t0 + 100,                      # a save: suggested first
+                 docs / "settings/prefs.xml": t0 + 200,                   # settings: shown, not ticked
+                 self.user / "AppData/Local/My Game/Logs/run.txt": t0 + 50,   # logs: never looked at
+                 self.user / "AppData/Local/Temp/x.sav": t0 + 50,         # temp: never looked at
+                 self.user / "Documents/loose.sav": t0 + 50,              # right in Documents: too broad
+                 docs / "old/before.sav": t0 - 5000}                      # outside the session
+        for path, t in wrote.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+            os.utime(path, (t, t))
+        found = gs.scan_written(game, [[t0, t0 + 600]])
+        self.assertEqual([(f["key"], f["likely"]) for f in found],
+                         [("winDocuments/Studio/My Game/games", True),
+                          ("winDocuments/Studio/My Game/settings", False)])
+        # the service writes it down once per new session; nothing is synced by itself
+        gs.note_session("42", t0, t0 + 600)
+        self.assertEqual(gs.seen_tick(self.cfg, ["42"]), ["42"])
+        self.assertEqual(gs.seen_tick(self.cfg, ["42"]), [])            # same sessions: no new look
+        self.assertEqual(gs.seen_unsynced("42", []), ["winDocuments/Studio/My Game/games"])
+        self.assertEqual(gs.cloud_extra(game), [])
+        view = gs.extra_saves_view(game, self.cfg, [])
+        self.assertEqual([(f["key"], f["ok"], f["likely"]) for f in view["seen"]],
+                         [("winDocuments/Studio/My Game/games", True, True),
+                          ("winDocuments/Studio/My Game/settings", True, False)])
+        # the bell asks; once chosen the question goes away
+        g = {"app": "42", "name": "Test Game", "state": "not-uploaded", "installed": True, "configured": True,
+             "saves": {"files": 0, "unsynced": [{"key": k, "label": gs.extra_label(k)}
+                                                for k in gs.seen_unsynced("42", [])], "played_here": True}}
+        with mock.patch.object(gs, "local_events", return_value=[]):
+            items = gs.needs_you([g], [])
+        self.assertEqual(items[0]["title"], "Saves not synced?")
+        self.assertIn("Documents/Studio/My Game/games", items[0]["text"])
+        gs.set_extra(game, ["winDocuments/Studio/My Game/games"])        # not from Ludusavi's list: fine
+        self.assertEqual(gs.seen_unsynced("42", gs.cloud_extra(game)), [])
+        row = {f["key"]: f for f in gs.extra_saves_view(game, self.cfg, gs.cloud_extra(game))["found"]}[
+            "winDocuments/Studio/My Game/games"]
+        self.assertEqual((row["synced"], row.get("missing"), row["files"]), (True, None, 1))   # it's here
+        g["saves"].update(unsynced=[], files=0, cloud_rev=0, other_folders=0)
+        with mock.patch.object(gs, "local_events", return_value=[]):
+            self.assertEqual(gs.needs_you([g], [])[0]["title"], "No saves synced")
+        # off: no look at all
+        self.assertEqual(gs.seen_tick({**self.cfg, "watch_saves": False}, ["42"]), [])
+
+    def test_first_look_uses_this_pcs_sessions_from_the_cloud(self):
+        game = gs.Game("42", self.cfg)
+        me = gs.this_pc()["id"]
+        gs.Remote(self.cfg["remote"]).write_json(
+            {"minutes": 5, "sessions": [{"start": 100, "seconds": 60, "pc": me},
+                                        {"start": 500, "seconds": 60, "pc": "other-pc"}]}, "42", "playtime.json")
+        self.assertIsNone(gs.local_sessions("42"))
+        self.assertEqual(gs.seed_sessions(game), [[100, 160]])
+        self.assertEqual(gs.local_sessions("42"), [[100, 160]])
+        for i in range(15):
+            gs.note_session("42", 1000 + i * 100, 1050 + i * 100)
+        gs.note_session("42", 5000, 5005)                                  # a few seconds: not a session
+        self.assertEqual(len(gs.local_sessions("42")), gs.SESSIONS_LOCAL_KEEP)
+        self.assertEqual(gs.local_sessions("42")[-1], [2400, 2450])
+
+    def test_folder_typed_by_the_player(self):
+        game = gs.Game("42", self.cfg)
+        (self.user / "Documents/Studio/My Game/games").mkdir(parents=True)
+        (self.user / "Documents/Studio/My Game/games/a.fm").write_text("x")
+        want = "winDocuments/Studio/My Game/games"
+        for text in (r"C:\Users\steamuser\Documents\Studio\My Game\games",
+                     "c:\\users\\SomeOne\\documents\\studio\\my game\\games\\",   # Windows: any case, any user
+                     str(self.user / "Documents/Studio/My Game/games"),
+                     f'"{self.user}/Documents/Studio/My Game/games"'):
+            self.assertEqual(gs.path_to_key(game, text), want, text)
+        self.assertEqual(gs.path_to_key(game, str(self.home / ".testgame")), "home/.testgame")
+        for bad in ("", "relative/path", r"C:\Users\steamuser\Documents", r"D:\Games\x",
+                    str(self.home / "Documents"), str(self.tmp / "nowhere"), "/etc"):
+            with self.assertRaises(gs.GameSyncError, msg=bad):
+                gs.path_to_key(game, bad)
+        with self.assertRaises(gs.GameSyncError):                           # one inside the other
+            gs.set_extra(game, ["winDocuments/Studio/My Game", want])
+        gs.set_extra(game, [want])
+        self.assertEqual(gs.cloud_extra(game), [{"key": want, "kind": "dir"}])
+
+    def test_big_saves_keep_fewer_cloud_backups(self):
+        self.assertEqual(gs.backups_to_keep({"keep_backups": 5}, 10_000), 5)
+        self.assertEqual(gs.backups_to_keep({"keep_backups": 5}, gs.BIG_SAVES + 1), 2)
+        self.assertEqual(gs.backups_to_keep({"keep_backups": 1}, gs.BIG_SAVES + 1), 1)
+        self.assertEqual(gs.backups_to_keep({"keep_backups": 5, "keep_backups_big": 3}, gs.BIG_SAVES + 1), 3)
+
+    def test_file_hashes_are_remembered_until_the_file_changes(self):
+        f = self.saves / "slot1.sav"
+        first = gs.file_sha1(f)
+        with mock.patch("builtins.open", side_effect=AssertionError("read again")):
+            self.assertEqual(gs.file_sha1(f), first)
+        f.write_text("level 99")
+        self.assertNotEqual(gs.file_sha1(f), first)
+
     def test_details_list_what_was_found(self):
         game = gs.Game("42", self.cfg)
         v = gs.extra_saves_view(game, self.cfg, [{"key": "winAppData/Other/Gone", "kind": "dir"}])

@@ -240,8 +240,20 @@ with [Ludusavi's list](https://github.com/mtkennerly/ludusavi-manifest) of save 
 (made from [PCGamingWiki](https://www.pcgamingwiki.com), ~30,000 Steam games), downloaded
 from GitHub once a week.
 
+The list doesn't know every game, and sometimes a game saves somewhere else on your PC
+(Football Manager 27 saves in `Documents/Sports Interactive/…/games` when its Steam Cloud
+setting is off, while the list only has its `AppData` cloud folder). So gamesync also watches:
+after you play, the service looks at which files the game wrote in its Proton folder and its
+game folder **while it was running** (logs, caches, crash reports and graphics caches are
+ignored), and lists those folders too, the ones that look like saves first. When a game wrote
+saves to a folder that isn't synced, the bell asks **Saves not synced?**; when a game you
+played has no saves synced at all, it says **No saves synced**. Nothing leaves your PC for this.
+
 Open a game's details: **Other save folders** lists what was found on this PC, with sizes.
-Nothing is synced until you press **Sync these too**; after that the folders go up and down
+Know where a game saves? Paste the folder into the box under the list and press **Add folder**:
+a Linux path (`~/.local/share/Steam/steamapps/compatdata/…`) or the path as the game sees it
+(`C:\Users\steamuser\Documents\My Game\Saves`, any user name, any upper/lower case).
+Nothing is synced until you press **Sync these too** (or **Add folder**); after that the folders go up and down
 with the rest of the saves, on all your PCs, and are part of the backups and **Restore**.
 
 - Only saves. Files the list marks as settings (graphics, controls) stay on each PC.
@@ -250,9 +262,14 @@ with the rest of the saves, on all your PCs, and are part of the backups and **R
 - gamesync only writes inside the game's Proton user folder, the game's own folder, a hidden
   folder of the game in your home (`~/.game`), `~/.config` or `~/.local/share`. It refuses
   folders that are too broad (a whole `Documents` or `My Games`), private ones (`~/.ssh`,
-  browser profiles…) and anything over 2,000 files or 500 MB.
+  browser profiles…) and anything over 2,000 files or 2 GB.
+- Big saves (over 200 MB, like Football Manager's ~100 MB files) keep **2** cloud backups
+  instead of 5 (`keep_backups_big`), and 3 local copies instead of 10, so they don't fill your
+  cloud or disk. On btrfs (Omarchy, CachyOS, Fedora, SteamOS) local copies are instant and take
+  no space until the files change.
 - Saves kept in the Windows registry aren't synced; the details say so when a game has them.
-- Turn the finder off with **Turn off** under the list, or `"save_finder": false` in the config.
+- Turn Ludusavi's list off with **Turn off** under the list, or `"save_finder": false` in the
+  config; `"watch_saves": false` stops looking at what games wrote.
 
 ### Launch option tips
 
@@ -402,6 +419,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `remote` | rclone folder where everything is stored (set by the welcome page; an absolute folder like a NAS or Syncthing folder also works) |
 | `steam_command` | how `gamesync steam` starts Steam |
 | `keep_backups` | cloud backups kept per game |
+| `keep_backups_big` | (optional) cloud backups kept for games with over 200 MB of saves, default `2` |
 | `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
 | `account_id` | (optional) Steam account number, if you have several accounts on one PC |
 | `ui_port` | (optional) dashboard port, default `47816` |
@@ -410,6 +428,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `game_info` | (optional) `false` turns off [game info](#game-info) (scores, ProtonDB, achievement rarity, SteamSpy) |
 | `lang` | (optional) `"en"` or `"pt"` (Brazilian Portuguese) for the dashboard and the panel inside Steam; `"auto"` (default) follows your browser and Steam |
 | `save_finder` | (optional) `false` stops downloading Ludusavi's list of [other save folders](#other-save-folders) |
+| `watch_saves` | (optional) `false` stops looking at which folders games wrote to while they ran ([other save folders](#other-save-folders)) |
 | `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `watch_outside` | (optional) `false` stops watching for gamesync games started without `gamesync run` |

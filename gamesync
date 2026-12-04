@@ -34,6 +34,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import tarfile
 import subprocess
@@ -48,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.22.1"
+VERSION = "0.23.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -189,18 +190,37 @@ def write_atomic(path: Path, data: bytes) -> None:
         raise
 
 
+BIG_SAVES = 200 * 1024 * 1024   # saves this big keep fewer backups (FM: ~100 MB per save)
+KEEP_LOCAL = 10                 # local backups per label…
+KEEP_LOCAL_BIG = 3              # …or this many when the copy is big
+
+
+def _copy_tree(src: Path, dest: Path) -> None:
+    """Copy a file or folder; on btrfs/XFS the copy shares the disk blocks (instant, no space)."""
+    try:
+        subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dest)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        return
+    except (OSError, subprocess.CalledProcessError):
+        pass   # no GNU cp: plain copy
+    if src.is_dir():
+        shutil.copytree(src, dest / src.name, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dest / src.name)
+
+
 def backup_local(path: Path, label: str) -> None:
     """Keep a local copy of a file/dir before we change it."""
     if DRY_RUN or not path.exists():
         return
     dest = STATE_DIR / "backups" / label / stamp()
     dest.mkdir(parents=True, exist_ok=True)
-    if path.is_dir():
-        shutil.copytree(path, dest / path.name, dirs_exist_ok=True)
-    else:
-        shutil.copy2(path, dest / path.name)
-    # keep the 10 newest local backups per label
-    olds = sorted((STATE_DIR / "backups" / label).iterdir())[:-10]
+    _copy_tree(path, dest)
+    size = path.stat().st_size if path.is_file() else \
+        sum(f.stat().st_size for f in path.rglob("*") if f.is_file() and not f.is_symlink())
+    # keep the newest local backups per label (fewer for big saves)
+    olds = sorted((STATE_DIR / "backups" / label).iterdir())[:-(KEEP_LOCAL_BIG if size > BIG_SAVES
+                                                               else KEEP_LOCAL)]
     for old in olds:
         shutil.rmtree(old, ignore_errors=True)
 
@@ -1083,12 +1103,37 @@ def cloud_meta(game: Game) -> dict:
     return meta
 
 
+_SHA1: dict[str, tuple[int, int, bytes]] = {}   # path -> (size, mtime_ns, sha1) of files hashed before
+_SHA1_LOCK = threading.Lock()
+
+
+def file_sha1(path: Path) -> bytes:
+    """sha1 of a file's content, remembered while it keeps its size and time (big saves like
+    Football Manager's ~100 MB files aren't read again for every dashboard refresh)."""
+    st = path.stat()
+    key = str(path)
+    with _SHA1_LOCK:
+        hit = _SHA1.get(key)
+    if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+        return hit[2]
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.digest()
+    with _SHA1_LOCK:
+        if len(_SHA1) > 20000:
+            _SHA1.clear()
+        _SHA1[key] = (st.st_size, st.st_mtime_ns, digest)
+    return digest
+
+
 def saves_digest(folder: Path) -> str:
     """Fingerprint of every save file (path + content), to skip uploads when nothing changed."""
     h = hashlib.sha1()
     for f in sorted(p for p in folder.rglob("*") if p.is_file()):
         h.update(f.relative_to(folder).as_posix().encode() + b"\0")
-        h.update(hashlib.sha1(f.read_bytes()).digest())
+        h.update(file_sha1(f))
     return h.hexdigest()
 
 
@@ -1498,7 +1543,7 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
                "press \"Upload anyway\" in the gamesync dashboard or in Steam.", urgent=True)
         return False
     if rev and not backed_up:
-        backup_cloud_saves(game, rev)
+        backup_cloud_saves(game, rev, int(meta.get("bytes") or 0))
     if steam_saves:
         game.remote.sync_up(game.saves, *game.r("saves"))
     if extra:
@@ -1514,17 +1559,28 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
     return True
 
 
-def backup_cloud_saves(game: Game, rev: int) -> None:
-    """Copy the cloud saves (revision `rev`) to backups/<date>-rev<rev>/, once per revision."""
+def backups_to_keep(cfg: dict, size: int) -> int:
+    """Cloud backups kept per game: "keep_backups" (5), or "keep_backups_big" (2) when the saves
+    are big, so a game like Football Manager doesn't fill the cloud with copies."""
+    if size > BIG_SAVES:
+        return int(cfg.get("keep_backups_big", min(2, int(cfg.get("keep_backups", 5)))))
+    return int(cfg.get("keep_backups", 5))
+
+
+def backup_cloud_saves(game: Game, rev: int, size: int | None = None) -> None:
+    """Copy the cloud saves (revision `rev`) to backups/<date>-rev<rev>/, once per revision.
+    `size`: bytes of those saves (meta.json "bytes"), read from the cloud when not given."""
     dirs = game.remote.list_dirs(*game.r("backups"))
     if any(d.endswith(f"-rev{rev}") for d in dirs):
         return
+    if size is None:
+        size = int(cloud_meta(game).get("bytes") or 0)
     name = f"{stamp()}-rev{rev}"
     have = set(game.remote.list_dirs(*game.r()))
     for part in ("saves", "extra"):
         if part in have:
             game.remote.server_copy(game.r(part), game.r("backups", name, part))
-    keep = int(game.cfg.get("keep_backups", 5))
+    keep = backups_to_keep(game.cfg, int(size or 0))
     dirs = sorted(d for d in dirs + [name]                         # kept and named copies stay
                   if "-kept-" not in d and not d.endswith("-named"))
     for old in dirs[:-keep] if keep > 0 else dirs:
@@ -2019,7 +2075,7 @@ def cmd_run(args, cfg) -> int:
         #    Safe: nobody else can change them while we hold the lock.
         rev = int(meta.get("rev", 0))
         if rev:
-            backup = bg.submit(backup_cloud_saves, game, rev)
+            backup = bg.submit(backup_cloud_saves, game, rev, int(meta.get("bytes") or 0))
     except GameSyncError as exc:
         record(game, "failed", f"Cloud sync failed before the game: {exc}", "err", cloud=False)
         notify(f"{game.name}: cloud sync failed", f"Playing without sync. {exc}", urgent=True)
@@ -2046,6 +2102,7 @@ def cmd_run(args, cfg) -> int:
         mark_running(app, False)
     end = now()
     log(f"{game.name}: game exited (code {code}) after {(end - start) // 60} min", echo=False)
+    note_session(app, start, end)   # for the save finder (runs in the service)
 
     if synced:
         try:
@@ -2208,6 +2265,7 @@ class OutsideSessions:
 
     def end(self, app: str, sess: dict, t: int) -> None:
         mark_running(app, False)
+        note_session(app, sess["start"], sess["seen"])
         if not sess.get("synced"):
             return
         game = Game(app, self.cfg)
@@ -2725,7 +2783,11 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         "saves": {"files": len(files), "bytes": size, "cloud_files": meta.get("files"),
                   "waiting": bool(waiting), "cloud_rev": rev, "seen_rev": seen, "in_sync": in_sync,
                   "cloud_host": meta.get("host"), "cloud_time": meta.get("time"),
-                  "folder": str(game.saves)},
+                  "folder": str(game.saves), "other_folders": len(extra),
+                  # the save finder: folders the game wrote here that look like saves, not synced
+                  "unsynced": [{"key": k, "label": extra_label(k)} for k in seen_unsynced(app, extra)]
+                  if app in installed and cfg.get("watch_saves") is not False else [],
+                  "played_here": bool(local_sessions(app))},
         "achievements": {"local": count_unlocked(loc_stats), "cloud": count_unlocked(c["stats"]),
                          "total": len(schema)},
         "playtime": {"local": lpt["minutes"], "cloud": int(c["playtime"].get("minutes", 0)),
@@ -2985,6 +3047,18 @@ def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
             add(f"outside:{app}:{out['t']}", "warn", "Started without gamesync",
                 f"{name}: its Launch Options don't have gamesync, so its saves aren't checked before "
                 "it starts. Set it up.", app, "setup")
+        if g.get("installed") and g["state"] not in ("error", "conflict", "held"):
+            un = s.get("unsynced") or []
+            if un:
+                add(f"unsynced:{app}:{'|'.join(sorted(u['key'] for u in un))}", "warn", "Saves not synced?",
+                    f"{name} saved files in {un[0]['label']}"
+                    + (f" (and {plural_s(len(un) - 1, 'more folder')})" if len(un) > 1 else "")
+                    + ", which gamesync doesn't sync yet. Open the game to sync them.", app, "open")
+            elif g.get("configured") and s.get("played_here") and not s.get("files") \
+                    and not s.get("cloud_rev") and not s.get("other_folders"):
+                add(f"nosaves:{app}", "warn", "No saves synced",
+                    f"{name}: gamesync found no save files for this game. If it has saves, open the "
+                    "game and add their folder.", app, "open")
         pt = g.get("playtime") or {}
         if pt.get("steam_behind"):
             add(f"playtime:{app}:{pt.get('cloud')}", "warn", "Steam's playtime is behind",
@@ -3115,6 +3189,9 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
 
         def extra():
             keys = [str(k) for k in body.get("keys") or []]
+            if body.get("add"):   # a folder the player typed: added to the ones synced now
+                new = path_to_key(game, str(body["add"]))
+                keys = [e["key"] for e in cloud_extra(game)] + [new]
             lk = read_lock(game)
             if lk:
                 raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
@@ -3677,7 +3754,7 @@ MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/m
 MANIFEST_EVERY = 7 * 86400
 MANIFEST_RETRY = 6 * 3600
 EXTRA_MAX_FILES = 2000
-EXTRA_MAX_BYTES = 500 * 1024 * 1024
+EXTRA_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # places in the cloud -> where they are on this PC (see extra_roots)
 WIN_PLACES = {"winAppData": "AppData/Roaming", "winLocalAppData": "AppData/Local",
               "winLocalAppDataLow": "AppData/LocalLow", "winDocuments": "Documents"}
@@ -3965,6 +4042,25 @@ def extra_local(roots: dict, key: str) -> Path | None:
     return path
 
 
+def extra_check(roots: dict, key: str) -> dict:
+    """Can this folder (or file) be synced? {"key", "kind", "files", "bytes", "ok", "why"}"""
+    path = extra_local(roots, key)
+    out = {"key": key, "kind": "dir", "files": 0, "bytes": 0, "ok": False, "why": ""}
+    if path is None:
+        out["why"] = "too broad to sync safely"
+    elif not path.exists():
+        out["why"] = "not on this PC"
+    else:
+        files, size = _tree_size(path)
+        out.update(kind="file" if path.is_file() else "dir", files=files, bytes=size)
+        if files > EXTRA_MAX_FILES or size > EXTRA_MAX_BYTES:
+            out["why"] = "too big (over 2,000 files or 2 GB)"
+        elif files == 0:
+            out["why"] = "empty"
+    out["ok"] = not out["why"]
+    return out
+
+
 def find_extra_saves(game: "Game") -> dict:
     """What the manifest knows for this game: {"known", "registry", "found": [...]}."""
     entry = manifest_entry(game.app)
@@ -3991,16 +4087,7 @@ def find_extra_saves(game: "Game") -> dict:
                 if key in seen:
                     continue
                 seen.add(key)
-                files, size = _tree_size(m)
-                why = ""
-                if extra_local(roots, key) is None:
-                    why = "too broad to sync safely"
-                elif files > EXTRA_MAX_FILES or size > EXTRA_MAX_BYTES:
-                    why = "too big (over 2,000 files or 500 MB)"
-                elif files == 0:
-                    why = "empty"
-                found.append({"key": key, "kind": "file" if m.is_file() else "dir", "files": files,
-                              "bytes": size, "ok": not why, "why": why})
+                found.append(extra_check(roots, key))
     # a folder inside another found folder is already covered
     keys = [f["key"] for f in found if f["ok"]]
     for f in found:
@@ -4015,7 +4102,7 @@ def extra_label(key: str) -> str:
     names = {**WIN_PLACES, "winHome": "Windows user folder", "winPublic": "Users/Public",
              "winProgramData": "ProgramData", "base": "game folder", "xdgData": "~/.local/share",
              "xdgConfig": "~/.config", "home": "~"}
-    return f"{names.get(place, place)}/{rest}"
+    return f"{names.get(place, place)}/{rest}".rstrip("/")
 
 
 def cloud_extra(game: "Game") -> list[dict]:
@@ -4046,7 +4133,7 @@ def saves_fingerprint(game: "Game", extra: list[dict]) -> str:
         if path is None or not path.exists():
             continue
         if path.is_file():
-            h.update(hashlib.sha1(path.read_bytes()).digest())
+            h.update(file_sha1(path))
         else:
             h.update(saves_digest(path).encode())
     return h.hexdigest()
@@ -4107,11 +4194,22 @@ def set_extra(game: "Game", keys: list[str]) -> str:
                                *game.r("extra.json"))
         log(f"{game.name}: stopped syncing the other save folders (the cloud copy is kept)")
         return "Other save folders: off"
-    found = {f["key"]: f for f in find_extra_saves(game)["found"] if f["ok"]}
-    bad = [k for k in keys if k not in found]
+    roots = extra_roots(game)
+    before = {e["key"]: e for e in cloud_extra(game)}
+    locs, bad = [], []
+    for k in dict.fromkeys(keys):
+        c = extra_check(roots, k)
+        if c["ok"]:
+            locs.append({"key": k, "kind": c["kind"]})
+        elif k in before and c["why"] == "not on this PC":
+            locs.append(before[k])   # chosen on another PC, not here yet: keep it
+        else:
+            bad.append(f"{extra_label(k)} ({c['why']})")
     if bad:
-        raise GameSyncError(f"Not a save folder gamesync can sync: {', '.join(extra_label(k) for k in bad)}")
-    locs = [{"key": k, "kind": found[k]["kind"]} for k in keys]
+        raise GameSyncError(f"Not a save folder gamesync can sync: {', '.join(bad)}")
+    inside = [e["key"] for e in locs if any(e["key"].startswith(o["key"] + "/") for o in locs)]
+    if inside:
+        raise GameSyncError(f"{extra_label(inside[0])} is inside another folder you chose")
     game.remote.write_json({"locations": locs, "host": socket.gethostname(), "time": now()},
                            *game.r("extra.json"))
     log(f"{game.name}: now also syncing " + ", ".join(extra_label(k) for k in keys))
@@ -4143,12 +4241,287 @@ def extra_saves_view(game: "Game", cfg: dict, extra: list[dict]) -> dict:
     chosen = {e["key"] for e in extra}
     found = [{**f, "label": extra_label(f["key"]), "synced": f["key"] in chosen} for f in res["found"]]
     here = {f["key"] for f in found}
-    for e in extra:   # chosen on another PC, not on this one (yet)
-        if e["key"] not in here:
+    roots = extra_roots(game)
+    for e in extra:   # chosen by hand, from what the game wrote, or on another PC
+        if e["key"] in here:
+            continue
+        c = extra_check(roots, e["key"])
+        if c["why"] in ("", "empty"):
+            found.append({**c, "ok": True, "why": "", "label": extra_label(e["key"]), "synced": True})
+        else:   # not on this PC (yet)
             found.append({"key": e["key"], "kind": e["kind"], "label": extra_label(e["key"]), "files": 0,
                           "bytes": 0, "ok": True, "why": "", "synced": True, "missing": True})
+    seen = seen_view(game, extra, {f["key"] for f in found}) if cfg.get("watch_saves") is not False else []
     return {"enabled": on, "ready": ready, "busy": bool(_MANIFEST.get("busy")), "known": res["known"],
-            "registry": res["registry"], "found": found, "synced": sorted(chosen)}
+            "registry": res["registry"], "found": found, "seen": seen, "synced": sorted(chosen)}
+
+
+# --------------------------------------------------------------------------- saves found by watching the game
+#
+# The Ludusavi list doesn't know every game, and it can be wrong for a PC: Football Manager 27
+# keeps its saves in Documents/Sports Interactive/… when its Steam Cloud setting is off, but the
+# list only has its AppData cloud folder. So after each game, gamesync looks at which files the
+# game wrote in its Proton folder and its game folder while it ran (file times inside this
+# PC's play sessions), and suggests the folders that look like saves. Nothing is synced until
+# the player says so. Turn it off with "watch_saves": false.
+
+SESSIONS_LOCAL_KEEP = 10      # this PC's newest play sessions looked at, per game
+SEEN_SLACK = 120              # seconds after a session that still count (saving at exit)
+SEEN_DEPTH = 3                # folders suggested at most this deep under their place
+SEEN_MAX = 8                  # suggestions per game
+# never looked at: caches, logs, crash reports, Wine's own folders, graphics drivers' caches
+SEEN_SKIP_DIRS = {"temp", "tmp", "cache", "caches", "shadercache", "gpucache", "code cache", "logs", "log",
+                  "crashes", "crash dumps", "crashdumps", "crashreports", "crashpad", "backtrace", "dxvk",
+                  "vkd3d", "nvidia", "nvidia corporation", "d3dscache", "microsoft", "fonts", "webcache",
+                  "inetcache", "unity", "steam", "mesa_shader_cache", "dxcache", "glcache", "screenshots"}
+SEEN_SKIP_EXT = {".log", ".tmp", ".dmp", ".lock", ".pid", ".etl", ".mdmp", ".cache"}   # vkd3d-proton.cache…
+SEEN_SAVE_EXT = {".sav", ".save", ".sl2", ".ess", ".fm", ".dat", ".bin", ".json", ".sv", ".slot",
+                 ".savegame", ".dsav", ".profile"}
+SEEN_SAVE_WORDS = re.compile(r"sav|slot|profile|world|character|progress|^games?$|user ?data|storage|"
+                             r"player|campaign|career", re.I)
+SEEN_NOT_SAVE = re.compile(r"pref|setting|config|option|cache|log|crash|shader|temp|backtrace|"
+                           r"screenshot|replay|^mods?$|graphics|highlight", re.I)
+
+
+def _sessions_file(app: str) -> Path:
+    return STATE_DIR / "sessions" / f"{app}.json"
+
+
+def note_session(app: str, start: int, end: int) -> None:
+    """Remember a play session on this PC, so the save finder knows when the game ran."""
+    if end - start < 20:
+        return
+    path = _sessions_file(app)
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = []
+    new = (old if isinstance(old, list) else []) + [[int(start), int(end)]]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(new[-SESSIONS_LOCAL_KEEP:]).encode())
+
+
+def local_sessions(app: str) -> list[list[int]] | None:
+    """This PC's play sessions of a game ([start, end]); None = never written here."""
+    try:
+        d = json.loads(_sessions_file(app).read_text())
+    except (OSError, ValueError):
+        return None
+    return [[int(a), int(b)] for a, b in d if isinstance(a, (int, float)) and isinstance(b, (int, float))] \
+        if isinstance(d, list) else []
+
+
+def seed_sessions(game: "Game") -> list[list[int]]:
+    """First time: this PC's sessions from the cloud's play history (played before gamesync
+    had a save finder)."""
+    me = this_pc()["id"]
+    out = [[int(s["start"]), int(s["start"]) + int(s.get("seconds", 0))]
+           for s in cloud_playtime(game).get("sessions") or []
+           if isinstance(s, dict) and s.get("pc") == me and isinstance(s.get("start"), (int, float))]
+    out = sorted(out)[-SESSIONS_LOCAL_KEEP:]
+    path = _sessions_file(game.app)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(out).encode())
+    return out
+
+
+def _place_of(roots: dict, path: Path) -> tuple[str, str] | None:
+    """(place, path inside it) for a path on this PC: the deepest place that holds it."""
+    best = None
+    for place, root in roots.items():
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            continue
+        if best is None or len(root.parts) > len(roots[best[0]].parts):
+            best = (place, rel.as_posix())
+    if best and best[1] == ".":
+        best = (best[0], "")
+    return best
+
+
+def _ci_join(base: Path, rel: str) -> Path:
+    """base/rel, matching each name without caring about upper/lower case (Windows paths)."""
+    p = base
+    for part in [x for x in rel.split("/") if x]:
+        if not (p / part).exists() and p.is_dir():
+            low = part.lower()
+            part = next((c.name for c in p.iterdir() if c.name.lower() == low), part)
+        p = p / part
+    return p
+
+
+def path_to_key(game: "Game", text: str) -> str:
+    """A folder the player typed or pasted -> its cloud key ("winDocuments/Game/Saves").
+    Takes Linux paths (~/…, /home/…) and Windows ones as the game sees them (C:\\Users\\…)."""
+    t = text.strip().strip("\"'").strip()
+    if not t:
+        raise GameSyncError("Type or paste the folder's path")
+    roots = extra_roots(game)
+    if re.match(r"^[A-Za-z]:[\\/]", t):
+        if "winHome" not in roots:
+            raise GameSyncError("This game has no Proton folder on this PC, so a C:\\ path can't be used")
+        if t[0].lower() != "c":
+            raise GameSyncError("Only folders on C: (inside the game's Proton folder) can be synced")
+        rel = t[3:].replace("\\", "/")
+        m = re.match(r"(?i)^users/[^/]+(/|$)(.*)$", rel)
+        if m and not rel.lower().startswith("users/public"):
+            path = _ci_join(roots["winHome"], m.group(2))
+        else:
+            path = _ci_join(roots["winHome"].parent.parent, rel)
+    else:
+        path = Path(os.path.expanduser(t))
+        if not path.is_absolute():
+            raise GameSyncError("Use the full path, like ~/.local/share/… or C:\\Users\\…")
+    try:
+        path = path.resolve()
+    except OSError as exc:
+        raise GameSyncError(f"Can't read that folder: {exc}") from exc
+    if not path.exists():
+        raise GameSyncError(f"Not found on this PC: {path}")
+    resolved = {}
+    for place, root in roots.items():
+        try:
+            resolved[place] = root.resolve()
+        except OSError:
+            pass
+    where = _place_of(resolved, path)
+    if not where:
+        raise GameSyncError("That folder isn't inside this game's Proton folder or game folder "
+                            "(or a game's own hidden folder in your home)")
+    key = f"{where[0]}/{where[1]}"
+    if extra_local(roots, key) is None:
+        raise GameSyncError(f"{extra_label(key)} is too broad to sync safely: pick the game's own "
+                            "folder inside it")
+    return key
+
+
+def _written_dirs(roots: dict, windows: list[list[int]]) -> dict[str, dict]:
+    """Folders (as cloud keys) with files written during these play sessions."""
+    wins = sorted((a - 30, b + SEEN_SLACK) for a, b in windows)
+    out: dict[str, dict] = {}
+    places = [p for p in ("winHome", "winPublic", "winProgramData", "base") if p in roots]
+    for top in places:
+        for dirpath, dirnames, filenames in os.walk(roots[top]):
+            dirnames[:] = [d for d in dirnames if d.lower() not in SEEN_SKIP_DIRS]
+            hit = None
+            for fn in filenames:
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in SEEN_SKIP_EXT or fn == "steam_autocloud.vdf":
+                    continue
+                try:
+                    st = os.lstat(os.path.join(dirpath, fn))
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or not any(a <= st.st_mtime <= b for a, b in wins):
+                    continue
+                if hit is None:
+                    where = _place_of(roots, Path(dirpath))
+                    if not where or (top != "base" and where[0] == "base"):
+                        break
+                    place, rel = where
+                    parts = [x for x in rel.split("/") if x][:SEEN_DEPTH]
+                    if not parts:
+                        break   # files right in Documents, AppData…: too broad
+                    key = f"{place}/{'/'.join(parts)}"
+                    hit = out.setdefault(key, {"files": 0, "exts": set(), "last": 0})
+                hit["files"] += 1
+                hit["exts"].add(ext)
+                hit["last"] = max(hit["last"], int(st.st_mtime))
+    return out
+
+
+def _looks_like_saves(key: str, exts: set) -> bool:
+    rel = key.split("/", 1)[1] if "/" in key else ""
+    parts = rel.split("/")
+    if any(SEEN_NOT_SAVE.search(p) for p in parts):
+        return False
+    return bool(SEEN_SAVE_WORDS.search(parts[-1])) or bool(exts & SEEN_SAVE_EXT)
+
+
+def scan_written(game: "Game", windows: list[list[int]]) -> list[dict]:
+    """Folders this game wrote to while it ran here, best guesses first."""
+    roots = extra_roots(game)
+    if not windows or not ({"winHome", "base"} & set(roots)):
+        return []
+    found = []
+    for key, d in _written_dirs(roots, windows).items():
+        if extra_local(roots, key) is None:
+            continue
+        found.append({"key": key, "written": d["files"], "last": d["last"],
+                      "likely": _looks_like_saves(key, d["exts"])})
+    found.sort(key=lambda f: (not f["likely"], -f["last"]))
+    return found[:SEEN_MAX]
+
+
+def _seen_file(app: str) -> Path:
+    return STATE_DIR / "seen" / f"{app}.json"
+
+
+def seen_saves(app: str) -> list[dict]:
+    try:
+        d = json.loads(_seen_file(app).read_text())
+        return [f for f in d.get("found") or [] if isinstance(f, dict) and isinstance(f.get("key"), str)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def seen_tick(cfg: dict, apps: list[str]) -> list[str]:
+    """Service: look again for games played since the last look. Returns games with news."""
+    if cfg.get("watch_saves") is False or games_running():
+        return []
+    changed = []
+    try:
+        installed = installed_games(find_steam_root())
+    except GameSyncError:
+        return []
+    for app in apps:
+        if app not in installed:
+            continue
+        game = Game(app, cfg)
+        wins = local_sessions(app)
+        if wins is None:
+            wins = seed_sessions(game)
+        sig = hashlib.sha1(json.dumps(wins).encode()).hexdigest()
+        try:
+            if json.loads(_seen_file(app).read_text()).get("sig") == sig:
+                continue
+        except (OSError, ValueError, AttributeError):
+            pass
+        found = scan_written(game, wins)
+        path = _seen_file(app)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps({"sig": sig, "time": now(), "found": found}).encode())
+        if found:
+            log(f"{game.name}: wrote files in " + ", ".join(extra_label(f["key"]) for f in found[:3]), echo=False)
+        changed.append(app)
+    return changed
+
+
+def _covered(key: str, keys) -> bool:
+    return any(key == k or key.startswith(k + "/") for k in keys)
+
+
+def seen_unsynced(app: str, extra: list[dict]) -> list[str]:
+    """Keys of folders that look like saves, that the game wrote here, that aren't synced."""
+    synced = [e["key"] for e in extra]
+    return [f["key"] for f in seen_saves(app) if f.get("likely") and not _covered(f["key"], synced)]
+
+
+def seen_view(game: "Game", extra: list[dict], listed: set) -> list[dict]:
+    """For the game's details: written folders not already in the Ludusavi rows."""
+    roots = extra_roots(game)
+    synced = [e["key"] for e in extra]
+    out = []
+    for f in seen_saves(game.app):
+        if _covered(f["key"], listed) or _covered(f["key"], synced):
+            continue
+        c = extra_check(roots, f["key"])
+        if not c["ok"] and not f.get("likely"):
+            continue   # can't be synced and doesn't look like saves anyway (FM's 17 GB "graphics")
+        out.append({**c, "label": extra_label(f["key"]), "synced": False,
+                    "seen": True, "likely": bool(f.get("likely")), "last": f.get("last")})
+    return out
 
 
 def plural_s(n: int, word: str) -> str:
@@ -5853,6 +6226,23 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(5)
     threading.Thread(target=outside_watch, daemon=True).start()
+
+    def save_watch():   # after a game: which folders did it write saves to?
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)   # this thread only
+        time.sleep(20)
+        last_err = ""
+        while True:
+            try:
+                apps = httpd.cache.get("apps", lambda: tracked_apps(cfg)) if cfg.get("remote") else []
+                for app in seen_tick(cfg, apps):
+                    httpd.cache.drop(app)
+                last_err = ""
+            except Exception as exc:   # never let it die
+                if str(exc) != last_err:
+                    log(f"save finder: {type(exc).__name__}: {exc}", echo=False)
+                    last_err = str(exc)
+            time.sleep(30)
+    threading.Thread(target=save_watch, daemon=True).start()
 
     def update_checker():   # once a day: is there a newer gamesync?
         time.sleep(60)

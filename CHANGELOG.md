@@ -4,6 +4,23 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.23.0 — 2026-12-04
+
+- **gamesync finds saves the list doesn't know.** After you play, it looks at which folders the
+  game wrote to while it was running (in its Proton folder and its game folder; logs, caches
+  and crash reports ignored) and lists them under **Other save folders**, the ones that look
+  like saves first. Football Manager 27 is the example: its saves are in
+  `Documents/Sports Interactive/Football Manager 27/games`, which Ludusavi's list doesn't have.
+  Your play sessions from before this version count too. Nothing leaves your PC for this.
+- **The bell asks when saves aren't synced.** "Saves not synced?" when a game saved to a folder
+  gamesync doesn't sync yet, and "No saves synced" when a game you played has none at all.
+- **Add a folder yourself.** Paste a folder under **Other save folders** and press **Add folder**:
+  a Linux path, or the path as the game sees it (`C:\Users\steamuser\Documents\…`).
+- **Big saves.** Folders can be up to 2 GB (was 500 MB). Games with over 200 MB of saves keep 2
+  cloud backups instead of 5 (`keep_backups_big`) and 3 local copies instead of 10; local copies
+  are instant on btrfs. Big save files are no longer read again for every dashboard refresh.
+- Fixed: a game page with no saves showed the word "null" under its save folders.
+
 ## 0.22.1 — 2026-12-03
 
 - **Achievement pictures show again for new games.** Steam moved achievement icons to a new
