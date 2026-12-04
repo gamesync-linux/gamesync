@@ -19,7 +19,10 @@ dashboard's update notice shows the first lines of its section.
 - **Big saves.** Folders can be up to 2 GB (was 500 MB). Games with over 200 MB of saves keep 2
   cloud backups instead of 5 (`keep_backups_big`) and 3 local copies instead of 10; local copies
   are instant on btrfs. Big save files are no longer read again for every dashboard refresh.
-- Fixed: a game page with no saves showed the word "null" under its save folders.
+- **Fixed: Football Manager 27's achievements showed 0.** Its achievement list file is an older
+  kind, without the number fields gamesync read, so every achievement looked like the same
+  one. The Achievements tab now shows the right ones (9 / 52 here) with their times and rarity.
+- Fixed: the word "null" showed on some game pages (no saves yet, or no rare achievements).
 
 ## 0.22.1 — 2026-12-03
 

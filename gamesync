@@ -2598,14 +2598,26 @@ def achievement_schema(game: "Game") -> list[dict]:
 
     out = []
     stats = get(tree[0][2], "stats") if tree and isinstance(tree[0][2], list) else None
-    for _, _, stat in stats or []:
+    def number(value, key) -> int:
+        """The "id"/"bit" field; older schema files (Football Manager 27's) don't have it, and
+        the entry's own name ("2" under stats, "0" under bits) is the number instead."""
+        for v in (value, key):
+            try:
+                return int(str(v).strip())
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    for skey, _, stat in stats or []:
         bits = get(stat, "bits") if isinstance(stat, list) else None
         if not bits:
             continue
-        sid = int(get(stat, "id") or 0)
-        for _, _, b in bits:
+        sid = number(get(stat, "id"), skey)
+        for bkey, _, b in bits:
+            if not isinstance(b, list):
+                continue
             disp = get(b, "display") or []
-            out.append({"stat": sid, "bit": int(get(b, "bit") or 0), "api": get(b, "name") or "",
+            out.append({"stat": sid, "bit": number(get(b, "bit"), bkey), "api": get(b, "name") or "",
                         "name": text(disp, "name"),
                         "desc": text(disp, "desc"), "hidden": str(get(disp, "hidden") or "0") == "1",
                         "icon": get(disp, "icon") or "", "icon_gray": get(disp, "icon_gray") or ""})

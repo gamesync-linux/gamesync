@@ -1759,6 +1759,25 @@ touch {marker}
         self.assertEqual([(a["name"], a["unlocked"]) for a in view],
                          [("Third", True), ("First", True), ("Second", False)])
 
+    def test_older_schema_without_id_and_bit_fields(self):
+        # Football Manager 27's schema file (version 4): the stat and bit numbers are only the
+        # entries' names, there are no "id"/"bit" fields
+        K = gs
+        def ach(key, name):
+            return (key, K.KV_NONE, [("name", K.KV_STRING, f"api_{name}"), ("display", K.KV_NONE, [
+                ("name", K.KV_NONE, [("english", K.KV_STRING, name)]), ("hidden", K.KV_STRING, "0")])])
+        schema = [("42", K.KV_NONE, [("stats", K.KV_NONE, [
+            ("1", K.KV_NONE, [("bits", K.KV_NONE, []), ("type", K.KV_STRING, "ACHIEVEMENTS")]),
+            ("2", K.KV_NONE, [("bits", K.KV_NONE, [ach("0", "GOAT"), ach("1", "Speaker"), ach("3", "Pleaser")]),
+                              ("type", K.KV_STRING, "ACHIEVEMENTS")])]), ("version", K.KV_STRING, "4")])]
+        (self.tmp / "Steam/appcache/stats/UserGameStatsSchema_42.bin").write_bytes(K.kv_dump(schema))
+        game = gs.Game("42", self.cfg)
+        sch = gs.achievement_schema(game)
+        self.assertEqual([(a["stat"], a["bit"], a["name"]) for a in sch],
+                         [(2, 0, "GOAT"), (2, 1, "Speaker"), (2, 3, "Pleaser")])
+        view = gs.achievements_view(sch, {2: {"type": K.KV_INT, "data": 0b1010, "times": {1: T0, 3: T1}}})
+        self.assertEqual(sorted(a["name"] for a in view if a["unlocked"]), ["Pleaser", "Speaker"])
+
     def test_backup_names(self):
         self.assertEqual(gs.parse_backup("20261127-175827-rev3")["rev"], 3)
         self.assertIsNone(gs.parse_backup("20261127-145534")["rev"])

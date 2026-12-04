@@ -923,7 +923,7 @@ async function openDetail(app, keepTab = false) {
   const choice = choiceBox(g);
   if (choice) panel.append(choice);
   panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)]
-    : detailTab === "launch" ? launchTips(g) : achievements(g)));
+    : detailTab === "launch" ? launchTips(g) : achievements(g)).filter((x) => x != null));
   dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
 }
 
