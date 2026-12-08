@@ -12,6 +12,7 @@ import threading
 import time
 import shlex
 import shutil
+import subprocess
 import signal
 import sys
 import tempfile
@@ -209,6 +210,7 @@ class FakeRemote:
 class FakeGame:
     def __init__(self, remote):
         self.app, self.name, self.remote, self.cfg = "42", "Test", remote, {"keep_backups": 2}
+        self.launcher = "steam"
 
     def r(self, *parts):
         return [self.app, *parts]
@@ -785,7 +787,7 @@ def make_steam(root: Path, launch="MANGOHUD=1 %command%"):
     (art / "library_header.jpg").write_bytes(b"\xff\xd8fakejpeg")
     K = gs
     def ach(bit, name, hidden="0"):
-        return (str(bit), K.KV_NONE, [("bit", K.KV_INT, bit), ("display", K.KV_NONE, [
+        return (str(bit), K.KV_NONE, [("bit", K.KV_INT, bit), ("name", K.KV_STRING, f"ACH_{bit}"), ("display", K.KV_NONE, [
             ("name", K.KV_NONE, [("english", K.KV_STRING, name)]), ("hidden", K.KV_STRING, hidden),
             ("icon", K.KV_STRING, "a" * 40 + ".jpg")])])
     schema = [("42", K.KV_NONE, [("stats", K.KV_NONE, [("1", K.KV_NONE, [
@@ -1250,7 +1252,7 @@ class TranslationTests(unittest.TestCase):
         cls.keys = {json.loads('"' + k + '"') for k in re.findall(r'^\s*"((?:[^"\\]|\\.)*)":', src, re.M)}
 
     def test_states_and_checks_are_translated(self):
-        for text in gs.STATE_TEXT.values():
+        for text in [*gs.STATE_TEXT.values(), *gs.HYDRA_STATE_TEXT.values()]:
             self.assertIn(text, self.keys)
         for text in ("gamesync keeps running in Game Mode", "gamesync may stop in Game Mode", "Keep it running",
                      "No cloud connected", "Cloud connected", "Steam found", "Fast sync engine",
@@ -2499,3 +2501,272 @@ class AchievementIconTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HydraTests(FakeSteamCase):
+    """v0.24: the same game played in Steam and in Hydra Launcher, on one PC."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved = (gs.HYDRA_DIR, gs.STATE_DIR, gs.LOG_FILE, gs.CONFIG_FILE, gs.notify)
+        gs.HYDRA_DIR = self.tmp / "hydralauncher"
+        gs.STATE_DIR = self.tmp / "state"
+        gs.LOG_FILE = gs.STATE_DIR / "gamesync.log"
+        gs.CONFIG_FILE = self.tmp / "config.json"
+        gs.CONFIG_FILE.write_text(json.dumps(self.cfg))
+        self.notes = []
+        gs.notify = lambda title, body, urgent=False: self.notes.append(f"{title} | {body}")
+        gs._HYDRA_LIB.update(sig=None, games=None)
+        self.pfx = gs.HYDRA_DIR / "wine-prefixes/42"
+        self.roaming = self.pfx / "drive_c/users/steamuser/AppData/Roaming"
+        self.roaming.mkdir(parents=True)
+        self.emu = self.roaming / "GSE Saves/42"
+        self.steam_saves = self.tmp / "Steam/userdata/1/42/remote"
+
+    def tearDown(self):
+        gs.HYDRA_DIR, gs.STATE_DIR, gs.LOG_FILE, gs.CONFIG_FILE, gs.notify = self.saved
+        super().tearDown()
+
+    def steam(self):
+        return gs.Game("42", self.cfg)
+
+    def hydra(self):
+        return gs.Game("42", self.cfg, "hydra")
+
+    def play_in_hydra(self, change, minutes=30):
+        """A Hydra session seen by the service: `change` runs while the game is open."""
+        procs = {"42": {"cmds": [["Z:\\Game.exe"]], "prefix": str(self.pfx), "exe": "/games/Game.exe"}}
+        clock = [gs.now()]
+        watch = gs.HydraSessions(self.cfg, lambda: ["42"], procs=lambda: procs)
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            self.assertEqual(watch.tick(), ["42"])
+            self.assertEqual(json.loads((self.tmp / "cloud/42/lock.json").read_text())["via"], "hydra")
+            change()
+            clock[0] += minutes * 60
+            watch.tick()
+            procs.clear()
+            clock[0] += gs.OUTSIDE_GRACE
+            self.assertEqual(watch.tick(), ["42"])
+        self.assertFalse((self.tmp / "cloud/42/lock.json").exists())
+
+    def test_processes_of_hydra_and_steam_are_told_apart(self):
+        proc = self.tmp / "proc"
+
+        def fake(pid, ppid, comm, args, env):
+            d = proc / str(pid)
+            d.mkdir(parents=True)
+            (d / "comm").write_text(comm + "\n")
+            (d / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0")
+            (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+            (d / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in env.items()) + b"\0")
+        fake(100, 1, "hydralauncher", ["/opt/Hydra/hydralauncher"], {"HOME": "/h"})
+        fake(101, 100, "python3", ["/usr/bin/python3", "/opt/Hydra/resources/umu-run", "/games/AC/ACBlackFlag.exe"],
+             {"GAMEID": "umu-42", "WINEPREFIX": "/elsewhere/pfx"})
+        fake(102, 101, "ACBlackFlag.exe", ["C:\\AC\\ACBlackFlag.exe"],
+             {"UMU_ID": "umu-42", "SteamAppId": "42", "STEAM_COMPAT_APP_ID": "abc", "WINEPREFIX": "/elsewhere/pfx"})
+        fake(200, 1, "Steam.exe", ["Z:\\Steam\\Game.exe"], {"SteamAppId": "7"})
+        fake(300, 1, "Other.exe", ["Other.exe"], {"UMU_ID": "umu-55", "SteamAppId": "55"})   # another launcher's umu
+        fake(400, 1, "Mafia.exe", ["Mafia.exe"], {"UMU_ID": "umu-61", "SteamAppId": "61",
+                                                  "WINEPREFIX": str(gs.HYDRA_DIR / "wine-prefixes/61")})
+        steam, hydra = gs.scan_game_procs(proc)
+        self.assertEqual(sorted(steam), ["7"])                  # Hydra's games never count as Steam's
+        self.assertEqual(sorted(hydra), ["42", "61"])
+        self.assertEqual(hydra["42"]["exe"], "/games/AC/ACBlackFlag.exe")
+        self.assertEqual(hydra["42"]["prefix"], "/elsewhere/pfx")
+        self.assertEqual(sorted(gs.steam_game_procs(proc)), ["7"])
+
+    def test_achievements_by_name_both_ways(self):
+        schema = gs.achievement_schema(self.steam())
+        stats = gs.stats_from_names(schema, {"ACH_0": T0, "ACH_2": T1, "UNKNOWN": 5})
+        self.assertEqual(gs._u32(stats[1]), 0b101)
+        self.assertEqual(stats[1]["times"], {0: T0, 2: T1})
+        self.assertEqual(gs.names_from_stats(schema, stats), {"ACH_0": T0, "ACH_2": T1})
+        f = self.emu / "achievements.json"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"ACH_1": {"earned": False, "earned_time": 0},
+                                 "ACH_2": {"earned": True, "earned_time": T2}}))
+        self.assertTrue(gs.emu_write(f, {"ACH_0": T0, "ACH_2": T0}))
+        self.assertEqual(gs.emu_read(f), {"ACH_0": T0, "ACH_2": T2})   # never changes an unlock
+        self.assertFalse(gs.emu_write(f, {"ACH_0": T0}))
+
+    def test_steam_then_hydra_then_steam(self):
+        steam = self.steam()
+        gs.push_saves(steam)
+        gs.push_stats(steam)
+        hydra = self.hydra()
+        self.assertEqual(hydra.prefix, self.pfx)
+        self.assertEqual(hydra.saves, self.emu / "remote")
+        # Hydra's copy is brought up to date while the game is closed
+        self.assertTrue(gs.hydra_prepare(hydra, set()))
+        self.assertEqual((self.emu / "remote/slot.save").read_text(), "level 1")
+        self.assertEqual(gs.emu_read(self.emu / "achievements.json"), {"ACH_0": T0, "ACH_2": T1})
+        self.assertFalse(gs.hydra_prepare(hydra, set()))       # nothing new: nothing written
+
+        def progress():
+            (self.emu / "remote/slot.save").write_text("hydra level 2")
+            gs.emu_write(self.emu / "achievements.json", {"ACH_1": T2})
+        self.play_in_hydra(progress, minutes=30)
+        self.assertIn("42", gs.load_config().get("hydra"))
+        meta = json.loads((self.tmp / "cloud/42/meta.json").read_text())
+        self.assertEqual((meta["rev"], meta["via"]), (2, "hydra"))
+        self.assertEqual((self.tmp / "cloud/42/saves/slot.save").read_text(), "hydra level 2")
+        self.assertEqual(gs.count_unlocked(gs.cloud_stats(steam)), 3)
+        self.assertIn("ACH_1", gs.cloud_unlocks(steam))
+        play = gs.cloud_playtime(steam)
+        self.assertEqual(play["minutes"], 30)
+        self.assertEqual(play["sessions"][-1]["via"], "hydra")
+        self.assertTrue(any("(Hydra)" in n and "Saves uploaded" in n for n in self.notes))
+
+        # back in Steam: its copy didn't change, so it simply gets Hydra's progress
+        self.assertTrue(gs.pull_saves(steam))
+        self.assertEqual((self.steam_saves / "slot.save").read_text(), "hydra level 2")
+        gs.restore_stats(steam)
+        self.assertEqual(gs.count_unlocked(gs.local_stats(steam)), 3)
+        gs.restore_playtime(steam)
+        self.assertEqual(gs.read_playtime(steam.localconfig, "42")["minutes"], 165)  # Steam's 165 > 30
+
+    def test_progress_in_both_asks_which_to_keep(self):
+        steam = self.steam()
+        gs.push_saves(steam)
+        gs.hydra_prepare(self.hydra(), set())
+        (self.steam_saves / "slot.save").write_text("steam level 5")
+        gs.push_saves(steam)                                      # rev 2, from Steam
+        (self.emu / "remote/slot.save").write_text("hydra level 3")   # Hydra played too
+        hydra = self.hydra()
+        for _ in range(2):
+            self.assertFalse(gs.hydra_prepare(hydra, set()))      # never overwritten
+        self.assertEqual((self.emu / "remote/slot.save").read_text(), "hydra level 3")
+        self.assertEqual(sum(1 for e in gs.local_events() if e["kind"] == "conflict"), 1)   # told once
+        gs.set_hydra("42", True, self.cfg)
+        installed = gs.installed_games(self.tmp / "Steam")
+        lopts = gs.launch_options(steam.localconfig)
+        g = gs.game_report("42", self.cfg, gs.CloudCache(), installed, lopts, prefixes={"42": self.pfx})
+        self.assertEqual(g["state"], "conflict")
+        self.assertEqual(g["conflict"], {"via": "hydra", "here": "Hydra", "there": "Steam"})
+        self.assertEqual(g["hydra"]["state"], "conflict")
+        needs = gs.needs_you([g], [])
+        self.assertIn("changed in Hydra and in Steam", needs[0]["text"])
+        # keep Hydra's: the cloud gets it, Steam's is kept as a backup, Steam gets it next time
+        gs.do_action("42", "keep-local", {"launcher": "hydra"}, self.cfg)
+        self.assertEqual((self.tmp / "cloud/42/saves/slot.save").read_text(), "hydra level 3")
+        kept = [d for d in (self.tmp / "cloud/42/backups").iterdir() if "-kept-" in d.name]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0] / "saves/slot.save").read_text(), "steam level 5")
+        self.assertTrue(gs.pull_saves(steam))
+        self.assertEqual((self.steam_saves / "slot.save").read_text(), "hydra level 3")
+
+    def test_hydra_saves_from_before_are_never_overwritten(self):
+        gs.push_saves(self.steam())
+        (self.emu / "remote").mkdir(parents=True)
+        (self.emu / "remote/slot.save").write_text("old crack progress")
+        hydra = self.hydra()
+        self.assertTrue(gs.both_changed(hydra, gs.cloud_meta(hydra), []))
+        gs.hydra_prepare(hydra, set())
+        self.assertEqual((self.emu / "remote/slot.save").read_text(), "old crack progress")
+        gs.do_action("42", "keep-cloud", {"launcher": "hydra"}, self.cfg)
+        self.assertEqual((self.emu / "remote/slot.save").read_text(), "level 1")
+        kept = [d for d in (self.tmp / "cloud/42/backups").iterdir() if "-kept-" in d.name]
+        self.assertTrue(kept[0].name.endswith("-hydra"))
+        self.assertEqual((kept[0] / "saves/slot.save").read_text(), "old crack progress")
+
+    def test_turning_hydra_on_and_names_from_hydra(self):
+        db = gs.HYDRA_DIR / "hydra-db"
+        db.mkdir(parents=True)
+        (db / "000142.log").write_bytes(b'\x01junk!games!steam:61{"objectId":"61","shop":"steam","title":"Mafia: The \\"Old\\" Country","playTimeInMilliseconds":5}\x00more')
+        self.assertEqual(gs.hydra_titles(), {"61": 'Mafia: The "Old" Country'})
+        (gs.HYDRA_DIR / "wine-prefixes/61/drive_c").mkdir(parents=True)
+        self.assertEqual(sorted(gs.hydra_apps()), ["42", "61"])
+        self.assertEqual(gs.Game("61", self.cfg, "hydra").name, 'Mafia: The "Old" Country')
+        ov = gs.build_overview(self.cfg, gs.CloudCache())
+        self.assertEqual(sorted(x["app"] for x in ov["hydra"]["others"]), ["42", "61"])
+        gs.do_action("61", "hydra-on", {"launcher": "hydra"}, self.cfg)
+        self.assertIn("61", gs.load_config()["hydra"])
+        self.assertTrue((self.tmp / "cloud/61/meta.json").exists())   # in gamesync now
+        ov = gs.build_overview(self.cfg, gs.CloudCache())
+        g = next(x for x in ov["games"] if x["app"] == "61")
+        self.assertEqual(g["name"], 'Mafia: The "Old" Country')
+        self.assertTrue(g["hydra"]["on"])
+        gs.do_action("61", "hydra-off", {"launcher": "hydra"}, self.cfg)
+        self.assertNotIn("61", gs.load_config()["hydra"])
+
+    def test_every_game_action_has_a_dashboard_route(self):
+        """do_action's steps must all be reachable over HTTP (v0.24's Hydra buttons weren't)."""
+        src = Path(gs.__file__).read_text()
+        body = src.split("def do_action(", 1)[1].split("        steps = {", 1)[1].split("}\n", 1)[0]
+        steps = set(re.findall(r'"([a-z-]+)": ', body))
+        self.assertGreaterEqual(len(steps), 15)
+        self.assertIn("hydra-time-bring", steps)
+        route = re.search(r'/api/games/\(\\d\+\)/\(([a-z|-]+)\)', src).group(1).split("|")
+        self.assertEqual(steps - set(route), set())
+
+    def test_playtime_moves_between_hydra_and_steam_never_down(self):
+        """Hydra's own counter (its library) and gamesync's: the bigger one can be moved over."""
+        db = {"42": {"ms": 10 * 60000, "title": "Test Game", "last": "2026-11-22T17:58:57.337Z", "deleted": False}}
+        calls = []
+
+        def fake_db(op, req):
+            calls.append(op)
+            if op == "list":
+                return {app: dict(v) for app, v in db.items()}
+            for app, ms in req.items():
+                if op == "set" and app in db:
+                    db[app]["ms"] = ms
+            return {app: (dict(db[app]) if app in db else None) for app in req}
+        saved = (gs.hydra_db, gs.hydra_running)
+        gs.hydra_db, gs.hydra_running = fake_db, lambda: False
+        (gs.HYDRA_DIR / "hydra-db").mkdir(parents=True)
+        (gs.HYDRA_DIR / "hydra-db/000001.log").write_bytes(b"x")
+        try:
+            gs.push_saves(self.steam())
+            gs.push_playtime(self.steam())   # Steam: 165 min
+            # the dashboard shows both numbers
+            g = gs.game_report("42", self.cfg, gs.CloudCache(), {"42": True}, {}, detail=True, prefixes={})
+            self.assertEqual((g["hydra"]["playtime"]["minutes"], g["hydra"]["playtime"]["ours"]), (10, 165))
+            # Steam -> Hydra: Hydra's library gets 165 min, backed up first
+            gs.do_action("42", "hydra-time-send", {"launcher": "hydra"}, self.cfg)
+            self.assertEqual(db["42"]["ms"], 165 * 60000)
+            self.assertTrue(any((gs.STATE_DIR / "backups/hydra-db").iterdir()))
+            # again: nothing to do, never lowered
+            gs.do_action("42", "hydra-time-send", {"launcher": "hydra"}, self.cfg)
+            self.assertEqual(calls.count("set"), 1)
+            # Hydra counted more (played without gamesync): Hydra -> cloud, then Steam can catch up
+            db["42"]["ms"] = 200 * 60000
+            gs.do_action("42", "hydra-time-bring", {"launcher": "hydra"}, self.cfg)
+            cld = gs.cloud_playtime(self.steam())
+            self.assertEqual(cld["minutes"], 200)
+            self.assertGreaterEqual(cld["last_played"], 1795370337)
+            self.assertTrue(gs.steam_playtime_behind("42", 165, 200, "synced", True))
+            # bring never lowers the cloud
+            db["42"]["ms"] = 50 * 60000
+            gs.do_action("42", "hydra-time-bring", {"launcher": "hydra"}, self.cfg)
+            self.assertEqual(gs.cloud_playtime(self.steam())["minutes"], 200)
+            # a game Hydra doesn't have
+            del db["42"]
+            with self.assertRaises(gs.GameSyncError):
+                gs.do_action("42", "hydra-time-send", {"launcher": "hydra"}, self.cfg)
+        finally:
+            gs.hydra_db, gs.hydra_running = saved
+
+    @unittest.skipUnless(shutil.which("node") and gs.hydra_level(), "needs Node.js and Hydra's LevelDB module")
+    def test_hydra_library_read_and_write_for_real(self):
+        """With Hydra's own LevelDB module, on a database made here (never Hydra's real one)."""
+        db = gs.HYDRA_DIR / "hydra-db"
+        make = ("const b=require(process.argv[1]);(async()=>{const c=b.db_init();"
+                "await b.db_open(c,process.argv[2],{createIfMissing:true,errorIfExists:false});"
+                "await b.db_put(c,'!games!steam:42',JSON.stringify({objectId:'42',title:'Test Game',"
+                "playTimeInMilliseconds:387353.6,lastTimePlayed:'2026-11-22T17:58:57.337Z',isDeleted:false,favorite:true}),{});"
+                "await b.db_close(c)})()")
+        subprocess.run(["node", "-e", make, str(gs.hydra_level()), str(db)], check=True, timeout=30)
+        saved = gs.hydra_running
+        gs.hydra_running = lambda: False
+        try:
+            got = gs.hydra_db("get", {"42": None, "99": None})
+            self.assertEqual(got["99"], None)
+            self.assertEqual((int(got["42"]["ms"]), got["42"]["title"]), (387353, "Test Game"))
+            gs.hydra_db("set", {"42": 1084 * 60000})
+            self.assertEqual(gs.hydra_db("get", {"42": None})["42"]["ms"], 1084 * 60000)
+            self.assertEqual(gs.hydra_playtime("42")["minutes"], 1084)
+            self.assertEqual(gs.hydra_titles(), {"42": "Test Game"})
+            self.assertEqual(json.loads((gs.STATE_DIR / "hydra-library.json").read_text())["42"]["title"], "Test Game")
+        finally:
+            gs.hydra_running = saved

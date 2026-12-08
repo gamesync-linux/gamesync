@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -58,6 +58,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_FILE = STATE_DIR / "gamesync.log"
 SERVICE_FILE = STATE_DIR / "service.json"
 CR_DIR = Path(os.environ.get("GAMESYNC_CR_DIR", Path.home() / ".config/CloudRedirect"))
+HYDRA_DIR = Path(os.environ.get("GAMESYNC_HYDRA_DIR", Path.home() / ".config/hydralauncher"))
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "gamesync"
 BUNDLED_RCLONE = DATA_DIR / "bin" / "rclone"   # get.sh puts rclone here when the system has none
 
@@ -596,10 +597,454 @@ def game_name(root: Path, app: str) -> str:
     return f"App {app}"
 
 
+# --------------------------------------------------------------------------- Hydra Launcher
+#
+# Hydra runs Windows games through umu (Proton outside Steam), one Wine prefix per game,
+# named after the game's Steam AppID: ~/.config/hydralauncher/wine-prefixes/<appid>. Games
+# from it usually carry a Steam emulator (Goldberg/GSE), which keeps what Steam would keep:
+#   <prefix>/drive_c/users/steamuser/AppData/Roaming/GSE Saves/<appid>/remote/   Steam Cloud files
+#   <prefix>/drive_c/users/steamuser/AppData/Roaming/GSE Saves/<appid>/achievements.json
+# so the same cloud copy fits both: saves/ <-> remote/, and achievements by their API name.
+
+LAUNCHERS = {"steam": "Steam", "hydra": "Hydra"}
+EMU_SAVE_DIRS = ("GSE Saves", "Goldberg SteamEmu Saves")   # newer Goldberg (gbe_fork), older
+
+
+def _prefix_ok(p: Path | None) -> bool:
+    return bool(p) and (p / "drive_c").is_dir()
+
+
+def hydra_prefix(app: str, state: dict | None = None) -> Path | None:
+    """The Wine prefix Hydra uses for this game: the one seen while it ran (a game can be set
+    to use another one), else Hydra's default folder for it. None: Hydra never ran it here."""
+    seen = (state or {}).get("prefix")
+    if seen and _prefix_ok(Path(seen)):
+        return Path(seen)
+    default = HYDRA_DIR / "wine-prefixes" / str(app)
+    return default if _prefix_ok(default) else None
+
+
+def hydra_installed() -> bool:
+    return HYDRA_DIR.is_dir()
+
+
+def hydra_apps() -> dict[str, Path]:
+    """AppID -> Wine prefix of every game Hydra has set up on this PC."""
+    out: dict[str, Path] = {}
+    try:
+        for d in (HYDRA_DIR / "wine-prefixes").iterdir():
+            if d.name.isdigit() and _prefix_ok(d):
+                out[d.name] = d
+    except OSError:
+        pass
+    try:   # prefixes seen while a game ran (Hydra can be told to use another folder)
+        for f in (STATE_DIR / "apps").glob("*.hydra.json"):
+            app = f.name.split(".", 1)[0]
+            p = hydra_prefix(app, json.loads(f.read_text()))
+            if p:
+                out[app] = p
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+_HYDRA_TITLES: dict = {"sig": None, "titles": {}}
+HYDRA_ID_RE = re.compile(rb'"objectId":"(\d+)"')
+HYDRA_TITLE_RE = re.compile(rb'"title":"((?:[^"\\]|\\.){1,200})"')
+HYDRA_NEAR = 2000   # bytes around an entry's objectId where its title can be
+
+
+def hydra_titles() -> dict[str, str]:
+    """AppID -> name of the games in Hydra's library."""
+    lib = {a: g["title"] for a, g in hydra_library().items() if g.get("title")}
+    return {**_hydra_titles_raw(), **lib}
+
+
+def _hydra_titles_raw() -> dict[str, str]:
+    """Names read straight from the bytes of Hydra's database, for when its LevelDB module can't
+    be used (no Node.js): each game entry is JSON with "objectId" and "title" close together.
+    Only sees entries that aren't compressed yet (its log), so names can be missing."""
+    files = sorted((HYDRA_DIR / "hydra-db").glob("*.l[od][gb]"))
+    try:
+        sig = tuple((f.name, f.stat().st_mtime_ns) for f in files)
+    except OSError:
+        return _HYDRA_TITLES["titles"]
+    if sig == _HYDRA_TITLES["sig"]:
+        return _HYDRA_TITLES["titles"]
+    titles: dict[str, str] = {}
+    for f in files:
+        try:
+            data = f.read_bytes()
+        except OSError:
+            continue
+        ids = list(HYDRA_ID_RE.finditer(data))
+        for i, m in enumerate(ids):
+            lo = max(ids[i - 1].end() if i else 0, m.start() - HYDRA_NEAR)
+            hi = min(ids[i + 1].start() if i + 1 < len(ids) else len(data), m.end() + HYDRA_NEAR)
+            best = None
+            for t in HYDRA_TITLE_RE.finditer(data, lo, hi):   # the title closest to this objectId
+                d = abs(t.start() - m.start())
+                if best is None or d < best[0]:
+                    best = (d, t.group(1))
+            if best:
+                try:
+                    titles[m.group(1).decode()] = json.loads(b'"' + best[1] + b'"')
+                except ValueError:
+                    pass
+    _HYDRA_TITLES.update(sig=sig, titles=titles)
+    return titles
+
+
+def emu_dir(prefix: Path | None, app: str) -> Path:
+    """The Steam emulator's folder for this game in a prefix (the one that exists, else the
+    newer emulator's). Without a prefix: a path that never exists."""
+    if prefix is None:
+        return STATE_DIR / "no-prefix" / app
+    users = prefix / "drive_c/users"
+    names = ["steamuser"]
+    try:
+        names += sorted(d.name for d in users.iterdir() if d.is_dir() and d.name not in ("steamuser", "Public"))
+    except OSError:
+        pass
+    for user in names:
+        for sub in EMU_SAVE_DIRS:
+            d = users / user / "AppData/Roaming" / sub / app
+            if d.is_dir():
+                return d
+    return users / "steamuser/AppData/Roaming" / EMU_SAVE_DIRS[0] / app
+
+
+def hydra_on(cfg: dict) -> set[str]:
+    """Games whose Hydra copy is synced on this PC (per PC: the config's "hydra" list)."""
+    return {str(a) for a in cfg.get("hydra") or []}
+
+
+def set_hydra(app: str, on: bool, cfg: dict) -> bool:
+    """Turn syncing the Hydra copy on or off. True if it changed."""
+    now_on = hydra_on(cfg)
+    new = (now_on | {app}) if on else (now_on - {app})
+    if new == now_on:
+        return False
+    save_config({"hydra": sorted(new)})
+    cfg["hydra"] = sorted(new)
+    return True
+
+
+# Hydra's own playtime is in its library database (LevelDB in hydra-db/): each game is
+# "!games!steam:<appid>" -> JSON with "playTimeInMilliseconds". gamesync reads and writes it
+# with the LevelDB module Hydra ships (Node-API, so any Node.js can load it), only while Hydra
+# is closed (it keeps the database locked), and backs the database up before each write.
+# Checked 2026-12: Hydra keeps a number written this way, its account sync doesn't undo it.
+HYDRA_LEVEL_GLOBS = ("*/resources/app.asar.unpacked/node_modules/classic-level/build/Release/classic_level.node",
+                     "*/resources/app.asar.unpacked/node_modules/classic-level/prebuilds/linux-x64/*.node")
+HYDRA_APP_ROOTS = ("/opt", "/usr/lib", "/usr/share", "~/.local/share", "~/Applications")
+HYDRA_DB_JS = r"""
+const [binding, dir, op, arg] = process.argv.slice(2);
+const b = require(binding);
+(async () => {
+  const ctx = b.db_init();
+  await b.db_open(ctx, dir, { createIfMissing: false, errorIfExists: false });
+  const out = {};
+  try {
+    if (op === "list") {
+      const it = b.iterator_init(ctx, new Uint8Array(1), { gte: "!games!steam:", lt: "!games!steam;", keys: true,
+        values: true, keyEncoding: "utf8", valueEncoding: "utf8", limit: -1, reverse: false, fillCache: false,
+        highWaterMarkBytes: 65536 });
+      try {
+        for (;;) {
+          const batch = await b.iterator_nextv(it, 500);
+          if (!batch.length) break;
+          for (const [key, raw] of batch) {
+            try {
+              const g = JSON.parse(raw);
+              out[key.slice(13)] = { ms: Number(g.playTimeInMilliseconds) || 0, title: g.title || null,
+                                     last: g.lastTimePlayed || null, deleted: !!g.isDeleted };
+            } catch (e) { /* not a game entry */ }
+          }
+        }
+      } finally { await b.iterator_close(it); }
+    }
+    for (const [id, ms] of Object.entries(op === "list" ? {} : JSON.parse(arg))) {
+      const key = "!games!steam:" + id;
+      let raw;
+      try { raw = await b.db_get(ctx, key, 1, true); } catch (e) { raw = undefined; }
+      if (raw == null) { out[id] = null; continue; }
+      const g = JSON.parse(raw);
+      if (op === "set" && typeof ms === "number" && ms >= 0 && !g.isDeleted) {
+        g.playTimeInMilliseconds = ms;
+        await b.db_put(ctx, key, JSON.stringify(g), { sync: true });
+      }
+      out[id] = { ms: Number(g.playTimeInMilliseconds) || 0, title: g.title || null,
+                  last: g.lastTimePlayed || null, deleted: !!g.isDeleted };
+    }
+  } finally { await b.db_close(ctx); }
+  process.stdout.write(JSON.stringify(out));
+})().catch(e => { process.stderr.write(String((e && e.message) || e)); process.exit(1); });
+"""
+
+
+def hydra_level() -> Path | None:
+    """Hydra's LevelDB module (classic-level), or None if Hydra isn't installed like that."""
+    env = os.environ.get("GAMESYNC_HYDRA_LEVEL")
+    if env:
+        return Path(env) if Path(env).is_file() else None
+    for root in HYDRA_APP_ROOTS:
+        base = Path(root).expanduser()
+        for pat in HYDRA_LEVEL_GLOBS:
+            for f in sorted(base.glob(pat)):
+                if "hydra" in str(f.relative_to(base)).lower():
+                    return f
+    return None
+
+
+def hydra_running() -> bool:
+    for p in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if p.read_text().strip() == "hydralauncher":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def hydra_db(op: str, req: dict) -> dict:
+    """Read ("get") or write ("set": appid -> milliseconds) games' playtime in Hydra's library.
+    Returns appid -> {"ms", "title", "last", "deleted"}, or None for a game not in it."""
+    node, level = shutil.which("node"), hydra_level()
+    if not (HYDRA_DIR / "hydra-db").is_dir() or not level:
+        raise GameSyncError("Hydra's library wasn't found on this PC")
+    if not node:
+        raise GameSyncError("Hydra's playtime needs Node.js: install the \"nodejs\" package")
+    if hydra_running():
+        raise GameSyncError("Close Hydra first: it keeps its library locked while it's open")
+    script = STATE_DIR / "hydra-db.js"
+    try:
+        if not script.exists() or script.read_text() != HYDRA_DB_JS:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            write_atomic(script, HYDRA_DB_JS.encode())
+        r = subprocess.run([node, str(script), str(level), str(HYDRA_DIR / "hydra-db"), op, json.dumps(req)],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GameSyncError(f"Couldn't read Hydra's library: {exc}") from exc
+    if r.returncode != 0:
+        msg = (r.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+        if "lock" in msg[0].lower():
+            raise GameSyncError("Close Hydra first: it keeps its library locked while it's open")
+        raise GameSyncError(f"Couldn't read Hydra's library: {msg[0][:200]}")
+    try:
+        return json.loads(r.stdout)
+    except ValueError as exc:
+        raise GameSyncError("Couldn't read Hydra's library") from exc
+
+
+_HYDRA_LIB: dict = {"sig": None, "games": None}
+
+
+def hydra_db_sig() -> tuple:
+    try:
+        return tuple((f.name, f.stat().st_mtime_ns) for f in sorted((HYDRA_DIR / "hydra-db").glob("*.l[od][gb]")))
+    except OSError:
+        return ()
+
+
+def hydra_library() -> dict[str, dict]:
+    """AppID -> {"ms", "title", "last"} for the Steam games in Hydra's library (deleted ones left
+    out). Read with Hydra's LevelDB module when its database changed and Hydra is closed; while
+    Hydra is open (or without Node.js) the last list read is used, kept across restarts."""
+    sig = hydra_db_sig()
+    if _HYDRA_LIB["games"] is not None and sig == _HYDRA_LIB["sig"]:
+        return _HYDRA_LIB["games"]
+    saved = STATE_DIR / "hydra-library.json"
+    if sig and not hydra_running():
+        try:
+            games = {a: g for a, g in hydra_db("list", {}).items() if a.isdigit() and g and not g.get("deleted")}
+            _HYDRA_LIB.update(sig=sig, games=games)
+            with contextlib.suppress(OSError):
+                write_atomic(saved, json.dumps(games).encode())
+            return games
+        except GameSyncError:
+            _HYDRA_LIB["sig"] = sig   # don't try again until the database changes
+    if _HYDRA_LIB["games"] is None:
+        try:
+            _HYDRA_LIB["games"] = json.loads(saved.read_text()) if sig else {}
+        except (OSError, ValueError):
+            _HYDRA_LIB["games"] = {}
+    return _HYDRA_LIB["games"]
+
+
+def hydra_playtime(app: str) -> dict | None:
+    """Hydra's playtime for a game, for the dashboard: {"minutes", "last", "open"}; while Hydra is
+    open the number is the last one read. None: not in Hydra's library."""
+    g = hydra_library().get(app)
+    if not g:
+        return None
+    return {"minutes": int(g.get("ms") or 0) // 60000, "last": iso_time(g.get("last")), "open": hydra_running()}
+
+
+def iso_time(text) -> int:
+    try:
+        return int(_dt.datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def best_playtime(game: "Game") -> int:
+    """The highest playtime gamesync knows for a game here: the cloud's or Steam's."""
+    cld = int(cloud_playtime(game).get("minutes", 0))
+    try:
+        loc = read_playtime(game.localconfig, game.app)["minutes"]
+    except (OSError, ValueError, UnicodeDecodeError):
+        loc = 0
+    return max(cld, loc)
+
+
+def hydra_time_send(game: "Game") -> None:
+    """Steam's / the cloud's playtime -> Hydra's library (only ever raised)."""
+    cur = hydra_db("get", {game.app: None}).get(game.app)
+    if not cur or cur.get("deleted"):
+        raise GameSyncError("This game isn't in Hydra's library")
+    old, total = int(cur["ms"]) // 60000, best_playtime(game)
+    if total <= old:
+        log(f"{game.name}: Hydra's playtime is already up to date ({hours_text(old)})")
+        return
+    backup_local(HYDRA_DIR / "hydra-db", "hydra-db")
+    hydra_db("set", {game.app: total * 60000})
+    _HYDRA_LIB["sig"] = None
+    log(f"{game.name}: Hydra's playtime {hours_text(old)} -> {hours_text(total)}")
+    record(game, "playtime", f"Hydra's playtime set: {hours_text(old)} -> {hours_text(total)}", cloud=False)
+
+
+def hydra_time_bring(game: "Game") -> None:
+    """Hydra's playtime -> the cloud (only ever raised). Steam gets it with "Fix in Steam"."""
+    cur = hydra_db("get", {game.app: None}).get(game.app)
+    if not cur or cur.get("deleted"):
+        raise GameSyncError("This game isn't in Hydra's library")
+    mins = int(cur["ms"]) // 60000
+    cld = cloud_playtime(game)
+    old = int(cld.get("minutes", 0))
+    if mins <= old:
+        log(f"{game.name}: the cloud already has Hydra's playtime ({hours_text(old)})")
+        return
+    new = {**cld, "minutes": mins, "last_played": max(int(cld.get("last_played", 0)), iso_time(cur.get("last"))),
+           "host": socket.gethostname(), "time": now()}
+    game.remote.write_json(new, *game.r("playtime.json"))
+    log(f"{game.name}: playtime from Hydra {hours_text(old)} -> {hours_text(mins)}")
+    record(game, "playtime", f"Playtime from Hydra: {hours_text(old)} -> {hours_text(mins)}")
+
+
+def emu_read(path: Path | None) -> dict[str, int]:
+    """Unlocked achievements in a Goldberg achievements.json: {api name: unlock time}."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for name, v in (d.items() if isinstance(d, dict) else []):
+        if isinstance(v, dict) and v.get("earned"):
+            t = v.get("earned_time")
+            out[str(name)] = int(t) if isinstance(t, (int, float)) and t > 0 else 1
+    return out
+
+
+def emu_write(path: Path, unlocks: dict[str, int]) -> bool:
+    """Add unlocks to a Goldberg achievements.json (nothing is ever taken away). True if changed."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            d = {}
+    except (OSError, ValueError):
+        d = {}
+    changed = False
+    for name, t in unlocks.items():
+        cur = d.get(name) if isinstance(d.get(name), dict) else {}
+        if not cur.get("earned"):
+            d[name] = {**cur, "earned": True, "earned_time": int(t)}
+            changed = True
+    if changed and not DRY_RUN:
+        if path.exists():
+            backup_local(path, f"{path.parent.name}-emu-achievements")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps(d, indent=2).encode())
+    return changed
+
+
+def merge_unlocks(*parts: dict) -> dict[str, int]:
+    """Union of {api name: time}; the earliest time wins."""
+    out: dict[str, int] = {}
+    for p in parts:
+        for k, t in (p or {}).items():
+            if k and (k not in out or (t and t < out[k])):
+                out[k] = int(t)
+    return out
+
+
+def stats_from_names(schema: list[dict], unlocks: dict[str, int]) -> dict:
+    """{api name: time} -> Steam's stats form ({stat: {data: bits, times}}), using the game's
+    achievement list. Names it doesn't know are left out."""
+    by_api = {a["api"]: a for a in schema if a.get("api")}
+    out: dict[int, dict] = {}
+    for name, t in unlocks.items():
+        a = by_api.get(name)
+        if not a:
+            continue
+        e = out.setdefault(a["stat"], {"type": KV_INT, "data": 0, "times": {}})
+        e["times"][a["bit"]] = int(t)
+    for e in out.values():
+        bits = 0
+        for b in e["times"]:
+            bits |= 1 << b
+        e["data"] = struct.unpack("<i", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+    return out
+
+
+def names_from_stats(schema: list[dict], stats: dict) -> dict[str, int]:
+    """Steam's stats form -> {api name: time}."""
+    out = {}
+    for a in schema:
+        e = stats.get(a["stat"])
+        if e and a.get("api") and (_u32(e) >> a["bit"]) & 1:
+            out[a["api"]] = int((e.get("times") or {}).get(a["bit"]) or 1)
+    return out
+
+
+def cap(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def other_launcher_here(game: "Game | None", meta: dict) -> bool:
+    """The cloud saves came from the other launcher on this same PC (Steam vs Hydra)."""
+    return game is not None and (meta.get("host") or "") == socket.gethostname() \
+        and (meta.get("via") or "steam") != game.launcher
+
+
+def side_text(meta: dict, game: "Game | None" = None) -> str:
+    """Where the cloud saves came from, for people: "Hydra" / "Steam" when it was the other
+    launcher on this PC, else the PC's name (with "(Hydra)" when it was Hydra there)."""
+    via = LAUNCHERS.get(meta.get("via") or "steam", "Steam")
+    if other_launcher_here(game, meta):
+        return via
+    host = meta.get("host") or "another PC"
+    return f"{host} ({via})" if via != "Steam" else host
+
+
+def here_text(game: "Game", meta: dict) -> str:
+    """This side of a sync, for people: "this PC", or "Steam"/"Hydra" when the other side is
+    the other launcher on this same PC."""
+    if other_launcher_here(game, meta):
+        return game.place
+    return "this PC" if game.launcher == "steam" else f"this PC ({game.place})"
+
+
 class Game:
-    def __init__(self, app: str, cfg: dict):
+    """One game in one place on this PC: "steam" (Steam's own copy) or "hydra" (the copy
+    Hydra Launcher runs through umu/Proton). Both places share the same cloud folder, so it is
+    one game in gamesync; each place remembers on its own which cloud revision it last had, so
+    progress made in one place reaches the other the same way it reaches another PC."""
+
+    def __init__(self, app: str, cfg: dict, launcher: str = "steam"):
         self.app = str(app)
         self.cfg = cfg
+        self.launcher = launcher if launcher in LAUNCHERS else "steam"
         self.root = find_steam_root()
         self.account = find_account_id(self.root, cfg)
         self.userdata = self.root / "userdata" / self.account
@@ -608,7 +1053,25 @@ class Game:
         self.localconfig = self.userdata / "config/localconfig.vdf"
         self.remote = Remote(cfg["remote"])
         self.name = game_name(self.root, self.app)
-        self.state_file = STATE_DIR / "apps" / f"{self.app}.json"
+        self.key = self.app if self.launcher == "steam" else f"{self.app}.{self.launcher}"
+        self.state_file = STATE_DIR / "apps" / f"{self.key}.json"
+        self.prefix: Path | None = None
+        self.emu_achievements: Path | None = None
+        if self.launcher == "hydra":
+            # Steam's files above stay as they are (achievement names, CloudRedirect): only the
+            # saves live elsewhere, in the Steam emulator's folder inside Hydra's Wine prefix
+            self.prefix = hydra_prefix(self.app, self.state())
+            emu = emu_dir(self.prefix, self.app)
+            self.saves = emu / "remote"          # what Steam keeps in userdata/<acct>/<app>/remote
+            self.emu_achievements = emu / "achievements.json"
+            self.stats_bin = None
+            if self.name.startswith("App "):
+                self.name = self.state().get("name") or hydra_titles().get(self.app) or self.name
+
+    @property
+    def place(self) -> str:
+        """"Steam" or "Hydra", for messages."""
+        return LAUNCHERS[self.launcher]
 
     # local bookkeeping: which cloud revision this PC last saw
     def state(self) -> dict:
@@ -1090,8 +1553,8 @@ def lock_is_free(game: Game, lock: dict | None) -> bool:
 
 
 def write_lock(game: Game) -> None:
-    game.remote.write_json({"host": socket.gethostname(), "pid": os.getpid(), "time": now()},
-                           *game.r("lock.json"))
+    game.remote.write_json({"host": socket.gethostname(), "pid": os.getpid(), "time": now(),
+                            "via": game.launcher}, *game.r("lock.json"))
 
 
 # --------------------------------------------------------------------------- sync steps
@@ -1260,6 +1723,11 @@ def both_changed(game: "Game", meta: dict, extra: list[dict]) -> bool:
     sync too: downloading would throw away this PC's progress, uploading the other one's."""
     st = game.state()
     rev, seen, agreed = int(meta.get("rev", 0)), st.get("rev"), st.get("agreed")
+    if game.launcher != "steam" and seen is None and rev:
+        # Hydra's copy was never synced: if it already has saves and they aren't the cloud's,
+        # it's progress made there before (or without) gamesync. Only the player can tell
+        # which one to keep.
+        return bool(local_save_files(game, extra)) and saves_fingerprint(game, extra) != meta.get("digest")
     if not rev or seen is None or rev <= int(seen) or not agreed:
         return False   # nothing newer in the cloud, or no way to tell (old gamesync)
     if saves_fingerprint(game, extra) == meta.get("digest"):
@@ -1285,6 +1753,9 @@ def keep_copy(game: "Game", side: str, meta: dict, extra: list[dict]) -> str:
     """Store one side of a conflict in the cloud backups as a kept copy, which the normal
     backup clean-up never removes (only the oldest beyond KEEP_KEPT go)."""
     host = (meta.get("host") or "cloud") if side == "cloud" else socket.gethostname()
+    via = (meta.get("via") or "steam") if side == "cloud" else game.launcher
+    if via != "steam":
+        host = f"{host}-{via}"
     host = re.sub(r"[^\w.-]", "-", str(host))
     rev = f"-rev{int(meta.get('rev', 0))}" if side == "cloud" else ""
     name = f"{stamp()}{rev}-kept-{host}"
@@ -1311,17 +1782,19 @@ def resolve_conflict(game: "Game", choice: str, meta: dict | None = None,
     meta = cloud_meta(game) if meta is None else meta
     extra = cloud_extra(game) if extra is None else extra
     if choice == "cloud":
+        here = here_text(game, meta)
         if local_save_files(game, extra):
             keep_copy(game, "local", meta, extra)
-            log(f"{game.name}: this PC's saves are kept as a backup in the cloud")
+            log(f"{game.name}: {here}'s saves are kept as a backup in the cloud")
         pull_saves(game, force=True, meta=meta, extra=extra)
-        record(game, "resolved", "Kept the cloud saves; this PC's are kept as a backup")
+        record(game, "resolved", f"Kept the saves from {side_text(meta, game)}; {here}'s are kept as a backup")
     elif choice == "local":
+        here = here_text(game, meta)
         if int(meta.get("rev", 0)):
             keep_copy(game, "cloud", meta, extra)
-            log(f"{game.name}: the cloud saves from {meta.get('host', 'another PC')} are kept as a backup")
+            log(f"{game.name}: the cloud saves from {side_text(meta, game)} are kept as a backup")
         push_saves(game, force=True, meta=meta, backed_up=True, extra=extra)
-        record(game, "resolved", "Kept this PC's saves; the cloud's are kept as a backup")
+        record(game, "resolved", f"Kept {here}'s saves; the ones from {side_text(meta, game)} are kept as a backup")
     else:
         raise GameSyncError("Choose cloud or local")
 
@@ -1424,13 +1897,13 @@ def launch_waiting(app: str) -> dict | None:
 def wait_for_choice(game: "Game", meta: dict) -> str | None:
     """Hold the game's launch until the player picks which saves to keep (Steam panel,
     dashboard or `gamesync resolve`). None after CHOICE_WAIT seconds."""
-    ask, ans = _conflict_files(game.app)
+    ask, ans = _conflict_files(game.key)
     ans.unlink(missing_ok=True)
     write_atomic(ask, json.dumps({"pid": os.getpid(), "until": now() + CHOICE_WAIT,
                                   "host": meta.get("host"), "rev": meta.get("rev")}).encode())
     try:
         notify(f"{game.name}: which saves do you want?",
-               f"This PC and {meta.get('host', 'another PC')} both changed the saves since the last "
+               f"{cap(here_text(game, meta))} and {side_text(meta, game)} both changed the saves since the last "
                "sync. Choose in Steam (gamesync button) or the dashboard. Without a choice in 2 "
                "minutes, the game starts with this PC's saves and nothing is uploaded.", urgent=True)
         steam_focus(game.app)
@@ -1454,8 +1927,8 @@ def choose_saves(game: "Game", choice: str) -> None:
     launch, or apply it right away."""
     if choice not in ("cloud", "local"):
         raise GameSyncError("Choose cloud or local")
-    if launch_waiting(game.app):
-        _, ans = _conflict_files(game.app)
+    if launch_waiting(game.key):
+        _, ans = _conflict_files(game.key)
         write_atomic(ans, choice.encode())
         log(f"{game.name}: starting the game with "
             + ("the cloud saves" if choice == "cloud" else "this PC's saves"))
@@ -1476,16 +1949,22 @@ def pull_saves(game: Game, force: bool = False, meta: dict | None = None,
     if rev == 0:
         log(f"{game.name}: no saves in the cloud yet")
         return False
+    if game.launcher != "steam" and game.prefix is None:
+        raise GameSyncError(f"{game.place} hasn't set this game up on this PC yet (start it once in {game.place})")
     if rev <= seen and not force and (game.saves.exists() or not meta.get("steam_saves", True)):
         log(f"{game.name}: saves already up to date (rev {rev})")
         return False
     if not force and local_save_files(game, extra) and both_changed(game, meta, extra):
-        record(game, "conflict", f"Saves changed on this PC and on {meta.get('host', 'another PC')}: "
-               "waiting for your choice", "err", cloud=False, rev=rev)
+        here, there = here_text(game, meta), side_text(meta, game)
+        if game.state().get("conflict_rev") != rev:   # once per revision (the service retries)
+            record(game, "conflict", f"Saves changed in {here} and in {there}: waiting for your choice",
+                   "err", cloud=False, rev=rev, via=game.launcher)
+            game.save_state(conflict_rev=rev)
         raise SavesConflict(
-            f"{game.name}: the saves changed on this PC and on {meta.get('host', 'another PC')} "
+            f"{game.name}: the saves changed in {here} and in {there} "
             f"(rev {rev}) since the last sync. Nothing was overwritten. Choose which to keep in "
-            f"the dashboard, or run: gamesync resolve {game.app} cloud|local")
+            f"the dashboard, or run: gamesync resolve {game.app} cloud|local"
+            + (f" --{game.launcher}" if game.launcher != "steam" else ""))
     if meta.get("steam_saves", True):   # False: this game only has other save folders
         backup_local(game.saves, f"{game.app}-saves")
         game.remote.sync_down(game.saves, *game.r("saves"))
@@ -1517,18 +1996,22 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
         log(f"{game.name}: saves unchanged, nothing to upload")
         return False
     if rev > seen and not force:
+        here, there = here_text(game, meta), side_text(meta, game)
         if both_changed(game, meta, extra):
-            record(game, "conflict", f"Saves changed on this PC and on {meta.get('host', 'another PC')}: "
-                   "nothing uploaded until you choose", "err", cloud=False, rev=rev)
-            notify(f"{game.name}: saves changed on two PCs",
-                   f"This PC and {meta.get('host', 'another PC')} both changed the saves since the "
+            game.save_state(conflict_rev=rev)
+            record(game, "conflict", f"Saves changed in {here} and in {there}: "
+                   "nothing uploaded until you choose", "err", cloud=False, rev=rev, via=game.launcher)
+            two = "in Steam and Hydra" if other_launcher_here(game, meta) else "on two PCs"
+            notify(f"{game.name}: saves changed {two}",
+                   f"{cap(here)} and {there} both changed the saves since the "
                    "last sync. Nothing was overwritten. Choose which to keep in the gamesync "
-                   "dashboard or in Steam (gamesync button).", urgent=True)
+                   "dashboard" + (" or in Steam (gamesync button)." if game.launcher == "steam" else "."),
+                   urgent=True)
         else:
-            record(game, "refused", f"Not uploaded: {meta.get('host', 'another PC')} uploaded newer "
-                   f"saves (rev {rev})", "warn", cloud=False, rev=rev)
+            record(game, "refused", f"Not uploaded: {there} uploaded newer "
+                   f"saves (rev {rev})", "warn", cloud=False, rev=rev, via=game.launcher)
             notify(f"{game.name}: cloud has newer saves",
-                   f"{meta.get('host', 'Another PC')} uploaded rev {rev} after this PC's last sync. "
+                   f"{there} uploaded rev {rev} after {here}'s last sync. "
                    f"Not uploading. Run 'gamesync pull {game.app}' or 'gamesync push --force {game.app}'.",
                    urgent=True)
         return False
@@ -1549,7 +2032,7 @@ def push_saves(game: Game, force: bool = False, meta: dict | None = None,
     if extra:
         push_extra(game, extra)
     new = {"rev": rev + 1, "host": socket.gethostname(), "time": now(), "name": game.name,
-           "digest": digest, "files": len(files), "bytes": size}
+           "digest": digest, "files": len(files), "bytes": size, "via": game.launcher}
     if not steam_saves:
         new["steam_saves"] = False
     game.remote.write_json(new, *game.r("meta.json"))
@@ -1599,6 +2082,10 @@ def cloud_stats(game: Game) -> dict:
 
 
 def local_stats(game: Game) -> dict:
+    """This place's achievements in Steam's form. Hydra: the emulator's list, by name."""
+    if game.launcher != "steam":
+        unlocks = emu_read(game.emu_achievements)
+        return stats_from_names(achievement_schema(game), unlocks) if unlocks else {}
     if not game.stats_bin.exists():
         return {}
     try:
@@ -1608,23 +2095,53 @@ def local_stats(game: Game) -> dict:
         return {}
 
 
+# Achievements by API name ("ACH_WIN_ONE": unlock time), next to stats.bin: a game played only
+# in Hydra may have no achievement list from Steam on this PC yet, so its unlocks can't be
+# turned into Steam's form. They wait here, by name, until a PC that has the list needs them.
+UNLOCKS_FILE = "unlocks.json"
+
+
+def cloud_unlocks(game: Game) -> dict[str, int]:
+    d = game.remote.read_json(*game.r(UNLOCKS_FILE)) or {}
+    u = d.get("unlocks") if isinstance(d, dict) else None
+    return {str(k): int(v) for k, v in (u or {}).items() if isinstance(v, (int, float))}
+
+
+def local_unlocks(game: Game, schema: list[dict] | None = None) -> dict[str, int]:
+    if game.launcher != "steam":
+        return emu_read(game.emu_achievements)
+    schema = achievement_schema(game) if schema is None else schema
+    return names_from_stats(schema, local_stats(game)) if schema else {}
+
+
 def push_stats(game: Game, cld: dict | None = None) -> None:
     """Upload local ∪ cloud achievements. Safe while Steam runs (only reads local).
     `cld`: cloud achievements read earlier, to save a download."""
     loc = local_stats(game)
     if cld is None:
         cld = cloud_stats(game)
-    if not loc and not cld:
-        return
-    merged = merge_stats(cld, loc)
-    if merged != cld:
-        game.remote.write_bytes(stats_to_bin(merged), *game.r("stats.bin"))
-        log(f"{game.name}: uploaded achievements ({count_unlocked(merged)} unlocked)")
+    if loc or cld:
+        merged = merge_stats(cld, loc)
+        if merged != cld:
+            game.remote.write_bytes(stats_to_bin(merged), *game.r("stats.bin"))
+            log(f"{game.name}: uploaded achievements ({count_unlocked(merged)} unlocked)")
+    names = local_unlocks(game)
+    if names or game.launcher != "steam":
+        have = cloud_unlocks(game)
+        new = merge_unlocks(have, names)
+        if new != have:
+            game.remote.write_json({"unlocks": new, "time": now()}, *game.r(UNLOCKS_FILE))
 
 
 def restore_stats(game: Game) -> None:
     """Write local ∪ cloud achievements into Steam's file. Steam must be closed."""
+    if game.launcher != "steam":
+        restore_emu_achievements(game)
+        return
     loc, cld = local_stats(game), cloud_stats(game)
+    named = cloud_unlocks(game)
+    if named:   # unlocked in Hydra on a PC without Steam's list of them
+        cld = merge_stats(cld, stats_from_names(achievement_schema(game), named))
     if not cld and not loc:
         return
     merged = merge_stats(loc, cld)
@@ -1633,6 +2150,22 @@ def restore_stats(game: Game) -> None:
         write_atomic(game.stats_bin, stats_to_bin(merged))
         log(f"{game.name}: restored achievements ({count_unlocked(merged)} unlocked)")
     cloudredirect_update(game, merged)
+
+
+def restore_emu_achievements(game: Game, cld: dict | None = None) -> int:
+    """Put the cloud's achievements into the Steam emulator's list in Hydra's copy (it reads
+    it when the game starts). Only adds. The game must be closed. Returns how many were added."""
+    if game.launcher == "steam" or game.prefix is None or game.emu_achievements is None:
+        return 0
+    cld = cloud_stats(game) if cld is None else cld
+    schema = achievement_schema(game)
+    want = merge_unlocks(cloud_unlocks(game), names_from_stats(schema, cld) if schema else {})
+    have = emu_read(game.emu_achievements)
+    new = {k: t for k, t in want.items() if k not in have}
+    if not new or not emu_write(game.emu_achievements, new):
+        return 0
+    log(f"{game.name}: {plural_s(len(new), 'achievement')} from the cloud added to {game.place}'s copy")
+    return len(new)
 
 
 # ---- playtime per PC
@@ -1884,7 +2417,8 @@ def push_session_playtime(game: Game, base: int, start: int, end: int, cld: dict
     minutes = max(base + (end - start) // 60, int(cld.get("minutes", 0)))
     sessions = game_sessions(cld)   # before "pcs" changes: an old file's first session comes from it
     if end - start >= SESSION_MIN:
-        sessions.append({"start": start, "seconds": end - start, "pc": this_pc()["id"]})
+        sessions.append({"start": start, "seconds": end - start, "pc": this_pc()["id"],
+                         **({"via": game.launcher} if game.launcher != "steam" else {})})
     new = {**cld, "minutes": minutes, "last_played": max(start, int(cld.get("last_played", 0))),
            "host": socket.gethostname(), "time": now(),
            "pcs": add_pc_session(cld.get("pcs"), end - start, start),
@@ -2135,19 +2669,30 @@ def after_game(game: Game, meta: dict, extra: list, cld_stats: dict | None, cld_
         if after > before:
             record(game, "achievements", f"+{after - before} achievement{'s' * (after - before != 1)} "
                    f"({after} unlocked)", count=after - before)
-    follow_playtime(game.app, played)   # the service uploads Steam's own number when it's saved
+    if game.launcher == "steam":
+        follow_playtime(game.app, played)   # the service uploads Steam's own number when it's saved
     # 5. CloudRedirect's copy gets this session's unlocks (and other PCs' ones), or it
     #    writes its old copy over Steam's file when Steam next starts
     try:
         cloudredirect_update(game, merge_stats(local_stats(game), cld_stats or {}))
     except (GameSyncError, OSError, ValueError) as exc:   # must not keep the lock
         log(f"{game.name}: couldn't update CloudRedirect's copy: {exc}")
+    if game.launcher != "steam":   # and the other way: Steam's unlocks into Hydra's list
+        try:
+            restore_emu_achievements(game)
+        except (GameSyncError, OSError, ValueError) as exc:
+            log(f"{game.name}: couldn't add the cloud's achievements to {game.place}'s copy: {exc}")
     # 6. unlock last, so the other PC never sees the lock gone before the new saves
     game.remote.delete(*game.r("lock.json"))
     log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
-    n = count_unlocked(local_stats(game))
-    steam_toast(game.name, ("Saves uploaded" if uploaded else "Saves already in the cloud")
-                + f" · {n} achievement{'s' * (n != 1)} · {now() - end} s", "ok")
+    if game.launcher == "steam":
+        n = count_unlocked(local_stats(game))
+        steam_toast(game.name, ("Saves uploaded" if uploaded else "Saves already in the cloud")
+                    + f" · {n} achievement{'s' * (n != 1)} · {now() - end} s", "ok")
+    else:
+        n = len(emu_read(game.emu_achievements))
+        notify(f"{game.name} ({game.place})", ("Saves uploaded" if uploaded else "Saves already in the cloud")
+               + (f" · {plural_s(n, 'achievement')}" if n else ""))
 
 
 # --------------------------------------------------------------------------- games started without gamesync
@@ -2165,34 +2710,92 @@ OUTSIDE_GRACE = 15   # seconds without the game's processes before the session c
 
 def steam_game_procs(proc: Path = Path("/proc")) -> dict[str, list[list[str]]]:
     """AppID -> command lines of this user's processes that Steam started for that game."""
-    out: dict[str, list[list[str]]] = {}
+    return scan_game_procs(proc)[0]
+
+
+UMU_ID_RE = re.compile(rb"^umu-(\d+)$")
+
+
+def _is_hydra(args: list[str]) -> bool:
+    """Hydra Launcher itself (its Electron app), or the umu-run it ships."""
+    for a in args[:2]:
+        low = a.lower()
+        if "hydralauncher" in low or "/hydra/" in low or low.endswith("/resources/umu-run") \
+                or os.path.basename(low) in ("hydra", "hydralauncher"):
+            return True
+    return False
+
+
+def scan_game_procs(proc: Path = Path("/proc")) -> tuple[dict, dict]:
+    """This user's game processes, by who started them:
+    (Steam: {app: [command lines]}, Hydra: {app: {"cmds", "prefix", "exe"}}).
+
+    Hydra starts games with umu, which ALSO sets SteamAppId (from its GAMEID "umu-<appid>"), so
+    umu's UMU_ID/GAMEID tells them apart. A umu game counts as Hydra's when its prefix is in
+    Hydra's folder or Hydra is among its parent processes; umu games of other launchers are
+    left out of both."""
+    steam: dict[str, list[list[str]]] = {}
+    umu: dict[str, dict] = {}
+    parent: dict[str, str] = {}
+    cmd: dict[str, list[str]] = {}
     uid = os.getuid()
     try:
         entries = list(proc.iterdir())
     except OSError:
-        return out
+        return steam, {}
     for d in entries:
         if not d.name.isdigit():
             continue
         try:
             if d.stat().st_uid != uid:
                 continue
+            args = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0") if a]
+            cmd[d.name] = args
+            try:
+                parent[d.name] = (d / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[1]
+            except (OSError, IndexError):
+                pass
             env = (d / "environ").read_bytes()
-            if b"SteamAppId=" not in env and b"STEAM_COMPAT_APP_ID=" not in env:
+            if b"SteamAppId=" not in env and b"STEAM_COMPAT_APP_ID=" not in env and b"umu-" not in env:
                 continue
             comm = (d / "comm").read_text(errors="replace").strip()
-            args = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0") if a]
-        except OSError:
+        except (OSError, IndexError):
             continue   # gone already, or not ours to read
         if comm[:15] in {n[:15] for n in OUTSIDE_IGNORE}:   # the kernel keeps 15 characters
             continue
         vars_ = dict(x.split(b"=", 1) for x in env.split(b"\0") if b"=" in x)
+        m = UMU_ID_RE.match(vars_.get(b"UMU_ID", b"")) or UMU_ID_RE.match(vars_.get(b"GAMEID", b""))
+        if m:
+            u = umu.setdefault(m.group(1).decode(), {"cmds": [], "pids": [], "prefix": "", "exe": ""})
+            u["cmds"].append(args)
+            u["pids"].append(d.name)
+            pfx = vars_.get(b"WINEPREFIX", b"").decode(errors="replace")
+            if pfx and not u["prefix"]:
+                u["prefix"] = pfx
+            exe = next((a for a in reversed(args) if a.lower().endswith(".exe")
+                        and "/system32/" not in a.lower() and "\\system32\\" not in a.lower()), "")
+            if exe and (not u["exe"] or len(exe) > len(u["exe"])):
+                u["exe"] = exe   # the full path (umu-run's own argument) beats wine's short one
+            continue
         for key in (b"SteamAppId", b"STEAM_COMPAT_APP_ID"):
             app = vars_.get(key, b"").decode(errors="replace")
             if app.isdigit() and app != "0":
-                out.setdefault(app, []).append(args)
+                steam.setdefault(app, []).append(args)
                 break
-    return out
+    hydra: dict[str, dict] = {}
+    hydra_dir = str(HYDRA_DIR) + "/"
+    for app, u in umu.items():
+        ok = u["prefix"].startswith(hydra_dir)
+        for pid in u["pids"]:
+            seen = 0
+            while not ok and pid in parent and pid not in ("0", "1") and seen < 40:
+                pid, seen = parent[pid], seen + 1
+                ok = _is_hydra(cmd.get(pid, []))
+            if ok:
+                break
+        if ok:
+            hydra[app] = {"cmds": u["cmds"], "prefix": u["prefix"], "exe": u["exe"]}
+    return steam, hydra
 
 
 def launched_by_gamesync(cmdlines: list[list[str]]) -> bool:
@@ -2280,6 +2883,135 @@ class OutsideSessions:
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
 
 
+class HydraSessions:
+    """Games of gamesync played in Hydra Launcher. Hydra can't put `gamesync run` in front of a
+    game, so the service does that job: when the game shows up it locks it in the cloud, and
+    when it closes it uploads the saves, achievements and play time. Hydra's copy is kept up to
+    date while the game is closed (hydra_prepare_tick), so it starts with the latest saves."""
+
+    def __init__(self, cfg: dict, tracked, procs=None):
+        self.cfg, self.tracked = cfg, tracked
+        self.procs = procs or (lambda: scan_game_procs()[1])
+        self.sessions: dict[str, dict] = {}
+
+    def tick(self) -> list[str]:
+        """Returns the games whose session started or ended."""
+        procs = self.procs()
+        if not procs and not self.sessions:
+            return []
+        apps, changed, t = set(self.tracked()) | hydra_on(self.cfg), [], now()
+        for app, p in procs.items():
+            if app not in apps:
+                continue
+            if app in self.sessions:
+                self.sessions[app]["seen"] = t
+            else:
+                self.sessions[app] = self.begin(app, t, p)
+                changed.append(app)
+        for app, sess in list(self.sessions.items()):
+            if app in procs or t - sess["seen"] < OUTSIDE_GRACE:
+                continue
+            del self.sessions[app]
+            self.end(app, sess)
+            changed.append(app)
+        return changed
+
+    def begin(self, app: str, t: int, p: dict) -> dict:
+        pfx = Path(p.get("prefix") or "/nonexistent")
+        if not _prefix_ok(pfx) and _prefix_ok(pfx / "pfx"):
+            pfx = pfx / "pfx"
+        game = Game(app, self.cfg, "hydra")
+        st = game.state()
+        news = {"exe": p.get("exe") or st.get("exe")}
+        if _prefix_ok(pfx):
+            news["prefix"] = str(pfx)
+        if not game.name.startswith("App "):
+            news["name"] = game.name
+        game.save_state(**news)
+        game = Game(app, self.cfg, "hydra")   # with the prefix just seen
+        sess: dict = {"start": t, "seen": t, "synced": False}
+        mark_running(app, True)
+        if set_hydra(app, True, self.cfg):
+            log(f"{game.name}: played in Hydra, so gamesync now keeps Hydra's copy in step too")
+        log(f"{game.name}: started in Hydra")
+        try:
+            lock, meta, cld_stats, cld_play, extra = parallel(
+                lambda: read_lock(game), lambda: cloud_meta(game), lambda: cloud_stats(game),
+                lambda: cloud_playtime(game), lambda: cloud_extra(game))
+            if lock and lock.get("host") != socket.gethostname():
+                notify(f"{game.name}: also open on {lock.get('host')}",
+                       "This game was started in Hydra while another PC has it open. "
+                       "gamesync won't upload this session; close one of them.", urgent=True)
+                return sess
+            write_lock(game)
+            rev, seen = int(meta.get("rev", 0)), st.get("rev")
+            if rev and seen is not None and rev > int(seen):
+                notify(f"{game.name}: Hydra has older saves",
+                       f"The cloud has newer saves (from {side_text(meta, game)}) than the ones Hydra just "
+                       "opened. To play the newer ones, close the game now: gamesync updates Hydra's "
+                       "copy in a minute or two. If you keep playing, you choose which saves to keep "
+                       "afterwards.", urgent=True)
+            sess.update(synced=True, meta=meta, cld_stats=cld_stats, cld_play=cld_play, extra=extra,
+                        base=int(cld_play.get("minutes", 0)))
+        except GameSyncError as exc:
+            log(f"{game.name}: couldn't read the cloud: {exc}")
+        return sess
+
+    def end(self, app: str, sess: dict) -> None:
+        mark_running(app, False)
+        game = Game(app, self.cfg, "hydra")
+        end = sess["seen"]
+        note_session(game.key, sess["start"], end)
+        if not sess.get("synced"):
+            return
+        log(f"{game.name}: game closed in Hydra after {(end - sess['start']) // 60} min", echo=False)
+        try:
+            after_game(game, sess["meta"], sess["extra"], sess["cld_stats"], sess["cld_play"],
+                       sess["base"], sess["start"], end)
+        except GameSyncError as exc:
+            record(game, "failed", f"Upload failed ({game.place}): {exc}", "err", cloud=False)
+            notify(f"{game.name}: upload failed", f"Your saves are safe in Hydra's copy. {exc}", urgent=True)
+
+
+HYDRA_PREPARE_EVERY = 120   # seconds between looks at the cloud for Hydra's copies
+
+
+def hydra_prepare(game: Game, busy: set) -> bool:
+    """Bring Hydra's copy of a game up to date while it's closed: newer cloud saves and the
+    achievements unlocked elsewhere. Never overwrites progress made in Hydra: then the player
+    chooses (pull_saves raises SavesConflict, shown in the dashboard). True if anything changed."""
+    if game.prefix is None or game.app in busy:
+        return False
+    if read_lock(game):
+        return False   # open somewhere: the saves are about to change
+    meta, extra = parallel(lambda: cloud_meta(game), lambda: cloud_extra(game))
+    rev, seen = int(meta.get("rev", 0)), game.state().get("rev")
+    changed = False
+    if rev and (seen is None or rev > int(seen)):
+        try:
+            changed = pull_saves(game, meta=meta, extra=extra)
+        except SavesConflict:
+            pass   # noted once; the dashboard asks which to keep
+    return bool(restore_emu_achievements(game)) or changed
+
+
+def hydra_prepare_tick(cfg: dict, tracked: list[str]) -> list[str]:
+    """Service: keep every synced Hydra copy up to date. Returns the games that changed."""
+    if games_running():
+        return []   # no cloud work while a game runs (it can stutter)
+    steam, hydra = scan_game_procs()
+    busy = set(steam) | set(hydra)
+    out = []
+    for app in sorted(hydra_on(cfg) & set(tracked)):
+        game = Game(app, cfg, "hydra")
+        try:
+            if hydra_prepare(game, busy):
+                out.append(app)
+        except GameSyncError as exc:
+            log(f"{game.name}: couldn't update Hydra's copy: {exc}", echo=False)
+    return out
+
+
 def tracked_apps(cfg: dict) -> list[str]:
     """Games with a folder in the cloud, minus the ones removed from gamesync on this PC."""
     remote = Remote(cfg["remote"])
@@ -2333,9 +3065,11 @@ def cmd_steam(args, cfg) -> int:
 
 
 def cmd_push(args, cfg) -> int:
-    game = Game(args.app, cfg)
+    game = Game(args.app, cfg, "hydra" if args.hydra else "steam")
     push_saves(game, force=args.force)
     push_stats(game)
+    if args.hydra:
+        return 0
     push_playtime(game)
     if steam_running():
         log("note: Steam is running, so playtime uploaded is from Steam's last save of it")
@@ -2343,8 +3077,11 @@ def cmd_push(args, cfg) -> int:
 
 
 def cmd_pull(args, cfg) -> int:
-    game = Game(args.app, cfg)
+    game = Game(args.app, cfg, "hydra" if args.hydra else "steam")
     pull_saves(game, force=args.force)
+    if args.hydra:
+        restore_emu_achievements(game)
+        return 0
     if steam_running():
         log("Steam is running: saves were downloaded, but playtime and achievements are only "
             "restored while Steam is closed (use 'gamesync steam' to start Steam).")
@@ -2361,7 +3098,7 @@ def cmd_backup(args, cfg) -> int:
 
 
 def cmd_resolve(args, cfg) -> int:
-    game = Game(args.app, cfg)
+    game = Game(args.app, cfg, "hydra" if args.hydra else "steam")
     choose_saves(game, args.choice)
     return 0
 
@@ -2736,8 +3473,56 @@ STATE_TEXT = {
 }
 
 
+def hydra_report(app: str, cfg: dict, c: dict, prefixes: dict, detail: bool = False) -> dict | None:
+    """Hydra's copy of a game, for the dashboard. None: Hydra doesn't have this game here."""
+    on = app in hydra_on(cfg)
+    if not on:
+        if app in prefixes:
+            return {"on": False, "prefix": True}
+        return {"on": False, "prefix": False} if detail and app in hydra_titles() else None
+    game = Game(app, cfg, "hydra")
+    meta, lock, extra = c["meta"], c["lock"], c.get("extra") or []
+    st = game.state()
+    files = local_save_files(game, extra) if game.prefix else []
+    size = sum(f.stat().st_size for f in files)
+    rev, seen = int(meta.get("rev", 0)), st.get("rev")
+    in_sync = bool(files) and saves_fingerprint(game, extra) == meta.get("digest")
+    me = socket.gethostname()
+    if game.prefix is None:
+        state = "not-set-up"
+    elif lock and lock.get("host") == me and lock.get("via") == "hydra":
+        state = "playing"
+    elif files and both_changed(game, meta, extra):
+        state = "conflict"
+    elif rev and not in_sync and (seen is None or rev > int(seen)):
+        state = "cloud-newer"
+    elif rev and not in_sync and shrinks(meta, len(files), size):
+        state = "held"
+    elif files and not rev:
+        state = "not-uploaded"
+    elif files and not in_sync:
+        state = "changed"
+    else:
+        state = "synced"
+    out = {"on": True, "state": state, "state_text": HYDRA_STATE_TEXT.get(state) or STATE_TEXT.get(state, state),
+           "prefix": str(game.prefix) if game.prefix else None, "folder": str(game.saves),
+           "files": len(files), "bytes": size, "seen_rev": seen, "in_sync": in_sync,
+           "achievements": len(emu_read(game.emu_achievements)), "exe": st.get("exe"),
+           "here": here_text(game, meta), "there": side_text(meta, game) if rev else None,
+           "unsynced": [{"key": k, "label": extra_label(k)} for k in seen_unsynced(game.key, extra)]
+           if cfg.get("watch_saves") is not False else [],
+           "played_here": bool(local_sessions(game.key))}
+    if detail and game.prefix:
+        out["extra_saves"] = extra_saves_view(game, cfg, extra)
+    return out
+
+
+HYDRA_STATE_TEXT = {"not-set-up": "Hydra hasn't set it up here yet", "playing": "Playing in Hydra",
+                    "cloud-newer": "Hydra gets the newer saves in a moment"}
+
+
 def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: dict,
-                detail: bool = False) -> dict:
+                detail: bool = False, prefixes: dict | None = None) -> dict:
     game = Game(app, cfg)
     error = None
     try:
@@ -2785,16 +3570,38 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         state = "changed"
     else:
         state = "synced"
+    conflict_side = {"via": "steam", "here": here_text(game, meta), "there": side_text(meta, game)} \
+        if state == "conflict" else None
+
+    hydra = hydra_report(app, cfg, c, hydra_apps() if prefixes is None else prefixes, detail)
+    if hydra is not None and detail and app in hydra_titles():
+        hp = hydra_playtime(app)
+        if hp:
+            ours = max(lpt["minutes"], int(c["playtime"].get("minutes", 0)))
+            hydra["playtime"] = {**hp, "ours": ours}
+    if hydra and hydra.get("on"):
+        hs = hydra["state"]
+        if app not in installed and state == "not-installed":
+            # only in Hydra on this PC: the game's state is Hydra's
+            state = {"not-set-up": "not-installed", "held": "held"}.get(hs, hs)
+            if state == "conflict":
+                conflict_side = {"via": "hydra", "here": hydra["here"], "there": hydra["there"]}
+        elif hs == "conflict" and state not in ("conflict", "playing", "elsewhere", "error"):
+            state = "conflict"
+            conflict_side = {"via": "hydra", "here": hydra["here"], "there": hydra["there"]}
+        elif hs == "playing" and state not in ("elsewhere", "error"):
+            state = "playing"
 
     backups = sorted(filter(None, map(parse_backup, c["backups"])), key=lambda b: b["time"], reverse=True)
     report = {
         "app": app, "name": name, "installed": app in installed, "configured": configured,
-        "state": state, "state_text": STATE_TEXT[state] if state != "elsewhere"
-        else f"Open on {lock.get('host', 'another PC')}", "error": error,
-        "lock": lock,
+        "state": state, "state_text": (HYDRA_STATE_TEXT["playing"] if state == "playing"
+                                       and (lock or {}).get("via") == "hydra" else STATE_TEXT[state])
+        if state != "elsewhere" else f"Open on {lock.get('host', 'another PC')}", "error": error,
+        "lock": lock, "hydra": hydra, "conflict": conflict_side,
         "saves": {"files": len(files), "bytes": size, "cloud_files": meta.get("files"),
                   "waiting": bool(waiting), "cloud_rev": rev, "seen_rev": seen, "in_sync": in_sync,
-                  "cloud_host": meta.get("host"), "cloud_time": meta.get("time"),
+                  "cloud_host": meta.get("host"), "cloud_time": meta.get("time"), "cloud_via": meta.get("via"),
                   "folder": str(game.saves), "other_folders": len(extra),
                   # the save finder: folders the game wrote here that look like saves, not synced
                   "unsynced": [{"key": k, "label": extra_label(k)} for k in seen_unsynced(app, extra)]
@@ -3043,8 +3850,11 @@ def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
         app, name, s = g["app"], g["name"], g.get("saves") or {}
         ev = last.get(app, {})
         if g["state"] == "conflict":
-            add(f"conflict:{app}:{s.get('cloud_rev')}", "err", "Which saves do you want to keep?",
-                f"{name}: the saves changed on this PC and on {s.get('cloud_host') or 'another PC'}",
+            side = g.get("conflict") or {}
+            add(f"conflict:{app}:{s.get('cloud_rev')}:{side.get('via', 'steam')}", "err",
+                "Which saves do you want to keep?",
+                f"{name}: the saves changed in {side.get('here') or 'this PC'} and in "
+                f"{side.get('there') or s.get('cloud_host') or 'another PC'}",
                 app, "open", False)
         elif g["state"] == "held":
             add(f"held:{app}:{s.get('cloud_rev')}", "warn", "Upload held: save files are missing here",
@@ -3059,8 +3869,10 @@ def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
             add(f"outside:{app}:{out['t']}", "warn", "Started without gamesync",
                 f"{name}: its Launch Options don't have gamesync, so its saves aren't checked before "
                 "it starts. Set it up.", app, "setup")
-        if g.get("installed") and g["state"] not in ("error", "conflict", "held"):
-            un = s.get("unsynced") or []
+        hy = g.get("hydra") or {}
+        if (g.get("installed") or hy.get("on")) and g["state"] not in ("error", "conflict", "held"):
+            un = list(s.get("unsynced") or []) if g.get("installed") else []
+            un += [u for u in hy.get("unsynced") or [] if u["key"] not in {x["key"] for x in un}]
             if un:
                 add(f"unsynced:{app}:{'|'.join(sorted(u['key'] for u in un))}", "warn", "Saves not synced?",
                     f"{name} saved files in {un[0]['label']}"
@@ -3096,9 +3908,16 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     except GameSyncError:
         tracked = []
     apps = sorted(set(tracked) | {a for a in installed if uses_gamesync(lopts.get(a, ""))})
+    prefixes = hydra_apps()
     checks, games = parallel(lambda: system_checks(cfg, cache),
-                             lambda: parallel(*[lambda a=a: game_report(a, cfg, cache, installed, lopts)
+                             lambda: parallel(*[lambda a=a: game_report(a, cfg, cache, installed, lopts,
+                                                                        prefixes=prefixes)
                                                 for a in apps]) if apps else [])
+    titles = hydra_titles() if prefixes else {}
+    hydra_others = [{"app": a, "name": installed.get(a) or titles.get(a) or game_name(root, a),
+                     "art": sorted(find_art(root, a))}
+                    for a in sorted(prefixes) if a not in apps]
+    hydra_others.sort(key=lambda x: x["name"].lower())
     others = [{"app": a, "name": n, "art": sorted(find_art(root, a))}
               for a, n in sorted(installed.items(), key=lambda x: x[1].lower()) if a not in apps]
     played = []
@@ -3111,6 +3930,8 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
+            "hydra": {"installed": hydra_installed(), "others": hydra_others,
+                      "on": cfg.get("hydra_sync", True)},
             "needs": needs_you(games, checks),
             "update": update_status(cfg), "history": play_history(played),
             "lang": cfg.get("lang") if cfg.get("lang") in ("en", "pt") else "auto",
@@ -3144,15 +3965,30 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
     if not lock.acquire(blocking=False):
         raise GameSyncError("Already busy with this game, try again in a moment")
     try:
-        game = Game(app, cfg)
+        launcher = str(body.get("launcher") or "steam")
+        if launcher not in LAUNCHERS:
+            raise GameSyncError("Unknown launcher")
+        game = Game(app, cfg, launcher)
         force = bool(body.get("force"))
+
+        def closed_here():
+            """Hydra's copy can only be written while the game is closed."""
+            steam_p, hydra_p = scan_game_procs()
+            if app in hydra_p or app in games_running():
+                raise GameSyncError("The game is open. Close it first.")
 
         def push():
             push_saves(game, force=force)
             push_stats(game)
-            push_playtime(game)
+            if launcher == "steam":
+                push_playtime(game)
 
         def pull():
+            if launcher != "steam":
+                closed_here()
+                pull_saves(game, force=force)
+                restore_emu_achievements(game)
+                return
             pull_saves(game, force=force)
             if steam_running():
                 log(f"{game.name}: Steam is open, so playtime and achievements will be restored "
@@ -3188,6 +4024,8 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
             lk = read_lock(game)
             if lk:
                 raise GameSyncError(f"The game is open on {lk.get('host')}. Close it first.")
+            if launcher != "steam":
+                closed_here()
             have = set(game.remote.list_dirs(*game.r("backups", b["name"])))
             if "saves" in have:
                 backup_local(game.saves, f"{game.app}-saves")
@@ -3211,10 +4049,38 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
             if keys:   # upload them now, so the other PCs get them
                 push_saves(game, extra=cloud_extra(game))
 
+        def hydra_switch(on: bool):
+            if not on:
+                if set_hydra(app, False, cfg):
+                    log(f"{game.name}: Hydra's copy is no longer synced on this PC (nothing was deleted)")
+                return
+            if game.prefix is None:
+                raise GameSyncError("Hydra hasn't set this game up on this PC yet: start it once in Hydra")
+            closed_here()
+            set_removed(app, False, cfg)
+            set_hydra(app, True, cfg)
+            log(f"{game.name}: Hydra's copy is synced on this PC now")
+            meta = cloud_meta(game)
+            if int(meta.get("rev", 0)):
+                try:
+                    hydra_prepare(game, set())
+                except SavesConflict:
+                    log(f"{game.name}: Hydra's copy has other saves than the cloud: choose which to keep")
+            elif local_save_files(game, cloud_extra(game)) or emu_read(game.emu_achievements):
+                push_saves(game)
+                push_stats(game)
+            else:
+                log(f"{game.name}: no saves in Hydra's copy yet; they are uploaded after you play")
+                game.remote.write_json({"rev": 0, "name": game.name, "time": now(), "host": socket.gethostname(),
+                                        "via": "hydra"}, *game.r("meta.json"))
+
         steps = {"push": push, "pull": pull, "unlock": unlock, "setup": setup, "restore": restore,
+                 "hydra-on": lambda: hydra_switch(True), "hydra-off": lambda: hydra_switch(False),
                  "extra": extra, "backup": lambda: backup_now(game, str(body.get("label", ""))),
                  "delete-backup": lambda: delete_backup(game, str(body.get("backup", ""))),
                  "fix-playtime": lambda: fix_steam_playtime(game),
+                 "hydra-time-send": lambda: hydra_time_send(game),
+                 "hydra-time-bring": lambda: hydra_time_bring(game),
                  "keep-cloud": lambda: choose_saves(game, "cloud"),
                  "keep-local": lambda: choose_saves(game, "local")}
         if action not in steps:
@@ -3963,17 +4829,21 @@ def _install_dir(game: "Game") -> tuple[Path | None, str]:
 def extra_roots(game: "Game") -> dict[str, Path]:
     """Cloud place name -> folder on this PC. Only places that exist here."""
     roots: dict[str, Path] = {}
-    lib, folder = _install_dir(game)
-    if lib and folder:
-        roots["base"] = lib / "steamapps/common" / folder
-        pfx = lib / "steamapps/compatdata" / game.app / "pfx"
-        user = pfx / "drive_c/users/steamuser"
-        if user.is_dir():
-            roots["winHome"] = user
-            for place, sub in WIN_PLACES.items():
-                roots[place] = user / sub
-            roots["winPublic"] = pfx / "drive_c/users/Public"
-            roots["winProgramData"] = pfx / "drive_c/ProgramData"
+    pfx = None
+    if game.launcher == "steam":
+        lib, folder = _install_dir(game)
+        if lib and folder:
+            roots["base"] = lib / "steamapps/common" / folder
+            pfx = lib / "steamapps/compatdata" / game.app / "pfx"
+    else:   # Hydra: its own prefix; its game folder isn't one gamesync knows how to find again
+        pfx = game.prefix
+    user = pfx / "drive_c/users/steamuser" if pfx else None
+    if user and user.is_dir():
+        roots["winHome"] = user
+        for place, sub in WIN_PLACES.items():
+            roots[place] = user / sub
+        roots["winPublic"] = pfx / "drive_c/users/Public"
+        roots["winProgramData"] = pfx / "drive_c/ProgramData"
     home = Path.home()
     roots["xdgData"] = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
     roots["xdgConfig"] = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -4165,7 +5035,8 @@ def push_extra(game: "Game", extra: list[dict], dest: list[str] | None = None) -
     for e in extra:
         path = extra_local(roots, e["key"])
         if path is None:
-            log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
+            if game.launcher == "steam" or not e["key"].startswith("base/"):
+                log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
             continue
         parts = (dest or game.r("extra")) + e["key"].split("/")
         if e["kind"] == "file":
@@ -4180,7 +5051,8 @@ def pull_extra(game: "Game", extra: list[dict], src: list[str] | None = None) ->
     for e in extra:
         path = extra_local(roots, e["key"])
         if path is None:
-            log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
+            if game.launcher == "steam" or not e["key"].startswith("base/"):
+                log(f"{game.name}: skipped {extra_label(e['key'])} (not a safe place on this PC)")
             continue
         parts = (src or game.r("extra")) + e["key"].split("/")
         if e["kind"] == "file":
@@ -4329,9 +5201,10 @@ def seed_sessions(game: "Game") -> list[list[int]]:
     me = this_pc()["id"]
     out = [[int(s["start"]), int(s["start"]) + int(s.get("seconds", 0))]
            for s in cloud_playtime(game).get("sessions") or []
-           if isinstance(s, dict) and s.get("pc") == me and isinstance(s.get("start"), (int, float))]
+           if isinstance(s, dict) and s.get("pc") == me and isinstance(s.get("start"), (int, float))
+           and (s.get("via") or "steam") == game.launcher]
     out = sorted(out)[-SESSIONS_LOCAL_KEEP:]
-    path = _sessions_file(game.app)
+    path = _sessions_file(game.key)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(path, json.dumps(out).encode())
     return out
@@ -4487,21 +5360,23 @@ def seen_tick(cfg: dict, apps: list[str]) -> list[str]:
         installed = installed_games(find_steam_root())
     except GameSyncError:
         return []
-    for app in apps:
-        if app not in installed:
+    games = [Game(app, cfg) for app in apps if app in installed]
+    games += [Game(app, cfg, "hydra") for app in sorted(hydra_on(cfg) & set(apps))]
+    for game in games:
+        app = game.app
+        if game.launcher != "steam" and game.prefix is None:
             continue
-        game = Game(app, cfg)
-        wins = local_sessions(app)
+        wins = local_sessions(game.key)
         if wins is None:
             wins = seed_sessions(game)
         sig = hashlib.sha1(json.dumps(wins).encode()).hexdigest()
         try:
-            if json.loads(_seen_file(app).read_text()).get("sig") == sig:
+            if json.loads(_seen_file(game.key).read_text()).get("sig") == sig:
                 continue
         except (OSError, ValueError, AttributeError):
             pass
         found = scan_written(game, wins)
-        path = _seen_file(app)
+        path = _seen_file(game.key)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(path, json.dumps({"sig": sig, "time": now(), "found": found}).encode())
         if found:
@@ -4525,7 +5400,7 @@ def seen_view(game: "Game", extra: list[dict], listed: set) -> list[dict]:
     roots = extra_roots(game)
     synced = [e["key"] for e in extra]
     out = []
-    for f in seen_saves(game.app):
+    for f in seen_saves(game.key):
         if _covered(f["key"], listed) or _covered(f["key"], synced):
             continue
         c = extra_check(roots, f["key"])
@@ -5616,7 +6491,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 if not self.headers.get("X-GameSync-Token"):
                     return self._json(403, {"error": "token header required"})
                 return self._json(200, {"code": self.server.new_code()})
-            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|backup|delete-backup|fix-playtime|keep-cloud|keep-local)", path)
+            m = re.fullmatch(r"/api/games/(\d+)/(push|pull|unlock|setup|restore|extra|backup|delete-backup|fix-playtime|keep-cloud|keep-local|hydra-on|hydra-off|hydra-time-send|hydra-time-bring)", path)
             if m:
                 try:
                     msg = do_action(m.group(1), m.group(2), body, cfg)
@@ -6222,15 +7097,21 @@ def cmd_serve(args, cfg) -> int:
             time.sleep(5)
     threading.Thread(target=playtime_follow, daemon=True).start()
 
-    def outside_watch():   # gamesync games started without `gamesync run`
-        watch = OutsideSessions(cfg, lambda: httpd.cache.get("apps", lambda: tracked_apps(cfg))
-                                if cfg.get("remote") else [])
+    def outside_watch():   # gamesync games started without `gamesync run`, or in Hydra
+        def tracked():
+            return httpd.cache.get("apps", lambda: tracked_apps(cfg)) if cfg.get("remote") else []
+        watch = OutsideSessions(cfg, tracked)
+        hydra = HydraSessions(cfg, tracked)
         last_err = ""
         while True:
             try:
                 if cfg.get("watch_outside", True):
                     for app in watch.tick():
                         httpd.cache.drop(app)
+                if cfg.get("hydra_sync", True):
+                    for app in hydra.tick():
+                        httpd.cache.drop(app)
+                        httpd.cache.drop("apps")
                 last_err = ""
             except Exception as exc:   # never let it die
                 if str(exc) != last_err:
@@ -6255,6 +7136,23 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(30)
     threading.Thread(target=save_watch, daemon=True).start()
+
+    def hydra_prepare_loop():   # Hydra's copies: newer saves and achievements while closed
+        time.sleep(15)
+        last_err = ""
+        while True:
+            try:
+                if cfg.get("remote") and cfg.get("hydra_sync", True) and hydra_on(cfg):
+                    apps = httpd.cache.get("apps", lambda: tracked_apps(cfg))
+                    for app in hydra_prepare_tick(cfg, apps):
+                        httpd.cache.drop(app)
+                last_err = ""
+            except Exception as exc:   # never let it die
+                if str(exc) != last_err:
+                    log(f"Hydra copies: {type(exc).__name__}: {exc}", echo=False)
+                    last_err = str(exc)
+            time.sleep(HYDRA_PREPARE_EVERY)
+    threading.Thread(target=hydra_prepare_loop, daemon=True).start()
 
     def update_checker():   # once a day: is there a newer gamesync?
         time.sleep(60)
@@ -6364,6 +7262,7 @@ def main(argv: list[str] | None = None) -> int:
         x = sub.add_parser(name, help=helptext)
         x.add_argument("app")
         x.add_argument("--force", action="store_true", help="ignore revision checks")
+        x.add_argument("--hydra", action="store_true", help="Hydra Launcher's copy of the game, not Steam's")
     bk = sub.add_parser("backup", help="back up a game's saves under a name (never deleted by itself)")
     bk.add_argument("app")
     bk.add_argument("name", nargs="+")
@@ -6371,6 +7270,7 @@ def main(argv: list[str] | None = None) -> int:
                                          "(the other is kept as a cloud backup)")
     rs.add_argument("app")
     rs.add_argument("choice", choices=["cloud", "local"])
+    rs.add_argument("--hydra", action="store_true", help="the choice is for Hydra Launcher's copy")
     u = sub.add_parser("unlock", help="remove a stuck lock")
     u.add_argument("app")
     st = sub.add_parser("status", help="show sync status")

@@ -4,6 +4,38 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.24.0 — 2026-12-08
+
+- **Games played in Hydra Launcher are synced too.** The same game in Steam and in Hydra is one
+  game in gamesync: the same cloud copy, with two places on your PC. When you play it in Hydra,
+  gamesync notices (Hydra can't run `gamesync run`, so the service watches for it), locks it in
+  the cloud like a normal launch, and uploads the saves, achievements and play time when you
+  close it. Hydra's copy gets the newest saves and achievements while the game is closed, so
+  progress made in Steam (or on another PC) is there the next time you start it in Hydra, and
+  progress made in Hydra reaches Steam the same way.
+- **When both have progress, you choose.** If Steam's copy and Hydra's copy both changed since
+  they last had the same saves, nothing is overwritten: the dashboard (and the panel inside
+  Steam) asks "Steam or Hydra?", and the one you don't pick is kept as a backup in the cloud.
+  This also covers saves Hydra already had before you turned this on.
+- **Saves:** what Steam keeps in its cloud folder, the Steam emulator of Hydra's games keeps in
+  `GSE Saves/<appid>/remote` inside Hydra's Wine prefix; gamesync maps one to the other. Other
+  save folders (Documents, AppData…) work in both prefixes.
+- **Achievements:** the emulator's list (by achievement name) and Steam's file are merged both
+  ways; nothing is ever taken away. Unlocks from Hydra also go into CloudRedirect's copy, so
+  Steam shows them after its next start. They are kept by name in the cloud too
+  (`unlocks.json`), for games Steam doesn't have the achievement list of on that PC.
+- **Play time:** Hydra sessions count in the cloud's play time, the play history and "Playtime
+  by PC". When Steam's number is behind, **Fix in Steam** brings it up.
+- **Hydra's own play time counter can be moved both ways**, even for a game that is only in
+  Hydra's library and not installed there: the Hydra box shows both numbers, and **Send to
+  Hydra** writes Steam's / the cloud's play time into Hydra's library, while **Bring to
+  gamesync** puts Hydra's into the cloud (then **Fix in Steam** puts it in Steam). The number
+  only ever goes up. Hydra must be closed for this (it keeps its library locked), and its
+  library is backed up first. Needs Node.js (it uses the LevelDB module Hydra ships).
+- In the dashboard: a **Hydra** box in the game's details (status, Upload/Download, stop
+  syncing), a Hydra tag on the card, and **Games in Hydra** to start syncing games that are
+  only in Hydra. On the command line: `gamesync push|pull|resolve … --hydra`.
+
 ## 0.23.0 — 2026-12-04
 
 - **gamesync finds saves the list doesn't know.** After you play, it looks at which folders the

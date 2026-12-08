@@ -606,7 +606,7 @@ function renderGames(o) {
     const card = h("article.card", { tabindex: "0", "aria-label": `${g.name}, ${g.state_text}` },
       h("div", { style: "position:relative" }, artBox(g), stateBadge(g), artRatings(g)),
       h("div.card-body",
-        h("h3.card-title", { title: g.name }, g.name),
+        h("h3.card-title", { title: g.name }, g.name, g.hydra?.on ? h("span.hy-tag", { title: T("Hydra's copy is synced too") }, "Hydra") : null),
         statTiles(g),
         h("div.card-foot", h("span.meta", { title: meta }, meta), primaryAction(g, o.steam_running))));
     card.addEventListener("click", () => openDetail(g.app));
@@ -624,6 +624,19 @@ function renderOthers(o) {
     b.addEventListener("click", () => act(g.app, "setup", {}, b));
     return h("div.other",
       h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
+      h("div.name", { title: g.name }, g.name), b);
+  }));
+}
+
+function renderHydra(o) {
+  const list = o.hydra?.others || [];
+  $("#hydra-block").hidden = !list.length;
+  $("#hydra-others").replaceChildren(...list.map((g) => {
+    const src = art(g.app, "header", g.art);
+    const b = h("button.btn.small", { type: "button" }, icon("sync"), "Sync");
+    b.addEventListener("click", () => act(g.app, "hydra-on", { launcher: "hydra" }, b));
+    return h("div.other",
+      h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : h("div.placeholder", initials(g.name))),
       h("div.name", { title: g.name }, g.name), b);
   }));
 }
@@ -648,7 +661,7 @@ async function refresh(force = false) {
       try { localStorage.setItem(LANG_KEY, overview.lang); } catch (e) { /* private window */ }
       if (gsI18n.pick(overview.lang) !== LANG) { location.reload(); return; }
     }
-    renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
+    renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderHydra(overview); renderChecks(overview);
     renderWelcome(overview);
     tick();
   } catch (e) {
@@ -909,7 +922,8 @@ async function openDetail(app, keepTab = false) {
     g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
     h("div", "Save folder: ", h("code", s.folder)));
 
-  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), steamBehind(g), pcPlaytime(g), ratings(g), actions, info);
+  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), steamBehind(g), pcPlaytime(g), ratings(g), actions,
+    hydraBox(g), info);
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
@@ -927,6 +941,87 @@ async function openDetail(app, keepTab = false) {
   dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
 }
 
+// Hydra Launcher's copy of the game on this PC (same cloud folder: one game, two places)
+function hydraBox(g) {
+  const x = g.hydra;
+  if (!x) return null;
+  const via = { launcher: "hydra" };
+  const head = h("div.hy-head", h("span.hy-tag", "Hydra"), h("b", "Hydra's copy"));
+  if (!x.on) {
+    const on = h("button.btn.small.primary", { type: "button" }, icon("sync"), "Sync Hydra's copy too");
+    on.addEventListener("click", async () => {
+      if (!(await confirmBox("Sync Hydra's copy too?",
+        "gamesync keeps the copy of this game in Hydra Launcher in step with Steam's and your other PCs: it gets the newest saves "
+        + "and achievements while the game is closed, and what you do in Hydra is uploaded when you close it. If both have "
+        + "different progress, gamesync asks which to keep (the other is kept as a backup).", "Sync it"))) return;
+      act(g.app, "hydra-on", via, on);
+    });
+    if (!x.prefix)
+      return h("div.hydra", head, h("div.muted", "In Hydra's library, not installed in Hydra on this PC."), hydraTime(g, x));
+    return h("div.hydra", head, h("div.muted", "Hydra Launcher has this game too, not synced yet."), hydraTime(g, x), on);
+  }
+  const busy = x.state === "playing" ? "The game is running in Hydra" : null;
+  const b = (label, ic, action, opts = {}) => {
+    const el = h("button.btn.small" + (opts.cls || ""), { type: "button" }, icon(ic), label);
+    if (opts.disabled) { el.disabled = true; el.title = T(opts.disabled); }
+    el.addEventListener("click", async () => {
+      if (opts.confirm && !(await confirmBox(...opts.confirm))) return;
+      act(g.app, action, { ...via, ...(opts.body || {}) }, el);
+    });
+    return el;
+  };
+  const noPrefix = x.state === "not-set-up" ? "Start the game once in Hydra first" : null;
+  const off = h("button.linkish", { type: "button" }, "Stop syncing Hydra's copy");
+  off.addEventListener("click", async () => {
+    if (await confirmBox("Stop syncing Hydra's copy?", "Nothing is deleted: Hydra's saves and the cloud stay as they are. gamesync just stops keeping Hydra's copy in step on this PC.", "Stop syncing"))
+      act(g.app, "hydra-off", via, off);
+  });
+  return h("div.hydra", head,
+    h("div.kv",
+      h("div", "Status: ", h("b", x.state_text)),
+      h("div", "Saves: ", h("b", x.files ? `${plural(x.files, "file")} · ${bytes(x.bytes)}` : "none yet")),
+      h("div", "Achievements in Hydra: ", h("b", String(x.achievements))),
+      h("div", "Last saw: ", h("b", x.seen_rev != null ? `rev ${x.seen_rev}` : "—")),
+      h("div", "Save folder: ", h("code", x.folder))),
+    h("div.actions",
+      b("Upload", "up", "push", { disabled: busy || noPrefix }),
+      b("Download", "down", "pull", {
+        disabled: busy || noPrefix, body: { force: true },
+        confirm: x.state === "changed" || x.state === "conflict" ? ["Download into Hydra's copy?",
+          "Hydra's copy has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.", "Download"] : null,
+      })),
+    hydraTime(g, x),
+    off);
+}
+
+// Hydra's own playtime counter (in its library) next to gamesync's: move the bigger one over
+function hydraTime(g, x) {
+  const pt = x.playtime;
+  if (!pt) return null;
+  const hm = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
+  if (pt.error) return h("div.hy-time", h("div.muted", pt.error));
+  const row = h("div.hy-time",
+    h("div", "Playtime in Hydra: ", h("b", hm(pt.minutes)), h("span.muted", " · gamesync: "), h("b", hm(pt.ours))));
+  const btn = (label, action, title, text) => {
+    const el = h("button.btn.small", { type: "button" }, icon("sync"), label);
+    if (pt.open) { el.disabled = true; el.title = T("Close Hydra first"); }
+    el.addEventListener("click", async () => {
+      if (!(await confirmBox(title, text, label))) return;
+      act(g.app, action, { launcher: "hydra" }, el);
+    });
+    return el;
+  };
+  if (pt.ours > pt.minutes)
+    row.appendChild(btn("Send to Hydra", "hydra-time-send", "Send the playtime to Hydra?",
+      `Hydra's library shows ${hm(pt.minutes)} for this game. gamesync writes ${hm(pt.ours)} there (Steam's and the cloud's). Hydra has to be closed; its library is backed up first.`));
+  else if (pt.minutes > pt.ours)
+    row.appendChild(btn("Bring to gamesync", "hydra-time-bring", "Bring Hydra's playtime?",
+      `The cloud gets ${hm(pt.minutes)} from Hydra (now ${hm(pt.ours)}). Then "Fix in Steam" puts it in Steam too.`));
+  else row.appendChild(h("div.muted", "Same in both"));
+  if (pt.open && pt.minutes !== pt.ours) row.appendChild(h("div.muted", "Close Hydra to change it."));
+  return row;
+}
+
 // "both changed" and "upload held": the player decides, nothing is overwritten before that
 function choiceBox(g) {
   const s = g.saves;
@@ -940,6 +1035,18 @@ function choiceBox(g) {
     return b;
   };
   if (g.state === "conflict") {
+    const c = g.conflict || {};
+    if (c.via && (c.via !== "steam" || c.here !== "this PC")) {   // Steam and Hydra on this PC, or Hydra and another PC
+      const body = c.via === "steam" ? {} : { launcher: c.via };
+      return h("div.choice.error",
+        h("div.text", h("strong", "Which saves do you want to keep?"),
+          h("span", `The saves changed in ${c.here} and in ${c.there} since the last sync. ` +
+            "Pick one. The other one is kept as a backup in the cloud, so you can go back."),
+          s.waiting ? h("span.waiting", "The game is waiting for your choice.") : null),
+        h("div.buttons",
+          choose(`Use the saves from ${c.there}`, "down", "keep-cloud", { cls: ".primary", body }),
+          choose(`Keep the saves from ${c.here}`, "up", "keep-local", { body })));
+    }
     return h("div.choice.error",
       h("div.text", h("strong", "Which saves do you want to keep?"),
         h("span", `The saves changed on this PC and on ${host} since the last sync. ` +
@@ -978,10 +1085,10 @@ async function setSaveFinder(on, app) {
   if (app) openDetail(app, true);
 }
 
-function extraSaves(g) {
-  const x = g.extra_saves;
+function extraSaves(g, x = g.extra_saves, launcher = "steam") {
   if (!x) return null;
-  const head = h("div.sub-head", "Other save folders");
+  const via = launcher === "steam" ? {} : { launcher };
+  const head = h("div.sub-head", launcher === "hydra" ? "Other save folders · in Hydra" : "Other save folders");
   const kids = [head];
   const syncedNow = new Set(x.synced);
   const rows = [];
@@ -1025,7 +1132,7 @@ function extraSaves(g) {
       if (!syncedNow.size && !(await confirmBox("Sync these folders too?",
         `gamesync will upload ${plural(keys.length, "folder")} now and keep ${keys.length === 1 ? "it" : "them"} in step on all your PCs, `
         + "with backups like your other saves.", "Sync them"))) return;
-      await act(g.app, "extra", { keys }, btn);
+      await act(g.app, "extra", { keys, ...via }, btn);
     });
     const actions = [btn];
     if (syncedNow.size) {
@@ -1033,7 +1140,7 @@ function extraSaves(g) {
       stop.addEventListener("click", async () => {
         if (!(await confirmBox("Stop syncing these folders?",
           "They stay on this PC and in the cloud. gamesync just stops keeping them in step.", "Stop syncing"))) return;
-        await act(g.app, "extra", { keys: [] }, stop);
+        await act(g.app, "extra", { keys: [], ...via }, stop);
       });
       actions.push(stop);
     }
@@ -1050,8 +1157,9 @@ function extraSaves(g) {
   add.addEventListener("click", async () => {
     if (!(await confirmBox("Sync this folder too?",
       "gamesync uploads it now and keeps it in step on all your PCs, with backups like your other saves. "
-      + "It must be inside this game's Proton folder or game folder.", "Sync it"))) return;
-    await act(g.app, "extra", { add: input.value }, add);
+      + (launcher === "hydra" ? "It must be inside this game's folder in Hydra (its Wine prefix)."
+        : "It must be inside this game's Proton folder or game folder."), "Sync it"))) return;
+    await act(g.app, "extra", { add: input.value, ...via }, add);
   });
   kids.push(h("div.xadd", input, add));
   const foot = [];
@@ -1198,7 +1306,7 @@ function timeline(g) {
     out.push(h("div.tl.current",
       h("div.shot", shotImg(g, g.current_shot)),
       h("div", h("div.what", `Current saves · rev ${s.cloud_rev}`, h("span.badge", "in cloud")),
-        h("div.when", `${s.cloud_time ? fmtFull.format(new Date(s.cloud_time * 1000)) : ""} · from ${s.cloud_host || "?"}`)),
+        h("div.when", `${s.cloud_time ? fmtFull.format(new Date(s.cloud_time * 1000)) : ""} · from ${s.cloud_host || "?"}${s.cloud_via === "hydra" ? " (Hydra)" : ""}`)),
       h("div")));
   }
   const busy = g.state === "playing" || g.lock;
@@ -1208,7 +1316,7 @@ function timeline(g) {
       const ok = await confirmBox("Restore these saves?",
         `Saves backed up ${fmtFull.format(new Date(b.time * 1000))}${b.rev ? ` (rev ${b.rev})` : ""} become the current saves on all your PCs.\n\n` +
         `Your current saves (rev ${s.cloud_rev}) are backed up first, so you can go back.`, "Restore");
-      if (ok) act(g.app, "restore", { backup: b.name }, restore);
+      if (ok) act(g.app, "restore", { backup: b.name, ...(!g.installed && g.hydra?.on ? { launcher: "hydra" } : {}) }, restore);
     });
     if (busy) { restore.disabled = true; restore.title = T("Close the game first"); }
     const same = !b.named && b.rev && b.rev === s.cloud_rev;   // copy of what is already current
@@ -1238,7 +1346,8 @@ function timeline(g) {
   }
   if (!out.length) out.push(h("div.empty", "No saves in the cloud yet."));
   const extra = extraSaves(g);
-  const list = [extra, backupNow(g, busy), h("div.timeline", ...out)].filter(Boolean);
+  const hx = g.hydra?.on ? extraSaves(g, g.hydra.extra_saves, "hydra") : null;
+  const list = [extra, hx, backupNow(g, busy), h("div.timeline", ...out)].filter(Boolean);
   if (g.events.length) {
     list.push(h("div.sub-head", "Activity on this PC"),
       h("div.events", ...g.events.map((e) => h("div.ev", h("time", when(e.time)), h("span", e.text)))));

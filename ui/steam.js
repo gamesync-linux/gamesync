@@ -791,7 +791,15 @@
       actions.appendChild(b);
     }
     var host = s.cloud_host || "another PC";
-    if (g.state === "conflict") {
+    var c = g.conflict || {};
+    if (g.state === "conflict" && c.via && (c.via !== "steam" || c.here !== "this PC")) {
+      // Steam and Hydra on this PC (or Hydra and another PC)
+      var body = c.via === "steam" ? undefined : { launcher: c.via };
+      info.appendChild(h("div", "gs-note err", (s.waiting ? "The game is waiting for your choice. " : "") +
+        "The saves changed in " + c.here + " and in " + c.there + " since the last sync. Keep one; the other is kept as a backup in the cloud."));
+      button("Use the saves from " + c.there, "keep-cloud", true, body);
+      button("Keep the saves from " + c.here, "keep-local", false, body);
+    } else if (g.state === "conflict") {
       info.appendChild(h("div", "gs-note err", (s.waiting ? "The game is waiting for your choice. " : "") +
         "The saves changed on this PC and on " + host + " since the last sync. Keep one; the other is kept as a backup in the cloud."));
       button("Use the cloud saves (" + host + ")", "keep-cloud", true);
