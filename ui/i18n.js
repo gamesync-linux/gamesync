@@ -425,7 +425,6 @@
     "No saves synced": "Nenhum save sincronizado",
     "{name}: gamesync found no save files for this game. If it has saves, open the game and add their folder.":
       "{name}: o gamesync não encontrou arquivos de save deste jogo. Se ele tem saves, abra o jogo e adicione a pasta.",
-    "{x} is inside another folder you chose": "{x} está dentro de outra pasta que você escolheu",
     "Type or paste the folder's path": "Digite ou cole o caminho da pasta",
     "Not found on this PC: {p}": "Não encontrada neste PC: {p}",
     "{x} is too broad to sync safely: pick the game's own folder inside it":

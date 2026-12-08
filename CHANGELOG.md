@@ -4,6 +4,14 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.24.1 — 2026-12-08
+
+- **Adding a save folder that holds files gamesync already syncs one by one** (for example save
+  files found through Ludusavi's list) now works: the folder takes their place, so new save
+  files in it are synced too. Before, it was refused with "is inside another folder you chose".
+- Messages of games with ": " in their name (like "Mafia: The Old Country") showed only the
+  part after it.
+
 ## 0.24.0 — 2026-12-08
 
 - **Games played in Hydra Launcher are synced too.** The same game in Steam and in Hydra is one

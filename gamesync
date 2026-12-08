@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.24.0"
+VERSION = "0.24.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -4086,7 +4086,7 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
         if action not in steps:
             raise GameSyncError("Unknown action")
         lines = captured(steps[action])
-        return "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln
+        return "\n".join(ln[len(game.name) + 2:] if ln.startswith(game.name + ": ") else ln
                          for ln in lines) or "Nothing to do"
     finally:
         lock.release()
@@ -4439,7 +4439,7 @@ def remove_game(app: str, cfg: dict, restart_steam: bool, delete_cloud: bool) ->
             game.state_file.unlink(missing_ok=True)
             log(f"{game.name}: removed from gamesync on this PC")
 
-        return "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln
+        return "\n".join(ln[len(game.name) + 2:] if ln.startswith(game.name + ": ") else ln
                          for ln in captured(work))
     finally:
         lock.release()
@@ -5091,12 +5091,12 @@ def set_extra(game: "Game", keys: list[str]) -> str:
             bad.append(f"{extra_label(k)} ({c['why']})")
     if bad:
         raise GameSyncError(f"Not a save folder gamesync can sync: {', '.join(bad)}")
-    inside = [e["key"] for e in locs if any(e["key"].startswith(o["key"] + "/") for o in locs)]
-    if inside:
-        raise GameSyncError(f"{extra_label(inside[0])} is inside another folder you chose")
+    # a folder covers what is inside it (like save files found one by one before the folder was
+    # added): those are dropped, the folder syncs them
+    locs = [e for e in locs if not any(e["key"].startswith(o["key"] + "/") for o in locs)]
     game.remote.write_json({"locations": locs, "host": socket.gethostname(), "time": now()},
                            *game.r("extra.json"))
-    log(f"{game.name}: now also syncing " + ", ".join(extra_label(k) for k in keys))
+    log(f"{game.name}: now also syncing " + ", ".join(extra_label(e["key"]) for e in locs))
     return f"Syncing {plural_s(len(locs), 'more save folder')}"
 
 
@@ -6105,7 +6105,7 @@ def apply_launch_tips(app: str, tokens: list[str], cfg: dict, restart_steam: boo
         lines = captured(work)
     finally:
         lock.release()
-    msg = "\n".join(ln.split(": ", 1)[-1] if ln.startswith(game.name + ": ") else ln for ln in lines)
+    msg = "\n".join(ln[len(game.name) + 2:] if ln.startswith(game.name + ": ") else ln for ln in lines)
     return {"options": new, "changed": True, "message": msg}
 
 

@@ -1213,8 +1213,12 @@ class SaveFinderTests(FakeSteamCase):
                     str(self.home / "Documents"), str(self.tmp / "nowhere"), "/etc"):
             with self.assertRaises(gs.GameSyncError, msg=bad):
                 gs.path_to_key(game, bad)
-        with self.assertRaises(gs.GameSyncError):                           # one inside the other
-            gs.set_extra(game, ["winDocuments/Studio/My Game", want])
+        gs.set_extra(game, [want + "/a.fm"])                               # a file found by itself first
+        self.assertEqual(gs.cloud_extra(game), [{"key": want + "/a.fm", "kind": "file"}])
+        gs.do_action("42", "extra", {"add": str(self.user / "Documents/Studio/My Game/games")}, self.cfg)
+        self.assertEqual(gs.cloud_extra(game), [{"key": want, "kind": "dir"}])   # the folder covers it
+        gs.set_extra(game, ["winDocuments/Studio/My Game", want])               # one inside the other
+        self.assertEqual(gs.cloud_extra(game), [{"key": "winDocuments/Studio/My Game", "kind": "dir"}])
         gs.set_extra(game, [want])
         self.assertEqual(gs.cloud_extra(game), [{"key": want, "kind": "dir"}])
 
@@ -2686,8 +2690,9 @@ class HydraTests(FakeSteamCase):
         g = next(x for x in ov["games"] if x["app"] == "61")
         self.assertEqual(g["name"], 'Mafia: The "Old" Country')
         self.assertTrue(g["hydra"]["on"])
-        gs.do_action("61", "hydra-off", {"launcher": "hydra"}, self.cfg)
+        msg = gs.do_action("61", "hydra-off", {"launcher": "hydra"}, self.cfg)
         self.assertNotIn("61", gs.load_config()["hydra"])
+        self.assertTrue(msg.startswith("Hydra's copy is no longer synced"), msg)   # name with ": " cut whole
 
     def test_every_game_action_has_a_dashboard_route(self):
         """do_action's steps must all be reachable over HTTP (v0.24's Hydra buttons weren't)."""
