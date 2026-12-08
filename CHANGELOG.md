@@ -4,6 +4,15 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.24.2 — 2026-12-08
+
+- **Achievements could be wiped when CloudRedirect's copy of a game had none listed yet** (seen
+  with Assassin's Creed Black Flag Resynced). gamesync now builds the missing entries from
+  Steam's achievement list, so CloudRedirect can't write an empty copy over Steam's at the next
+  Steam start.
+- **An upload was reported as failed when the cloud lock was already gone.** The saves had gone
+  up fine; releasing a lock that no longer exists is no longer an error.
+
 ## 0.24.1 — 2026-12-08
 
 - **Adding a save folder that holds files gamesync already syncs one by one** (for example save

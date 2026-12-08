@@ -167,6 +167,39 @@ class CloudRedirectTests(unittest.TestCase):
         self.assertEqual(d["crc_stats"], 2090454770)
         self.assertFalse(gs._cr_apply(d, stats))  # second time: nothing to do
 
+    def test_copy_without_achievement_blocks_gets_them_from_the_schema(self):
+        """Assassin's Creed Black Flag Resynced: CloudRedirect's copy had "achievements": [], so an
+        unlock put into Steam's file never reached it and could be wiped at the next Steam start."""
+        d = {"playtime": {"linux": 2}, "achievements": [], "stats": [], "crc_stats": 0}
+        names = {1: ["A"] * 32, 2: ["B"] + [""] * 31}
+        stats = {1: {"type": gs.KV_INT, "data": 1 << 22, "times": {22: T0}}}
+        p = Path(tempfile.mkdtemp()) / "x.json"
+        p.write_text(json.dumps(d))
+        self.assertEqual(gs.cr_missing(p, stats), 1)
+        self.assertFalse(gs._cr_apply(json.loads(json.dumps(d)), stats))   # no schema: left alone
+        self.assertTrue(gs._cr_apply(d, stats, names))
+        self.assertEqual([(b["stat_id"], b["bits"], b["unlock_times"][22]) for b in d["achievements"]],
+                         [(1, 1 << 22, T0), (2, 0, 0)])
+        self.assertEqual(d["achievements"][1]["names"][0], "B")
+        self.assertEqual(sorted((s["id"], s["value"]) for s in d["stats"]), [(1, 1 << 22), (2, 0)])
+        self.assertEqual(d["crc_stats"], gs.cr_crc(d))
+        self.assertEqual(d["playtime"], {"linux": 2})
+        self.assertFalse(gs._cr_apply(d, stats, names))   # second time: nothing to do
+        self.assertFalse(gs._cr_apply({"achievements": [], "stats": []}, {}, names))  # nothing unlocked
+
+    def test_releasing_a_lock_that_is_already_gone_is_fine(self):
+        """Assassin's Creed: saves went up, then "deletefile failed: object not found" on the lock
+        marked the whole upload as failed."""
+        r = gs.Remote("/nonexistent-gamesync-test")
+        gone = gs.GameSyncError("rclone operations/deletefile failed: object not found")
+        with mock.patch.object(r, "_rc", side_effect=gone):
+            r.delete("42", "lock.json", missing_ok=True)
+            with self.assertRaises(gs.GameSyncError):
+                r.delete("42", "saves", "x")          # anything else still fails loudly
+        with mock.patch.object(r, "_rc", side_effect=gs.GameSyncError("permission denied")):
+            with self.assertRaises(gs.GameSyncError):
+                r.delete("42", "lock.json", missing_ok=True)
+
 
 class DetectAppTests(unittest.TestCase):
     def test_from_env_and_args(self):

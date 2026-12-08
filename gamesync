@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.24.1"
+VERSION = "0.24.2"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -456,12 +456,18 @@ class Remote:
     def write_json(self, obj: dict, *parts: str) -> None:
         self.write_bytes(json.dumps(obj, indent=2).encode() + b"\n", *parts)
 
-    def delete(self, *parts: str) -> None:
+    def delete(self, *parts: str, missing_ok: bool = False) -> None:
         if self._dry(f"deletefile {self.path(*parts)}"):
             return
-        if self._rc(lambda rc: rc.call("operations/deletefile", fs=self.base,
-                                       remote=self._rel(parts))) is _NO_RC:
-            self._run(["deletefile", self.path(*parts)], write=True)
+        try:
+            if self._rc(lambda rc: rc.call("operations/deletefile", fs=self.base,
+                                           remote=self._rel(parts))) is _NO_RC:
+                self._run(["deletefile", self.path(*parts)], write=True)
+        except GameSyncError as exc:
+            # a lock that is already gone is what releasing it wanted anyway; Assassin's Creed's
+            # upload was reported as failed for that after its saves had gone up fine
+            if not (missing_ok and "not found" in str(exc).lower()):
+                raise
 
     def list_dirs(self, *parts: str) -> list[str]:
         try:
@@ -1414,8 +1420,8 @@ def cr_missing(path: Path, stats: dict) -> int:
     have = {int(b.get("stat_id", -1)): b.get("bits", 0) for b in d.get("achievements", [])}
     missing = 0
     for sid, e in stats.items():
-        if "times" in e and sid in have:
-            missing += bin(_u32(e) & ~have[sid] & 0xFFFFFFFF).count("1")
+        if "times" in e:   # a stat CloudRedirect has no block for yet lacks all of its unlocks
+            missing += bin(_u32(e) & ~have.get(sid, 0) & 0xFFFFFFFF).count("1")
     return missing
 
 
@@ -1425,7 +1431,7 @@ def cr_update_local(path: Path, stats: dict, app: str, name: str) -> int:
         return 0
     added = cr_missing(path, stats)
     d = json.loads(path.read_text(encoding="utf-8"))
-    if _cr_apply(d, stats):
+    if _cr_apply(d, stats, cr_names(app)):
         backup_local(path, f"{app}-cloudredirect")
         write_atomic(path, json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
         log(f"{name}: updated CloudRedirect's copy of the achievements"
@@ -1474,9 +1480,35 @@ def cr_guard_tick(cfg: dict, seen: dict) -> int:
     return added
 
 
-def _cr_apply(d: dict, stats: dict) -> bool:
-    """Write merged stats into a CloudRedirect per-app dict. Returns True if changed."""
+def cr_names(app: str) -> dict[int, list[str]]:
+    """{stat id: its 32 achievement names by bit, "" for unused bits}, the way CloudRedirect
+    lists them in its copy. Empty when Steam has no schema file for the game."""
+    try:
+        schema = schema_at(find_steam_root(), app)
+    except GameSyncError:
+        return {}
+    out: dict[int, list[str]] = {}
+    for a in schema:
+        if 0 <= a["bit"] < 32:
+            out.setdefault(a["stat"], [""] * 32)[a["bit"]] = a["name"]
+    return out
+
+
+def _cr_apply(d: dict, stats: dict, names: dict[int, list[str]] | None = None) -> bool:
+    """Write merged stats into a CloudRedirect per-app dict. Returns True if changed.
+    CloudRedirect starts a game's copy with no achievement blocks (seen with Assassin's Creed
+    Black Flag Resynced, whose game never reports to Steam): with `names` from Steam's schema
+    the missing blocks are made, or an unlock added by hand never reaches its copy."""
     changed = False
+    blocks = d.setdefault("achievements", [])
+    have = {int(b.get("stat_id", -1)) for b in blocks}
+    if names and any("times" in e and _u32(e) and sid not in have for sid, e in stats.items()):
+        listed = {int(s.get("id", -1)) for s in d.setdefault("stats", [])}
+        for sid in sorted(set(names) - have):
+            blocks.append({"names": names[sid], "bits": 0, "unlock_times": [0] * 32, "stat_id": sid})
+            if sid not in listed:
+                d["stats"].append({"value": 0, "id": sid})
+        changed = True
     for block in d.get("achievements", []):
         e = stats.get(int(block.get("stat_id", -1)))
         if not e or "times" not in e:
@@ -1532,7 +1564,7 @@ def cloudredirect_update(game: Game, stats: dict) -> None:
         raw = rm.cat(remote.rsplit("/", 1)[1])
         if raw:
             wrapped = json.loads(raw)
-            if game.app in wrapped and _cr_apply(wrapped[game.app], stats):
+            if game.app in wrapped and _cr_apply(wrapped[game.app], stats, cr_names(game.app)):
                 rm.write_bytes(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":")).encode(),
                                remote.rsplit("/", 1)[1])
                 log(f"{game.name}: updated CloudRedirect cloud stats")
@@ -2617,7 +2649,7 @@ def cmd_run(args, cfg) -> int:
         notify(f"{game.name}: cloud sync failed", f"Playing without sync. {exc}", urgent=True)
         if lock_checked:   # don't leave our lock behind when we won't sync
             try:
-                game.remote.delete(*game.r("lock.json"))
+                game.remote.delete(*game.r("lock.json"), missing_ok=True)
             except GameSyncError:
                 pass
 
@@ -2685,7 +2717,7 @@ def after_game(game: Game, meta: dict, extra: list, cld_stats: dict | None, cld_
         except (GameSyncError, OSError, ValueError) as exc:
             log(f"{game.name}: couldn't add the cloud's achievements to {game.place}'s copy: {exc}")
     # 6. unlock last, so the other PC never sees the lock gone before the new saves
-    game.remote.delete(*game.r("lock.json"))
+    game.remote.delete(*game.r("lock.json"), missing_ok=True)
     log(f"{game.name}: sync after the game took {now() - end} s", echo=False)
     if game.launcher == "steam":
         n = count_unlocked(local_stats(game))
@@ -3111,7 +3143,7 @@ def cmd_unlock(args, cfg) -> int:
     if not lock:
         print(f"{game.name}: not locked")
         return 0
-    game.remote.delete(*game.r("lock.json"))
+    game.remote.delete(*game.r("lock.json"), missing_ok=True)
     print(f"{game.name}: removed lock from {lock.get('host')} ({human_time(lock.get('time'))})")
     return 0
 
@@ -3320,7 +3352,11 @@ def screenshots(game: "Game") -> list[dict]:
 
 def achievement_schema(game: "Game") -> list[dict]:
     """Every achievement of the game from Steam's local schema file (names, icons)."""
-    path = game.root / "appcache/stats" / f"UserGameStatsSchema_{game.app}.bin"
+    return schema_at(game.root, game.app)
+
+
+def schema_at(root: Path, app: str) -> list[dict]:
+    path = root / "appcache/stats" / f"UserGameStatsSchema_{app}.bin"
     if not path.exists():
         return []
     try:
@@ -4004,7 +4040,7 @@ def do_action(app: str, action: str, body: dict, cfg: dict) -> str:
             if not lk:
                 log(f"{game.name}: was not locked")
                 return
-            game.remote.delete(*game.r("lock.json"))
+            game.remote.delete(*game.r("lock.json"), missing_ok=True)
             log(f"{game.name}: removed lock from {lk.get('host')}")
 
         def setup():
