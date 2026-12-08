@@ -11,6 +11,8 @@ dashboard's update notice shows the first lines of its section.
   files in it are synced too. Before, it was refused with "is inside another folder you chose".
 - Messages of games with ": " in their name (like "Mafia: The Old Country") showed only the
   part after it.
+- Games that are in Hydra but not installed in Steam showed as "App <number>" in some messages
+  (like after "Remove from gamesync"); they use Hydra's name now.
 
 ## 0.24.0 — 2026-12-08
 

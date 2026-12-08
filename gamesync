@@ -1066,7 +1066,9 @@ class Game:
             self.emu_achievements = emu / "achievements.json"
             self.stats_bin = None
             if self.name.startswith("App "):
-                self.name = self.state().get("name") or hydra_titles().get(self.app) or self.name
+                self.name = self.state().get("name") or self.name
+        if self.name.startswith("App "):   # not installed in Steam here: Hydra may know its name
+            self.name = hydra_titles().get(self.app) or self.name
 
     @property
     def place(self) -> str:
