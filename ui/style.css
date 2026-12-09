@@ -695,17 +695,3 @@ body.wizard #main, body.wizard #foot { display: none; }
   .ev-row { grid-template-columns: 62px 10px 1fr; }
   .ev-row .pc { grid-column: 3; justify-self: start; }
 }
-
-/* v0.24: Hydra Launcher's copy of a game */
-.hy-tag { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 750;
-  line-height: 1.5; letter-spacing: .02em; vertical-align: 2px; flex: none;
-  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
-.hydra { display: grid; gap: 10px; padding: 12px; border-radius: 12px; border: 1px solid var(--line-soft); background: var(--surface); }
-.hydra .hy-head { display: flex; align-items: center; gap: 8px; }
-.hydra .hy-head .hy-tag { margin-left: 0; }
-.hydra .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.hydra .linkish { justify-self: start; }
-.hydra .hy-time { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line-soft); font-size: 13px; }
-.hydra .hy-time .btn { justify-self: start; }
-.other .thumb .placeholder { width: 100%; height: 100%; display: grid; place-items: center; font-weight: 750; color: var(--faint);
-  background: linear-gradient(135deg, var(--surface-3), var(--surface-2)); }

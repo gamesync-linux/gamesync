@@ -4,6 +4,18 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.25.0 — 2026-12-08
+
+- **Hydra Launcher support is removed.** gamesync is for Steam games again: no Hydra box, tag or
+  "Games in Hydra" list in the dashboard, no `--hydra` on the command line, no Hydra play time
+  transfer. Everything else from 0.24.x stays. Games you synced from Hydra keep their cloud
+  copy; to play them, use Steam.
+- **Achievements of Ubisoft games now reach Steam** (seen with Assassin's Creed Black Flag
+  Resynced). These games unlock through Ubisoft's system, never Steam's. When the game's Ubisoft
+  emulator (Goldberg UplayEmu) keeps a list of unlocks that uses Steam's achievement names,
+  gamesync counts them as this PC's achievements: it uploads them, and puts them into Steam's
+  file and CloudRedirect's copy.
+
 ## 0.24.2 — 2026-12-08
 
 - **Achievements could be wiped when CloudRedirect's copy of a game had none listed yet** (seen

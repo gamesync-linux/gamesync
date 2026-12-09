@@ -9,8 +9,6 @@ brings them back on your other PC.
 - ⏱️ **Playtime** — Steam's "Play time" follows you to the other PC, and the dashboard shows
   how long you played on each one ("21 h on Desktop · Omarchy, 7 h on Steam Deck").
 - 🛟 **Safe** — it keeps backups of your saves, and stops two PCs from overwriting each other.
-- 🐉 **Hydra Launcher too** — a game you play both in Steam and in Hydra is one game: the
-  same saves, achievements and playtime, and you choose when both have progress.
 - ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
   (ProtonDB), how rare each of your achievements is, and how long players usually play it.
 
@@ -366,52 +364,6 @@ never gets the dashboard's login token. The panel can only read status and run
 upload/download/unlock; restoring backups and setting up games stay in the dashboard. Set
 `"steam_button": false` to turn it off.
 
-## Hydra Launcher
-
-If you also play games through [Hydra Launcher](https://github.com/hydralauncher/hydra), gamesync
-keeps Hydra's copy of a game in step with Steam's (and with your other PCs). It's the same game
-in gamesync, with the same cloud folder; Hydra is just a second place on your PC.
-
-- **Nothing to set up in Hydra.** Hydra can't run `gamesync run`, so the gamesync service
-  watches for games Hydra starts (Hydra starts them with umu; gamesync tells them apart from
-  Steam's). The first time you play a gamesync game in Hydra, its Hydra copy is synced from then
-  on. Games that are only in Hydra are listed under **Games in Hydra** in the dashboard; press
-  **Sync** to add one.
-- **Before you play:** while the game is closed, the service brings Hydra's copy up to date
-  every couple of minutes (newer saves and achievements from Steam or another PC).
-- **After you play:** when the game closes, its saves, achievements and play time are uploaded,
-  like after `gamesync run`.
-- **Both changed?** If Steam's copy and Hydra's copy both have progress the other doesn't,
-  nothing is overwritten: the dashboard and the panel inside Steam ask which to keep, and the
-  other is kept as a backup in the cloud. Saves Hydra already had before you turned this on
-  count as progress too, so they're never lost.
-
-Where things are: Hydra's games carry a Steam emulator (Goldberg/GSE) that keeps what Steam
-would keep, inside Hydra's Wine prefix (`~/.config/hydralauncher/wine-prefixes/<APPID>`):
-
-| Steam | Hydra (Steam emulator) |
-|---|---|
-| `userdata/<account>/<APPID>/remote` | `…/AppData/Roaming/GSE Saves/<APPID>/remote` |
-| `appcache/stats/UserGameStats_….bin` | `…/AppData/Roaming/GSE Saves/<APPID>/achievements.json` (by name) |
-| Steam's play time | play time measured by gamesync (counts in the cloud, history and "by PC") |
-
-**Hydra's own play time.** Hydra counts play time in its library too. The Hydra box in a game's
-details shows that number next to gamesync's: **Send to Hydra** writes Steam's / the cloud's
-into Hydra's library, **Bring to gamesync** puts Hydra's into the cloud (then **Fix in Steam**
-puts it in Steam). It works for any game in Hydra's library, installed there or not, and only
-ever raises the number. Hydra has to be closed (it locks its library while open); the library
-(`~/.config/hydralauncher/hydra-db`) is backed up to `~/.local/state/gamesync/backups/hydra-db`
-before each write. This needs Node.js: gamesync uses the LevelDB module that comes with Hydra.
-
-Other save folders (Documents, AppData…) work in both prefixes. Achievements are merged both
-ways and never removed; Hydra's unlocks also reach Steam's library through CloudRedirect at
-the next Steam start. gamesync only reads Hydra's own files (for game names); it never writes
-to Hydra's database. If Hydra's own **Cloud save** is on for a game, turn it off there: two
-syncs on the same saves can step on each other.
-
-A game Hydra opens from the Steam library folder (`steamapps/common`) is started by Steam, not
-by Hydra, so that one counts as a Steam session.
-
 ## Commands
 
 ```
@@ -423,7 +375,6 @@ gamesync pull APPID        Download now         (--force: re-download even if up
 gamesync backup APPID NAME  Back up the saves under a name (never deleted by gamesync)
 gamesync resolve APPID cloud|local   Saves changed here and in the cloud: keep one
                            (the other is kept as a cloud backup)
-        … --hydra          push, pull and resolve for Hydra Launcher's copy of the game
 gamesync unlock APPID      Remove a lock left by a PC that crashed
 gamesync doctor            Check rclone, Steam folder, account, config
 gamesync ui                Open the dashboard  (--no-open: print the link)
@@ -481,12 +432,10 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
 | `watch_outside` | (optional) `false` stops watching for gamesync games started without `gamesync run` |
-| `hydra` | games whose [Hydra Launcher](#hydra-launcher) copy is synced on this PC |
-| `hydra_sync` | (optional) `false` turns off everything about Hydra Launcher |
 | `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |
 | `setup_done` | `false` shows the welcome page again |
 
-Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_HYDRA_DIR`, `GAMESYNC_HYDRA_LEVEL` (path to Hydra's `classic_level.node`), `GAMESYNC_NO_RC=1`
+Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_NO_RC=1`
 (don't use the service's fast engine).
 
 ## Safety
