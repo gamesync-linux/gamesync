@@ -735,6 +735,31 @@ class RunEndToEndTests(unittest.TestCase):
         self.assertEqual(watch.tick(), [])
         self.assertEqual(self.notes, [])
 
+    def test_steams_install_script_before_the_game_is_left_alone(self):
+        self.use_pc("pc-a")
+        script = {"42": [["/steam/steamrt64/reaper", "SteamLaunch", "AppId=42", "Install=1", "--",
+                          "/proton", "run", "/steam/legacycompat/iscriptevaluator.exe", "x.vdf"],
+                         ["C:\\Program Files (x86)\\Steam\\legacycompat\\iscriptevaluator.exe"]]}
+        procs = dict(script)
+        clock = [gs.now()]
+        watch = gs.OutsideSessions({"remote": str(self.cloud)}, lambda: ["42"], procs=lambda: procs)
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            self.assertEqual(watch.tick(), [])                         # install script: not the game
+            procs.clear()
+            procs["42"] = [["wineserver"]]                            # left over for a moment
+            clock[0] += 5
+            self.assertEqual(watch.tick(), [])
+            procs["42"] = [["/usr/bin/python3", "/x/gamesync", "run", "%command%"], ["Game.exe"]]
+            clock[0] += 3
+            self.assertEqual(watch.tick(), [])                         # then the real launch
+            procs.clear()
+            procs["42"] = [["/usr/bin/wine", "Game.exe"]]             # much later, really outside
+            clock[0] += gs.INSTALL_GRACE
+            self.assertEqual(watch.tick(), ["42"])
+        self.assertTrue(gs.install_script(script["42"][1:]))
+        self.assertFalse(gs.install_script([["reaper", "SteamLaunch", "AppId=42", "--", "Game.exe"]]))
+        gs.mark_running("42", False)
+
     # ---- v0.21: activity from both PCs
     def test_activity_shows_both_pcs(self):
         write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text({!r})"

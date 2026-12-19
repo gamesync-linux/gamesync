@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.25.0"
+VERSION = "0.25.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -2251,6 +2251,7 @@ def after_game(game: Game, meta: dict, extra: list, cld_stats: dict | None, cld_
 
 OUTSIDE_IGNORE = {"fossilize_replay", "gameoverlayui", "steamwebhelper"}   # not the game itself
 OUTSIDE_GRACE = 15   # seconds without the game's processes before the session counts as over
+INSTALL_GRACE = 30   # seconds after Steam's install script in which leftovers (wineserver) don't count
 
 
 def steam_game_procs(proc: Path = Path("/proc")) -> dict[str, list[list[str]]]:
@@ -2285,6 +2286,20 @@ def steam_game_procs(proc: Path = Path("/proc")) -> dict[str, list[list[str]]]:
     return out
 
 
+def install_script(cmdlines: list[list[str]]) -> bool:
+    """Steam is running the game's install script (first launch after an install or update).
+
+    Steam does that before the game, through its reaper (`SteamLaunch AppId=<app> Install=1`)
+    and Proton (`iscriptevaluator.exe`), without the Launch Options, so no `gamesync run` there.
+    """
+    for args in cmdlines:
+        if "SteamLaunch" in args and "Install=1" in args:
+            return True
+        if any(x.replace("\\", "/").rsplit("/", 1)[-1].lower() == "iscriptevaluator.exe" for x in args):
+            return True
+    return False
+
+
 def launched_by_gamesync(cmdlines: list[list[str]]) -> bool:
     """`gamesync run` is part of this launch (on its own command line or Steam's reaper's)."""
     for args in cmdlines:
@@ -2300,6 +2315,7 @@ class OutsideSessions:
     def __init__(self, cfg: dict, tracked, procs=steam_game_procs):
         self.cfg, self.tracked, self.procs = cfg, tracked, procs
         self.sessions: dict[str, dict] = {}
+        self.installing: dict[str, int] = {}   # app -> last time its install script was seen
 
     def tick(self) -> list[str]:
         """Returns the games whose session started or ended."""
@@ -2310,6 +2326,11 @@ class OutsideSessions:
         for app, cmds in procs.items():
             if app not in apps or launched_by_gamesync(cmds):
                 continue
+            if install_script(cmds):
+                self.installing[app] = t
+                continue
+            if app not in self.sessions and t - self.installing.get(app, 0) < INSTALL_GRACE:
+                continue   # what the install script left running; the game itself comes next
             if app in self.sessions:
                 self.sessions[app]["seen"] = t
             else:

@@ -4,6 +4,17 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.25.1 — 2026-12-19
+
+- **No more false "started without gamesync" after a game update.** On the first launch after an
+  install or update, Steam runs the game's install script before the game, without its Launch
+  Options. gamesync took that for the game started without it: it showed the warning and then
+  "game closed after 0 min" while the game was still starting. It now leaves the install script
+  alone.
+- **The gamesync badge on a game's page shows again for games whose art Steam now serves from a
+  new address** (seen with Assassin's Creed Black Flag Resynced). The button at the top of Steam
+  wasn't affected.
+
 ## 0.25.0 — 2026-12-08
 
 - **Hydra Launcher support is removed.** gamesync is for Steam games again: no Hydra box, tag or

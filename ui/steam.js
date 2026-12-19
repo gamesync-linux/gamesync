@@ -358,11 +358,13 @@
     return !!el.offsetParent;
   }
 
-  // The game shown on the page, from its hero art (steamloopback.host/assets/<app>/…), the
-  // same locale-independent trick Lumen uses. Shelves around it use other art types.
+  // The game shown on the page, from its hero art, the same locale-independent trick Lumen
+  // uses. Shelves around it use other art types. Steam serves the art from
+  // steamloopback.host/assets/<app>/… or, for some games, from
+  // /clientassets/libraryhero[blur]/<app>/….
   function pageApp() {
     var img = document.querySelector('img[src*="/library_hero"]') || document.querySelector('img[src*="/logo.png"]');
-    var m = img && String(img.src || "").match(/\/assets\/(\d+)\//);
+    var m = img && String(img.src || "").match(/\/(?:assets|clientassets\/[a-z_]+)\/(\d+)\//);
     return m ? m[1] : null;
   }
 
