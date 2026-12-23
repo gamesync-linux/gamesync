@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.25.2"
+VERSION = "0.25.3"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -3605,9 +3605,10 @@ def own_scope(argv: list[str]) -> list[str]:
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
 
 
-def xdg_open(target: str, what: str) -> None:
-    """Open a link with the desktop (browser, steam://). Failures are logged, not hidden."""
-    proc = subprocess.Popen(own_scope(["xdg-open", target]), stdin=subprocess.DEVNULL,
+def _spawn_desktop(argv: list[str], what: str) -> None:
+    """Start a desktop program in its own scope, with the desktop's display settings.
+    Failures are logged, not hidden."""
+    proc = subprocess.Popen(own_scope(argv), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=desktop_env(),
                             start_new_session=True)
 
@@ -3618,11 +3619,78 @@ def xdg_open(target: str, what: str) -> None:
             return   # still running: some openers stay open, that's fine
         if proc.returncode:
             tail = (err or b"").decode(errors="replace").strip().splitlines()[-1:] or ["no details"]
-            log(f"couldn't open {what} (xdg-open exit {proc.returncode}): {tail[0]}")
+            log(f"couldn't open {what} ({Path(argv[0]).name} exit {proc.returncode}): {tail[0]}")
     threading.Thread(target=watch, daemon=True, name="xdg-open").start()
 
 
+def xdg_open(target: str, what: str) -> None:
+    """Open a link with the desktop (browser, steam://)."""
+    _spawn_desktop(["xdg-open", target], what)
+
+
+def _desktop_exec(path: Path) -> list[str] | None:
+    """The Exec line of a .desktop file's main entry, split into words."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return None
+    main = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            main = line == "[Desktop Entry]"
+        elif main and line.startswith("Exec="):
+            try:
+                return shlex.split(line[5:])
+            except ValueError:
+                return None
+    return None
+
+
+def steam_link_command(link: str) -> list[str] | None:
+    """The command the desktop's steam:// handler runs for `link`, read from its .desktop file.
+
+    xdg-open can't be trusted with this: xdg-utils 1.2.1 checks the Exec program WITH its
+    quotes, so an entry like stm's `Exec="/home/me/.local/bin/steam" %U` looks missing and
+    it silently falls back to the next steam.desktop (the plain system Steam, without
+    SLSsteam/CloudRedirect). Here quotes are handled like a desktop launcher does."""
+    name = ""
+    try:
+        name = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/steam"],
+                              capture_output=True, text=True, timeout=5,
+                              env=desktop_env()).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not name.endswith(".desktop") or "/" in name:
+        name = "steam.desktop"
+    home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    dirs = [home] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    for d in dirs:
+        if not d.startswith("/"):
+            continue
+        argv = _desktop_exec(Path(d) / "applications" / name)
+        if not argv:
+            continue
+        exe = argv[0] if "/" in argv[0] else shutil.which(argv[0])
+        if not exe or not os.access(exe, os.X_OK):
+            continue   # like xdg-open: a missing program means "try the next folder"
+        out = [exe]
+        for word in argv[1:]:
+            if word in ("%u", "%U", "%f", "%F"):
+                out.append(link)
+            elif not re.fullmatch(r"%[a-zA-Z]", word):
+                out.append(word.replace("%%", "%"))
+        if link not in out:
+            out.append(link)
+        return out
+    return None
+
+
 def open_steam_link(link: str) -> None:
+    argv = steam_link_command(link)
+    if argv:
+        _spawn_desktop(argv, link)
+        return
     if not shutil.which("xdg-open"):
         raise GameSyncError("Can't control Steam here (xdg-open missing). Close Steam yourself.")
     xdg_open(link, link)

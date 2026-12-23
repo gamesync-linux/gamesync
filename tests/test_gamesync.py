@@ -2616,5 +2616,50 @@ class AchievementIconTests(unittest.TestCase):
             self.assertIsNone(gs.cached_icon("4530370", "c" * 40 + ".jpg"))
 
 
+class SteamLinkCommandTests(unittest.TestCase):
+    """steam:// must reach the launcher the desktop names, even when its Exec is quoted (stm)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.user, self.system = self.tmp / "user", self.tmp / "system"
+        for d in (self.user, self.system):
+            (d / "applications").mkdir(parents=True)
+        self.launcher = self.tmp / "bin with space" / "steam"
+        self.launcher.parent.mkdir()
+        self.launcher.write_text("#!/bin/sh\n")
+        self.launcher.chmod(0o755)
+        env = {"XDG_DATA_HOME": str(self.user), "XDG_DATA_DIRS": str(self.system)}
+        for patch in (mock.patch.dict(os.environ, env),
+                      mock.patch.object(gs, "desktop_env", lambda: dict(os.environ)),
+                      mock.patch.object(gs.subprocess, "run", side_effect=OSError)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def entry(self, where, exec_line):
+        (where / "applications" / "steam.desktop").write_text(
+            "[Desktop Entry]\nName=Steam\n" + exec_line + "\n\n[Desktop Action Library]\n"
+            "Exec=/wrong steam://open/games\n")
+
+    def test_quoted_exec_is_used(self):
+        self.entry(self.user, f'Exec="{self.launcher}" %U')
+        self.entry(self.system, "Exec=/bin/sh %U")
+        self.assertEqual(gs.steam_link_command("steam://open/games"),
+                         [str(self.launcher), "steam://open/games"])
+
+    def test_missing_program_falls_back_to_next_folder(self):
+        self.entry(self.user, 'Exec="/nowhere/steam" %U')
+        self.entry(self.system, f'Exec="{self.launcher}" -silent %F %i')
+        self.assertEqual(gs.steam_link_command("steam://exit"), [str(self.launcher), "-silent", "steam://exit"])
+
+    def test_nothing_found_uses_xdg_open(self):
+        self.assertIsNone(gs.steam_link_command("steam://exit"))
+        seen = []
+        with mock.patch.object(gs, "_spawn_desktop", lambda argv, what: seen.append(argv)), \
+                mock.patch.object(gs.shutil, "which", lambda name: "/usr/bin/" + name):
+            gs.open_steam_link("steam://exit")
+        self.assertEqual(seen, [["xdg-open", "steam://exit"]])
+
+
 if __name__ == "__main__":
     unittest.main()

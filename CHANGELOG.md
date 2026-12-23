@@ -4,6 +4,14 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.25.3 — 2026-12-23
+
+- **Steam opens again with your Steam setup after gamesync closes it** (Fix in Steam, Set up,
+  Restart Steam). gamesync reopened Steam through `xdg-open`, which skips a Steam shortcut whose
+  program path is in quotes (as stm writes it) and opens the plain system Steam instead,
+  without SLSsteam or CloudRedirect. gamesync now reads the shortcut itself and runs the same
+  program your app launcher does.
+
 ## 0.25.2 — 2026-12-23
 
 - **"Longest session" now means one sitting.** If a game is opened again within 15 minutes (it
