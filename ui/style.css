@@ -533,7 +533,7 @@ body.wizard #main, body.wizard #foot { display: none; }
 
 /* ---------- play history: one series (minutes per day), so one hue and no legend */
 .play { display: grid; gap: 12px; min-width: 0; }
-.play-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.play-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .play-main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
 .play.per-game .play-main { grid-template-columns: minmax(0, 1fr); }
 .pchart { padding: 12px 14px 10px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-soft); min-width: 0; }

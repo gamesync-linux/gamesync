@@ -200,6 +200,11 @@
     "Sessions": "Sessões",
     "this week": "nesta semana",
     "Longest session": "Sessão mais longa",
+    "Best day": "Melhor dia",
+    "Played in one go. If the game was opened again within 15 minutes, it counts as the same session.":
+      "Jogado de uma vez. Se o jogo foi aberto de novo em até 15 minutos, conta como a mesma sessão.",
+    "The day you played the most, all sessions together": "O dia em que você mais jogou, somando todas as sessões",
+    "{n} runs, less than 15 min apart": "{n} partes, com menos de 15 min entre elas",
     "last 30 days": "últimos 30 dias",
     "{d}: not played": "{d}: não jogou",
     "Not played": "Não jogou",

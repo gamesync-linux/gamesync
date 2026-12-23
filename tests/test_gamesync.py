@@ -1061,8 +1061,25 @@ class PlayHistoryTests(unittest.TestCase):
         # a day without play keeps yesterday's streak alive until tomorrow
         h2 = gs.play_history([("1", "Alpha", game_a)], t=self.at(-1, 20))
         self.assertEqual((h2["streak"], h2["played_today"]), (2, False))
+        self.assertEqual((h["best_day"]["date"], h["best_day"]["minutes"]), ("2026-11-30", 120))
         empty = gs.play_history([])
-        self.assertEqual((empty["since"], empty["week"], empty["longest"], empty["top"]), (0, 0, None, None))
+        self.assertEqual((empty["since"], empty["week"], empty["longest"], empty["top"], empty["best_day"]),
+                         (0, 0, None, None, None))
+
+    def test_history_joins_restarts_into_one_session(self):
+        t = self.at(0, 23)
+        cld = {"pcs": {"p1": {"name": "desk"}}, "sessions": [
+            {"start": self.at(0, 10), "seconds": 2 * 3600, "pc": "p1"},        # 10:00-12:00
+            {"start": self.at(0, 12, 5), "seconds": 3600, "pc": "p1"},         # restarted 5 min later
+            {"start": self.at(0, 18), "seconds": 3600, "pc": "p1"}]}           # evening: a new session
+        h = gs.play_history([("1", "Alpha", cld)], t=t)
+        self.assertEqual([(r["seconds"], r["parts"]) for r in h["recent"]], [(3600, 1), (3 * 3600, 2)])
+        self.assertEqual(h["longest"]["seconds"], 3 * 3600)                    # the break isn't counted
+        self.assertEqual(h["week_sessions"], 2)
+        self.assertEqual(h["best_day"]["minutes"], 4 * 60)                     # whole day, both sessions
+        other_pc = {"sessions": [{"start": self.at(0, 10), "seconds": 600, "pc": "a"},
+                                 {"start": self.at(0, 10, 12), "seconds": 600, "pc": "b"}]}
+        self.assertEqual(len(gs.play_history([("1", "A", other_pc)], t=t)["recent"]), 2)
 
 
 MANIFEST_SAMPLE = """---

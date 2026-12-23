@@ -49,7 +49,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.25.1"
+VERSION = "0.25.2"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1869,6 +1869,26 @@ def game_sessions(cld: dict) -> list[dict]:
     return out
 
 
+SESSION_JOIN = 15 * 60     # the same game opened again this soon on the same PC = one session
+
+
+def join_sessions(sessions: list[dict]) -> list[dict]:
+    """Glue runs of one game that are only a short break apart (the game crashed or was
+    restarted) into one session, so "Longest session" means one sitting. "seconds" stays
+    the time actually played; the break isn't counted."""
+    out: list[dict] = []
+    for ses in sessions:   # oldest first
+        last = out[-1] if out else None
+        if last and last["pc"] == ses["pc"] and \
+                0 <= ses["start"] - (last["start"] + last["span"]) <= SESSION_JOIN:
+            last["seconds"] += ses["seconds"]
+            last["span"] = ses["start"] + ses["seconds"] - last["start"]
+            last["parts"] += 1
+        else:
+            out.append({**ses, "span": ses["seconds"], "parts": 1})
+    return out
+
+
 def _day(ts: int) -> _dt.date:
     return _dt.datetime.fromtimestamp(ts).date()
 
@@ -1884,13 +1904,15 @@ def play_history(games: list, days: int = 30, t: int | None = None) -> dict:
     recent, since = [], 0
     for app, name, cld in games:
         pcs = (cld or {}).get("pcs") or {}
-        for ses in game_sessions(cld or {}):
-            start, end = ses["start"], ses["start"] + ses["seconds"]
-            since = min(since or start, start)
+        raw = game_sessions(cld or {})
+        for ses in join_sessions(raw):
+            since = min(since or ses["start"], ses["start"])
             pc = pcs.get(ses["pc"]) if isinstance(pcs.get(ses["pc"]), dict) else {}
-            recent.append({"app": app, "name": name, "start": start, "seconds": ses["seconds"],
+            recent.append({"app": app, "name": name, "start": ses["start"], "seconds": ses["seconds"],
+                           "parts": ses["parts"],
                            "pc": str(pc.get("name") or ""), "device": str(pc.get("device") or "")})
-            cur = start
+        for ses in raw:   # daily totals from the real runs, so breaks don't count
+            cur, end = ses["start"], ses["start"] + ses["seconds"]
             while cur < end:
                 d = _day(cur)
                 nxt = int(_dt.datetime.combine(d + _dt.timedelta(days=1), _dt.time()).timestamp())
@@ -1923,11 +1945,12 @@ def play_history(games: list, days: int = 30, t: int | None = None) -> dict:
     recent.sort(key=lambda r: -r["start"])
     window = [r for r in recent if _day(r["start"]) >= first]
     longest = max(window, key=lambda r: r["seconds"]) if window else None
+    best = max((d for d in reversed(out_days) if d["minutes"]), key=lambda d: d["minutes"], default=None)  # tie: newest
     return {"days": out_days, "week": total(0, 6) // 60, "prev_week": total(7, 13) // 60,
             "week_sessions": sum(1 for r in recent if _day(r["start"]) > today - _dt.timedelta(days=7)),
             "streak": streak, "played_today": today in played_days,
             "top": {"app": top[0], "name": names.get(top[0], top[0]), "minutes": top[1] // 60} if top else None,
-            "longest": longest, "recent": recent[:20], "since": since}
+            "longest": longest, "best_day": best, "recent": recent[:20], "since": since}
 
 
 def playtime_by_pc(cld: dict, total_minutes: int) -> dict:

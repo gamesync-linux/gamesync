@@ -511,7 +511,19 @@ function playStats(hist, perGame) {
     tile("Sessions", String(hist.week_sessions), "this week"),
     tile("Longest session", L ? dur(Math.floor(L.seconds / 60)) : "—",
       L ? (perGame ? fmtDate.format(new Date(L.start * 1000)) : `${L.name} · ${fmtDate.format(new Date(L.start * 1000))}`) : "last 30 days",
-      L ? `${L.name}, ${fmtFull.format(new Date(L.start * 1000))}${L.pc ? ` on ${L.pc}` : ""}` : null));
+      [L ? `${L.name}, ${fmtFull.format(new Date(L.start * 1000))}${L.pc ? ` on ${L.pc}` : ""}` : null,
+        "Played in one go. If the game was opened again within 15 minutes, it counts as the same session."]
+        .filter(Boolean).map(T).join("\n")),
+    bestDayTile(hist.best_day, perGame, tile));
+}
+
+function bestDayTile(B, perGame, tile) {
+  if (!B) return tile("Best day", "—", "last 30 days", T("The day you played the most, all sessions together"));
+  const day = fmtDate.format(dateOf(B.date));
+  const sub = perGame ? day : `${day} · ${B.games.length > 1 ? T(plural(B.games.length, "game")) : B.games[0].name}`;
+  const games = B.games.map((g) => `${g.name} ${dur(g.minutes)}`).join(", ");
+  return tile("Best day", dur(B.minutes), sub,
+    [`${fmtDayLong.format(dateOf(B.date))}: ${games}`, T("The day you played the most, all sessions together")].join("\n"));
 }
 
 // one series (minutes per day), so no legend: the title names it
@@ -562,7 +574,8 @@ function sessionList(hist, perGame) {
         `${fmtDayLong.format(new Date(r.start * 1000))}, ${fmtTime.format(new Date(r.start * 1000))}`),
       perGame ? null : h("span.sg", { title: r.name }, r.name),
       h("span.sp", r.pc ? `${r.pc}${r.device ? ` · ${r.device}` : ""}` : ""),
-      h("b", dur(Math.floor(r.seconds / 60))))));
+      h("b", r.parts > 1 ? { title: T(`${r.parts} runs, less than 15 min apart`) } : null,
+        dur(Math.floor(r.seconds / 60))))));
     if (more) more.textContent = T(open ? "Show fewer" : `Show all ${all.length}`);
   };
   if (more) more.addEventListener("click", () => { open = !open; fill(); });

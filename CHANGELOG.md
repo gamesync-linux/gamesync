@@ -4,6 +4,14 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.25.2 — 2026-12-23
+
+- **"Longest session" now means one sitting.** If a game is opened again within 15 minutes (it
+  crashed or you restarted it), the runs count as one session, in the tile and in Recent
+  sessions. Hover a session to see how many runs it had.
+- **New "Best day" tile** next to it: the day you played the most, all sessions together, so a
+  long day split into an afternoon and an evening session shows up too.
+
 ## 0.25.1 — 2026-12-19
 
 - **No more false "started without gamesync" after a game update.** On the first launch after an
