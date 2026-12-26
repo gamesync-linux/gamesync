@@ -4,6 +4,12 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.26.1 — 2026-12-26
+
+- **Old cloud backups are cleaned up again.** When Google Drive refused to delete one old backup
+  (error 403: a file in it was made by another app), gamesync stopped there, so newer old backups
+  piled up in the cloud. It now skips that one and deletes the rest.
+
 ## 0.26.0 — 2026-12-26
 
 - **New "Send to Hydra" button** (shown when Hydra Launcher 5 is installed, also `gamesync hydra`).

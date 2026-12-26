@@ -414,6 +414,24 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(rem.calls[1], ("purge", "42/backups/20260101-000000"))
         self.assertEqual(len(rem.dirs), 2)
 
+    def test_backup_that_cant_be_deleted_doesnt_stop_the_others(self):
+        olds = ["20260101-000000-rev1", "20260102-000000-rev2", "20260103-000000-rev3", "20260104-000000-rev4"]
+        for error, left in (("googleapi: Error 403: appNotAuthorizedToChild", [olds[0], olds[3]]),
+                            ("no route to host", olds)):          # offline: no more tries now
+            rem = FakeRemote(olds)
+            real, tried = rem.purge, []
+
+            def purge(*parts):
+                tried.append(parts[-1])
+                if parts[-1] == olds[0]:
+                    raise gs.GameSyncError(error)
+                real(*parts)
+            rem.purge = purge
+            gs.backup_cloud_saves(FakeGame(rem), 5)                 # must not raise
+            self.assertEqual(rem.dirs[:-1], left)
+            self.assertTrue(rem.dirs[-1].endswith("-rev5"))
+            self.assertEqual(len(tried), 3 if "403" in error else 1)
+
 
 class SafetyHelperTests(unittest.TestCase):
     """v0.18: both PCs changed the saves / an upload that deletes most cloud files."""

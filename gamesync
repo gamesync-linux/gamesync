@@ -50,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.26.0"
+VERSION = "0.26.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1367,6 +1367,19 @@ def shrinks(meta: dict, files: int, size: int) -> bool:
     return cf - files >= 2 and files * 2 <= cf and size * 2 <= cb
 
 
+def prune_backups(game: "Game", olds: list[str]) -> None:
+    """Delete old cloud backups. Never fails: this is only tidying up, the new backup is already
+    there. Google Drive refuses (403) a folder holding a file that another app put there, for
+    example one made with a different rclone setup; that backup is skipped and the rest still go."""
+    for old in olds:
+        try:
+            game.remote.purge(*game.r("backups", old))
+        except GameSyncError as exc:
+            log(f"{game.name}: couldn't delete the old backup {old}: {exc}", echo=False)
+            if "403" not in str(exc):
+                return   # offline or similar: try again after the next backup
+
+
 KEEP_KEPT = 10   # kept copies (from choosing between two changed saves) per game
 
 
@@ -1389,8 +1402,7 @@ def keep_copy(game: "Game", side: str, meta: dict, extra: list[dict]) -> str:
         if extra:
             push_extra(game, extra, dest=dest + ["extra"])
     kept = sorted(d for d in game.remote.list_dirs(*game.r("backups")) if "-kept-" in d)
-    for old in kept[:-KEEP_KEPT]:
-        game.remote.purge(*game.r("backups", old))
+    prune_backups(game, kept[:-KEEP_KEPT])
     return name
 
 
@@ -1672,8 +1684,7 @@ def backup_cloud_saves(game: Game, rev: int, size: int | None = None) -> None:
     keep = backups_to_keep(game.cfg, int(size or 0))
     dirs = sorted(d for d in dirs + [name]                         # kept and named copies stay
                   if "-kept-" not in d and not d.endswith("-named"))
-    for old in dirs[:-keep] if keep > 0 else dirs:
-        game.remote.purge(*game.r("backups", old))
+    prune_backups(game, dirs[:-keep] if keep > 0 else dirs)
 
 
 def cloud_stats(game: Game) -> dict:
