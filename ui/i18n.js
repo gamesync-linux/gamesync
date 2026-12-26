@@ -11,6 +11,23 @@
   "use strict";
 
   var PT = {
+    // ---------- Hydra Launcher
+    "Give Hydra the playtime and achievements you have in Steam. Nothing comes back from Hydra.": "Passa para o Hydra o tempo de jogo e as conquistas que você tem na Steam. Nada volta do Hydra.",
+    "Send to Hydra": "Enviar para o Hydra",
+    "Send to Hydra?": "Enviar para o Hydra?",
+    "Hydra is up to date": "O Hydra está em dia",
+    "Hydra gets Steam's numbers for these games. Its library is backed up first.": "O Hydra recebe os números da Steam nestes jogos. Antes é feito um backup da biblioteca dele.",
+    "Hydra already has Steam's playtime and achievements.": "O Hydra já tem o tempo de jogo e as conquistas da Steam.",
+    "Hydra already has Steam's playtime and achievements": "O Hydra já tem o tempo de jogo e as conquistas da Steam",
+    "Hydra is open. Close it first (also its icon next to the clock).": "O Hydra está aberto. Feche ele primeiro (também o ícone perto do relógio).",
+    "Hydra's library couldn't be read. Open Hydra once, close it and try again.": "Não deu para ler a biblioteca do Hydra. Abra o Hydra uma vez, feche e tente de novo.",
+    "Hydra Launcher 5 wasn't found on this PC": "O Hydra Launcher 5 não foi encontrado neste PC",
+    "Sent to Hydra: {n} game. Open Hydra to see it.": "Enviado para o Hydra: {n} jogo. Abra o Hydra para ver.",
+    "Sent to Hydra: {n} games. Open Hydra to see it.": "Enviado para o Hydra: {n} jogos. Abra o Hydra para ver.",
+    "Sent to Hydra: playtime {a} -> {b}, achievements {n} -> {m}": "Enviado para o Hydra: tempo de jogo {a} -> {b}, conquistas {n} -> {m}",
+    "Sent to Hydra: playtime {a} -> {b}": "Enviado para o Hydra: tempo de jogo {a} -> {b}",
+    "Sent to Hydra: achievements {n} -> {m}": "Enviado para o Hydra: conquistas {n} -> {m}",
+
     // ---------- times and amounts
     "never": "nunca",
     "just now": "agora mesmo",

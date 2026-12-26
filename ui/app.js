@@ -652,6 +652,35 @@ function renderChecks(o) {
     h("span", "Log: ~/.local/state/gamesync/gamesync.log"));
 }
 
+// ---------- Hydra Launcher: Steam's playtime and achievements -> Hydra's library (one way)
+function hydraBox(v) {
+  return new Promise((resolve) => {
+    const dlg = $("#confirm");
+    const change = (what, a, b) => (a === b ? null : h("span", h("em", what), ` ${a} → `, h("b", b)));
+    dlg.replaceChildren(...[
+      h("h3", v.games.length ? "Send to Hydra?" : "Hydra is up to date"),
+      h("p", v.games.length ? "Hydra gets Steam's numbers for these games. Its library is backed up first." :
+        "Hydra already has Steam's playtime and achievements."),
+      v.games.length ? h("ul.hydra-list", ...v.games.map((g) => h("li", h("strong", g.name),
+        change("Playtime", hours(g.hours[0]), hours(g.hours[1])),
+        change("Achievements", String(g.achievements[0]), String(g.achievements[1]))))) : null,
+      v.games.length && v.open ? h("p.hint", "Hydra is open. Close it first (also its icon next to the clock).") : null,
+      h("div.row",
+        h("button.btn", { type: "button", onclick: () => dlg.close("no") }, v.games.length ? "Cancel" : "Close"),
+        v.games.length ? h("button.btn.primary", { type: "button", onclick: () => dlg.close("yes") }, "Send to Hydra") : null)].filter(Boolean));
+    dlg.onclose = () => resolve(dlg.returnValue === "yes");
+    dlg.returnValue = "";
+    dlg.showModal();
+  });
+}
+
+async function sendToHydra(btn) {
+  const v = await run(btn, () => api("/api/hydra"));
+  if (!v || !await hydraBox(v)) return;
+  const r = await run(btn, () => api("/api/hydra/send", {}));
+  if (r) toast(r.message);
+}
+
 async function refresh(force = false) {
   try {
     if (force) await api("/api/refresh", {});
@@ -663,6 +692,7 @@ async function refresh(force = false) {
     }
     renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
+    $("#hydra-block").hidden = !overview.hydra;
     tick();
   } catch (e) {
     if (e.message !== "Not signed in") $("#updated").textContent = T("Offline — retrying");
@@ -1479,6 +1509,7 @@ $("#activity").addEventListener("click", (e) => { if (e.target === e.currentTarg
 
 // ---------- start
 $("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));
+$("#hydra-send").addEventListener("click", (e) => sendToHydra(e.currentTarget));
 $("#detail").addEventListener("close", () => { openApp = null; });
 $("#detail").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 20000);

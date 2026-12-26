@@ -4,6 +4,28 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.26.0 — 2026-12-26
+
+- **New "Send to Hydra" button** (shown when Hydra Launcher 5 is installed, also `gamesync hydra`).
+  Hydra opens your Steam games through Steam, but doesn't know their Steam playtime and older
+  achievements unless the connected account bought them. This gives it Steam's numbers, one way:
+  nothing comes back from Hydra. Steam's playtime always wins; games never played in Steam keep
+  Hydra's. It shows what will change first, needs Hydra closed, and backs its library up.
+- **Achievements from the Goldberg Steam emulator now reach Steam** (seen with Onimusha: Way of
+  the Sword). Such a game never reports to the real Steam; the emulator keeps the unlocks in
+  `GSE Saves/<appid>`. gamesync reads them after each game, uploads them and gives them to
+  Steam. The emulator only records unlocks when `steam_settings/achievements.json` lists the
+  game's achievements.
+- **Losing a game's only save no longer reaches the cloud.** Uploads that would delete most of the
+  cloud saves were held only when at least 2 files were missing. A game with one real save and a
+  tiny extra file slipped through. Now one missing file is enough when 5% of the size or less
+  is left.
+- **Reopening a game right after a session without gamesync is safe.** If it was opened again
+  with gamesync while the service was still finishing the last session, the service uploaded
+  saves the game was using, removed the new session's lock, and both uploads got the same
+  version number. Now the new session uploads the saves of both, or waits for an upload that
+  already started.
+
 ## 0.25.3 — 2026-12-23
 
 - **Steam opens again with your Steam setup after gamesync closes it** (Fix in Steam, Set up,

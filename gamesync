@@ -26,6 +26,7 @@ import io
 import contextlib
 import copy
 import datetime as _dt
+import fcntl
 import json
 import os
 import re
@@ -49,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.25.3"
+VERSION = "0.26.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -122,10 +123,43 @@ def mark_running(app: str, on: bool) -> None:
         if on:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(str(os.getpid()))
-        else:
+        elif path.read_text().strip() == str(os.getpid()):   # not another launch's note
             path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+SYNC_WAIT = 300   # seconds `gamesync run` waits for the last session's upload to finish
+
+
+@contextlib.contextmanager
+def syncing_here(app: str, wait: float = 0):
+    """One sync around a game at a time on this PC. `gamesync run` (before the game) and the
+    service (after a game started without gamesync) are separate programs, and the cloud's lock
+    only keeps other PCs out. Yields False if the other one is still busy after `wait` seconds.
+    The kernel frees it if its owner dies."""
+    try:
+        path = STATE_DIR / "syncing" / app
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a")
+    except OSError:
+        yield True   # no place for the file: sync anyway, as before
+        return
+    with fh:
+        got, end, told = False, time.monotonic() + wait, False
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    break
+            if not told:
+                log(f"{app}: waiting for the last session's upload to finish")
+                told = True
+            time.sleep(0.2)
+        yield got   # closing the file frees it
 
 
 def games_running() -> list[str]:
@@ -1322,10 +1356,14 @@ def both_changed(game: "Game", meta: dict, extra: list[dict]) -> bool:
 def shrinks(meta: dict, files: int, size: int) -> bool:
     """An upload that would delete most of the cloud saves: at least 2 files fewer, and half
     the files or less AND half the size or less. A game that renames or merges save files
-    keeps about the same size, so it doesn't trip this; files deleted by mistake do."""
+    keeps about the same size, so it doesn't trip this; files deleted by mistake do.
+    One file fewer is enough when almost nothing is left (5% of the size): the game's only
+    real save is gone and just a small settings file stayed (Onimusha: Way of the Sword)."""
     cf, cb = meta.get("files"), meta.get("bytes")
     if not isinstance(cf, int) or not isinstance(cb, int):
         return False   # uploaded by gamesync < 0.18: counts unknown until the next upload
+    if cf - files >= 1 and size * 20 <= cb:
+        return True
     return cf - files >= 2 and files * 2 <= cf and size * 2 <= cb
 
 
@@ -1650,14 +1688,14 @@ def cloud_stats(game: Game) -> dict:
 
 
 def local_stats(game: Game) -> dict:
-    """This PC's achievements in Steam's form: Steam's own file, plus what a Ubisoft emulator in
-    the game's prefix recorded."""
+    """This PC's achievements in Steam's form: Steam's own file, plus what a Steam or Ubisoft
+    emulator in the game's prefix recorded."""
     stats = steam_stats(game)
-    upc = upc_unlocks(game)
-    if upc:
-        schema = achievement_schema(game)
-        if schema:
-            stats = merge_stats(stats, stats_from_names(schema, upc))
+    found = [u for u in (upc_unlocks(game), gse_unlocks(game)) if u]
+    schema = achievement_schema(game) if found else []
+    if schema:
+        for unlocks in found:
+            stats = merge_stats(stats, stats_from_names(schema, unlocks))
     return stats
 
 
@@ -1698,6 +1736,30 @@ def upc_unlocks(game: Game) -> dict[str, int]:
     return out
 
 
+# A game fixed with the Goldberg Steam emulator (Onimusha: Way of the Sword) never talks to the
+# real Steam. When its steam_settings/achievements.json lists the game's achievements, the emulator
+# keeps the unlocks in <save folder>/<appid>/achievements.json, by Steam's API name:
+# {"ACHIEVEMENT_001": {"earned": true, "earned_time": <unix>}}.
+GSE_SAVES = ("GSE Saves", "Goldberg SteamEmu Saves")
+
+
+def gse_unlocks(game: Game) -> dict[str, int]:
+    """{Steam API name: unlock time} from a Goldberg Steam emulator in this game's prefix."""
+    appdata = extra_roots(game).get("winAppData")
+    out: dict[str, int] = {}
+    for sub in GSE_SAVES if appdata else ():
+        try:
+            d = json.loads((appdata / sub / game.app / "achievements.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for name, e in d.items() if isinstance(d, dict) else ():
+            if isinstance(e, dict) and e.get("earned") in (1, "1", "true"):
+                t = e.get("earned_time")
+                t = int(t) if isinstance(t, (int, float)) and t > 0 else now()
+                out[name] = min(t, out.get(name, t))
+    return out
+
+
 def push_stats(game: Game, cld: dict | None = None) -> None:
     """Upload local ∪ cloud achievements. Safe while Steam runs (only reads local).
     `cld`: cloud achievements read earlier, to save a download."""
@@ -1718,7 +1780,7 @@ def restore_stats(game: Game) -> None:
     if not cld and not loc:
         return
     merged = merge_stats(loc, cld)
-    if merged != steam_stats(game):   # loc may hold a Ubisoft emulator's unlocks Steam lacks
+    if merged != steam_stats(game):   # loc may hold an emulator's unlocks Steam lacks
         backup_local(game.stats_bin, f"{game.app}-stats")
         write_atomic(game.stats_bin, stats_to_bin(merged))
         log(f"{game.name}: restored achievements ({count_unlocked(merged)} unlocked)")
@@ -2160,6 +2222,11 @@ def cmd_run(args, cfg) -> int:
     bg = ThreadPoolExecutor(max_workers=1)   # cloud backup while the game runs
     backup = None
     lock_checked = False
+    # the service may still be uploading a session of this game started without gamesync: what
+    # it writes has to be there before we read the cloud, or both upload the same revision
+    gate = syncing_here(app, SYNC_WAIT)
+    if not gate.__enter__():
+        log(f"{game.name}: the last session's upload is taking too long; not waiting any more")
     try:
         # 1. read everything we need at once
         lock, meta, cld_stats, cld_play, extra = parallel(
@@ -2197,6 +2264,8 @@ def cmd_run(args, cfg) -> int:
                 game.remote.delete(*game.r("lock.json"), missing_ok=True)
             except GameSyncError:
                 pass
+    finally:
+        gate.__exit__(None, None, None)
 
     start = now()
     mark_running(app, True)   # the service reads the cloud less while this is here
@@ -2362,7 +2431,7 @@ class OutsideSessions:
         for app, sess in list(self.sessions.items()):
             if app in procs and not launched_by_gamesync(procs[app]):
                 continue
-            if t - sess["seen"] < OUTSIDE_GRACE:
+            if app not in procs and t - sess["seen"] < OUTSIDE_GRACE:
                 continue
             del self.sessions[app]
             self.end(app, sess, t)
@@ -2407,8 +2476,18 @@ class OutsideSessions:
         log(f"{game.name}: game closed (started without gamesync) after {(end - sess['start']) // 60} min",
             echo=False)
         try:
-            after_game(game, sess["meta"], sess["extra"], sess["cld_stats"], sess["cld_play"],
-                       sess["base"], sess["start"], end)
+            with syncing_here(app) as ours:
+                # Opened again through `gamesync run` already? Then the game is writing its saves
+                # right now and the cloud's lock is that session's: it uploads the saves of both
+                # when it closes. Looked up again here because the list from tick() may be old.
+                if not ours or launched_by_gamesync(self.procs().get(app, [])):
+                    log(f"{game.name}: already open again with gamesync, which uploads the saves "
+                        "when it closes", echo=False)
+                    follow_playtime(app, push_session_playtime(game, sess["base"], sess["start"], end,
+                                                               sess["cld_play"]))
+                    return
+                after_game(game, sess["meta"], sess["extra"], sess["cld_stats"], sess["cld_play"],
+                           sess["base"], sess["start"], end)
         except GameSyncError as exc:
             record(game, "failed", f"Upload failed: {exc}", "err", cloud=False)
             notify(f"{game.name}: upload failed", f"Your saves are safe on this PC. {exc}", urgent=True)
@@ -3249,6 +3328,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
+            "hydra": hydra_installed(),
             "needs": needs_you(games, checks),
             "update": update_status(cfg), "history": play_history(played),
             "lang": cfg.get("lang") if cfg.get("lang") in ("en", "pt") else "auto",
@@ -3399,6 +3479,461 @@ def do_fix(fix: str, cfg: dict) -> str:
         return (f"Added {added} achievement{'s' * (added != 1)} to CloudRedirect's copy."
                 if added else "CloudRedirect's copy was already up to date.")
     raise GameSyncError("Unknown fix")
+
+
+# --------------------------------------------------------------------------- Hydra Launcher
+#
+# One way only: Steam -> Hydra. Hydra 5 opens games that are in the Steam library through Steam,
+# but its library doesn't know their Steam playtime and older achievements unless the game was
+# bought on the connected Steam account (those Hydra imports by itself, so they are left alone).
+#
+# * Playtime: "!games!steam:<appid>" in Hydra's database (LevelDB, hydra-db/) is JSON with
+#   "playTimeInMilliseconds". Steam's number always wins. A game Steam has no time for is skipped:
+#   its time was played in Hydra. Hydra's account sync keeps the higher of its server's and this
+#   number, so a raise stays, but a lower number can come back.
+# * Achievements: Hydra looks for a Steam emulator's files in the game's Wine prefix, so the game
+#   gets "winePrefixPath" = Steam's (what Hydra itself writes when it opens the game). From
+#   Steam's own files Hydra only takes unlocks newer than its own start. The older ones are given
+#   to it as an emulator-style achievements.json that the game itself never reads.
+#
+# The database is only read and written while Hydra is closed (it holds a lock on hydra-db/LOCK),
+# and copied to the local backups before every write. Checked against rusty-leveldb 4.0.2, the
+# library Hydra 5.0.4 uses.
+
+HYDRA_DIR = Path(os.environ.get("HYDRA_USER_DATA") or
+                 Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hydralauncher-native")
+HYDRA_GAMES = b"!games!steam:"
+HYDRA_OPEN = "Hydra is open. Close it first (also its icon next to the clock)."
+HYDRA_BROKEN = "Hydra's library couldn't be read. Open Hydra once, close it and try again."
+HYDRA_UNLOCKS = "AppData/Roaming/EMPRESS/remote"   # in the prefix; gamesync itself never reads it
+LDB_BLOCK = 32768                                  # LevelDB log files are cut in blocks of this size
+
+
+def _crc32c_table() -> list[int]:
+    out = []
+    for n in range(256):
+        for _ in range(8):
+            n = (n >> 1) ^ (0x82F63B78 if n & 1 else 0)
+        out.append(n)
+    return out
+
+
+_CRC32C = _crc32c_table()
+
+
+def ldb_crc(data: bytes) -> int:
+    """LevelDB's masked CRC-32C."""
+    crc, table = 0xFFFFFFFF, _CRC32C
+    for b in data:
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    crc ^= 0xFFFFFFFF
+    return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def _varint(b: bytes, p: int) -> tuple[int, int]:
+    out = shift = 0
+    while True:
+        c = b[p]
+        p += 1
+        out |= (c & 0x7F) << shift
+        if c < 0x80:
+            return out, p
+        shift += 7
+
+
+def _to_varint(n: int) -> bytes:
+    out = bytearray()
+    while n >= 0x80:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _slice(b: bytes, p: int) -> tuple[bytes, int]:
+    """A length-prefixed string."""
+    n, p = _varint(b, p)
+    if p + n > len(b):
+        raise ValueError("cut short")
+    return b[p:p + n], p + n
+
+
+def snappy_unpack(b: bytes) -> bytes:
+    size, p = _varint(b, 0)
+    out = bytearray()
+    while p < len(b):
+        tag = b[p]
+        p += 1
+        kind = tag & 3
+        if kind == 0:   # literal bytes
+            n = tag >> 2
+            if n >= 60:
+                extra = n - 59
+                n = int.from_bytes(b[p:p + extra], "little")
+                p += extra
+            out += b[p:p + n + 1]
+            p += n + 1
+            continue
+        if kind == 1:
+            n, off = (tag >> 2 & 7) + 4, (tag >> 5) << 8 | b[p]
+            p += 1
+        else:
+            width = 2 if kind == 2 else 4
+            n, off = (tag >> 2) + 1, int.from_bytes(b[p:p + width], "little")
+            p += width
+        if not 0 < off <= len(out):
+            raise ValueError("bad snappy data")
+        start = len(out) - off
+        for i in range(n):   # may overlap what it is writing
+            out.append(out[start + i])
+    if len(out) != size:
+        raise ValueError("bad snappy data")
+    return bytes(out)
+
+
+def _ldb_block(data: bytes, off: int, size: int):
+    """(key, value) pairs of a table's block."""
+    kind = data[off + size]
+    b = data[off:off + size]
+    if kind == 1:
+        b = snappy_unpack(b)
+    elif kind != 0:
+        raise ValueError(f"block compression {kind}")
+    end = len(b) - 4 - 4 * struct.unpack("<I", b[-4:])[0]
+    p, key = 0, b""
+    while p < end:
+        shared, p = _varint(b, p)
+        fresh, p = _varint(b, p)
+        n, p = _varint(b, p)
+        key = key[:shared] + b[p:p + fresh]
+        p += fresh
+        yield key, b[p:p + n]
+        p += n
+
+
+def ldb_table(data: bytes, first: bytes, end: bytes):
+    """(user key, sequence, type, value) of a table file's entries with first <= key < end."""
+    foot = data[-48:]
+    if len(foot) < 48 or foot[-8:] != bytes.fromhex("57fb808b247547db"):
+        raise ValueError("not a LevelDB table")
+    p = 0
+    for _ in range(2):   # the metaindex block, not needed
+        _, p = _varint(foot, p)
+    off, p = _varint(foot, p)
+    size, p = _varint(foot, p)
+    for last, handle in _ldb_block(data, off, size):
+        if last[:-8] < first:   # `last` is >= every key in its block
+            continue
+        o, q = _varint(handle, 0)
+        n, _ = _varint(handle, q)
+        for k, v in _ldb_block(data, o, n):
+            user, tail = k[:-8], int.from_bytes(k[-8:], "little")
+            if user >= end:
+                return
+            if user >= first:
+                yield user, tail >> 8, tail & 0xFF, v
+
+
+def ldb_records(data: bytes) -> list[bytes]:
+    """The records of a log or manifest file. ValueError when it doesn't end cleanly."""
+    out, p, part = [], 0, None
+    while p < len(data):
+        left = LDB_BLOCK - p % LDB_BLOCK
+        if left < 7:
+            p += left
+            continue
+        crc, n, kind = struct.unpack_from("<IHB", data, p) if p + 7 <= len(data) else (0, 0, 0)
+        body = data[p + 7:p + 7 + n]
+        if kind not in (1, 2, 3, 4) or n > left - 7 or len(body) != n or \
+                ldb_crc(bytes([kind]) + body) != crc or (kind in (3, 4)) != (part is not None):
+            raise ValueError("damaged log")
+        part = (part or b"") + body
+        if kind in (1, 4):   # whole record, or its last piece
+            out.append(part)
+            part = None
+        p += 7 + n
+    if part is not None:
+        raise ValueError("log cut short")
+    return out
+
+
+def ldb_frame(record: bytes, offset: int) -> bytes:
+    """The bytes that append `record` to a log file that is `offset` bytes long."""
+    out, first = bytearray(), True
+    while True:
+        left = LDB_BLOCK - (offset + len(out)) % LDB_BLOCK
+        if left < 7:
+            out += b"\0" * left
+            continue
+        body, record = record[:left - 7], record[left - 7:]
+        kind = (1 if first else 4) if not record else (2 if first else 3)
+        out += struct.pack("<IHB", ldb_crc(bytes([kind]) + body), len(body), kind) + body
+        first = False
+        if not record:
+            return bytes(out)
+
+
+def ldb_batch(record: bytes):
+    """A log record: (first sequence, [(type, key, value)])."""
+    seq, count = struct.unpack_from("<QI", record)
+    p, ops = 12, []
+    for _ in range(count):
+        kind = record[p]
+        key, p = _slice(record, p + 1)
+        value = b""
+        if kind == 1:
+            value, p = _slice(record, p)
+        ops.append((kind, key, value))
+    return seq, ops
+
+
+def ldb_manifest(folder: Path) -> dict:
+    """What the database is made of now: {"seq", "log", "prev", "tables": {number: (first, last)}}."""
+    name = (folder / "CURRENT").read_text().strip()
+    if not re.fullmatch(r"MANIFEST-\d+", name):
+        raise ValueError("bad CURRENT file")
+    st = {"seq": 0, "log": 0, "prev": 0, "tables": {}}
+    for rec in ldb_records((folder / name).read_bytes()):
+        p = 0
+        while p < len(rec):
+            tag, p = _varint(rec, p)
+            if tag == 1:       # comparator
+                cmp, p = _slice(rec, p)
+                if cmp != b"leveldb.BytewiseComparator":
+                    raise ValueError("unknown key order")
+            elif tag in (2, 3, 4, 9):
+                n, p = _varint(rec, p)
+                if tag != 3:   # 3: next file number
+                    st[{2: "log", 4: "seq", 9: "prev"}[tag]] = n
+            elif tag == 5:     # compaction pointer
+                _, p = _varint(rec, p)
+                _, p = _slice(rec, p)
+            elif tag == 6:     # a table went away
+                _, p = _varint(rec, p)
+                n, p = _varint(rec, p)
+                st["tables"].pop(n, None)
+            elif tag == 7:     # a new table
+                _, p = _varint(rec, p)
+                n, p = _varint(rec, p)
+                _, p = _varint(rec, p)
+                lo, p = _slice(rec, p)
+                hi, p = _slice(rec, p)
+                st["tables"][n] = (lo[:-8], hi[:-8])
+            else:
+                raise ValueError(f"manifest entry {tag}")
+    return st
+
+
+def ldb_read(folder: Path, prefix: bytes) -> dict:
+    """The entries whose key starts with `prefix`: {"values": {key: value}, "seq": last sequence
+    number, "log": the log file new entries go to}."""
+    end = prefix[:-1] + bytes([prefix[-1] + 1])
+    man = ldb_manifest(folder)
+    best: dict[bytes, tuple[int, int, bytes]] = {}
+
+    def put(key, seq, kind, value):
+        if key not in best or seq >= best[key][0]:
+            best[key] = (seq, kind, value)
+
+    for n, (lo, hi) in man["tables"].items():
+        if hi < prefix or lo >= end:
+            continue
+        path = next((f for f in (folder / f"{n:06d}.ldb", folder / f"{n:06d}.sst") if f.is_file()), None)
+        if path is None:
+            raise ValueError(f"table {n} is missing")
+        for entry in ldb_table(path.read_bytes(), prefix, end):
+            put(*entry)
+    logs = sorted((int(f.stem), f) for f in folder.glob("*.log") if f.stem.isdigit())
+    logs = [f for n, f in logs if n >= man["log"] or n == man["prev"]]
+    if not logs:
+        raise ValueError("no log file")
+    seq = man["seq"]
+    for f in logs:
+        for rec in ldb_records(f.read_bytes()):
+            first, ops = ldb_batch(rec)
+            for i, (kind, key, value) in enumerate(ops):
+                if prefix <= key < end:
+                    put(key, first + i, kind, value)
+            seq = max(seq, first + len(ops) - 1)
+    return {"values": {k: v for k, (_, kind, v) in best.items() if kind == 1}, "seq": seq, "log": logs[-1]}
+
+
+def ldb_write(folder: Path, changes: dict[bytes, bytes], prefix: bytes) -> None:
+    """Add new values as one record at the end of the log (all of them land, or none). Checked by
+    reading it back; put back as it was if that doesn't match."""
+    db = ldb_read(folder, prefix)
+    rec = struct.pack("<QI", db["seq"] + 1, len(changes))
+    for k, v in changes.items():
+        rec += b"\x01" + _to_varint(len(k)) + k + _to_varint(len(v)) + v
+    size = db["log"].stat().st_size
+    try:
+        with open(db["log"], "ab") as fh:
+            fh.write(ldb_frame(rec, size))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if ldb_read(folder, prefix)["values"] != {**db["values"], **changes}:
+            raise ValueError("the new values didn't read back")
+    except BaseException:
+        os.truncate(db["log"], size)
+        raise
+
+
+def hydra_installed() -> bool:
+    return (HYDRA_DIR / "hydra-db/CURRENT").is_file()
+
+
+@contextlib.contextmanager
+def hydra_locked():
+    """Hold Hydra's own database lock, so it can't open in the middle. GameSyncError if it's open."""
+    if not hydra_installed():
+        raise GameSyncError("Hydra Launcher 5 wasn't found on this PC")
+    with open(HYDRA_DIR / "hydra-db/LOCK", "ab") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise GameSyncError(HYDRA_OPEN) from None
+        yield
+
+
+def hydra_open() -> bool:
+    try:
+        with hydra_locked():
+            return False
+    except GameSyncError:
+        return True
+
+
+def hydra_games() -> dict[str, dict]:
+    """AppID -> Hydra's record of every Steam game in its library. Can also be read while Hydra
+    is open; it may be writing just then, so that is tried a few times."""
+    for attempt in range(4):
+        try:
+            raw = ldb_read(HYDRA_DIR / "hydra-db", HYDRA_GAMES)["values"]
+            break
+        except (OSError, ValueError, IndexError, struct.error) as exc:
+            if attempt == 3:
+                log(f"Hydra's library: {type(exc).__name__}: {exc}", echo=False)
+                raise GameSyncError(HYDRA_BROKEN) from None
+            time.sleep(0.3)
+    out = {}
+    for key, value in raw.items():
+        try:
+            g = json.loads(value)
+        except ValueError:
+            continue
+        app = key[len(HYDRA_GAMES):].decode("utf-8", "replace")
+        if app.isdigit() and isinstance(g, dict) and not g.get("isDeleted"):
+            out[app] = g
+    return out
+
+
+def _num(value) -> float:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def unlocked_names(schema: list[dict], stats: dict) -> dict[str, int]:
+    """{Steam API name: unlock time} of the unlocked achievements."""
+    return {a["api"]: a["time"] for a in achievements_view(schema, stats) if a["unlocked"] and a["api"]}
+
+
+def _iso_seconds(text) -> int:
+    try:
+        return int(_dt.datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def hydra_plan(cfg: dict) -> list[dict]:
+    """What "Send to Hydra" would change, per game: Steam's playtime and achievements next to
+    Hydra's. Only games in both libraries that Hydra doesn't import from Steam by itself."""
+    root = find_steam_root()
+    config = root / "userdata" / find_account_id(root, cfg) / "config/localconfig.vdf"
+    node = vdf_find(vdf_parse(config.read_text(encoding="utf-8")), APPS_PATH) if config.exists() else None
+    steam = {a.key: a for a in node.children} if node else {}
+
+    def num(app: str, key: str) -> int:
+        c = steam[app].child(key) if app in steam else None
+        return int(c.value) if c and c.value and c.value.isdigit() else 0
+
+    plan, known = [], set(steam) | set(installed_games(root))
+    for app, g in hydra_games().items():
+        if g.get("hasActiveSteamImport") or app not in known:
+            continue
+        game, new, files = Game(app, cfg), {}, {}
+        minutes, last = num(app, "Playtime"), num(app, "LastPlayed")
+        old_ms = _num(g.get("playTimeInMilliseconds"))
+        other = _num(g.get("steamPlayTimeInMilliseconds"))   # Hydra shows the sum of both
+        if minutes and abs(old_ms + other - minutes * 60000) >= 60000:
+            new["playTimeInMilliseconds"] = max(0, minutes * 60000 - int(other))
+        if minutes and last > _iso_seconds(g.get("lastTimePlayed")):
+            new["lastTimePlayed"] = _dt.datetime.fromtimestamp(last, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        names = unlocked_names(achievement_schema(game), local_stats(game))
+        had = int(_num(g.get("unlockedAchievementCount")))
+        home = extra_roots(game).get("winHome")
+        if home and len(names) > had:
+            prefix = home.parents[2]   # <prefix>/drive_c/users/steamuser
+            now_at = str(g.get("winePrefixPath") or "")
+            if not now_at or os.path.realpath(now_at) != os.path.realpath(prefix):
+                new["winePrefixPath"] = str(prefix)
+            if set(names) - set(gse_unlocks(game)) - set(upc_unlocks(game)):   # not in a file Hydra reads
+                files[home / HYDRA_UNLOCKS / app / "achievements.json"] = names
+        achs = len(names) if home and len(names) > had else had
+        if "playTimeInMilliseconds" in new or achs != had:
+            plan.append({"app": app, "name": g.get("title") or game.name, "new": new, "files": files,
+                         "hours": [int(old_ms + other) // 60000, minutes or int(old_ms + other) // 60000],
+                         "achievements": [had, achs]})
+    return sorted(plan, key=lambda p: p["name"].lower())
+
+
+def hydra_view(cfg: dict) -> dict:
+    """The plan, for the dashboard."""
+    return {"open": hydra_open(), "games": [{k: p[k] for k in ("app", "name", "hours", "achievements")}
+                                            for p in hydra_plan(cfg)]}
+
+
+def hydra_send(cfg: dict) -> list[dict]:
+    """Steam's playtime and achievements -> Hydra's library. Hydra has to be closed."""
+    with hydra_locked():
+        plan = hydra_plan(cfg)
+        if DRY_RUN or not plan:
+            return plan
+        folder = HYDRA_DIR / "hydra-db"
+        backup_local(folder, "hydra-db")
+        for p in plan:
+            for path, names in p["files"].items():
+                write_atomic(path, json.dumps({n: {"earned": True, "earned_time": t}
+                                               for n, t in names.items()}, indent=1).encode())
+        changes = {}
+        try:
+            raw = ldb_read(folder, HYDRA_GAMES)["values"]
+            for p in plan:
+                key = HYDRA_GAMES + p["app"].encode()
+                if p["new"]:
+                    changes[key] = json.dumps({**json.loads(raw[key]), **p["new"]}, ensure_ascii=False,
+                                              separators=(",", ":")).encode()
+            if changes:
+                ldb_write(folder, changes, HYDRA_GAMES)
+        except (OSError, ValueError, IndexError, KeyError, struct.error) as exc:
+            log(f"Hydra's library: {type(exc).__name__}: {exc}", echo=False)
+            raise GameSyncError(HYDRA_BROKEN) from None
+    for p in plan:
+        (h0, h1), (a0, a1) = p["hours"], p["achievements"]
+        bits = ([f"playtime {hours_text(h0)} -> {hours_text(h1)}"] if h0 != h1 else []) + \
+               ([f"achievements {a0} -> {a1}"] if a0 != a1 else [])
+        log(f"{p['name']}: sent to Hydra ({', '.join(bits)})")
+        record(Game(p["app"], cfg), "playtime", f"Sent to Hydra: {', '.join(bits)}", cloud=False)
+    return plan
+
+
+def cmd_hydra(args, cfg) -> int:
+    plan = hydra_send(cfg)
+    if not plan:
+        print("Hydra already has Steam's playtime and achievements")
+    elif DRY_RUN:
+        for p in plan:
+            print(f"{p['name']}: playtime {hours_text(p['hours'][0])} -> {hours_text(p['hours'][1])}, "
+                  f"achievements {p['achievements'][0]} -> {p['achievements'][1]}")
+    return 0
 
 
 # --------------------------------------------------------------------------- welcome wizard
@@ -5807,6 +6342,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, game_report(
                     m.group(1), cfg, cache, installed_games(root),
                     launch_options(root / "userdata" / acct / "config/localconfig.vdf"), detail=True))
+            if path == "/api/hydra":
+                return self._json(200, hydra_view(cfg))
             m = re.fullmatch(r"/api/games/(\d+)/art/(portrait|header|hero|logo)", path)
             if m:
                 return self._file(find_art(find_steam_root(), m.group(1)).get(m.group(2)))
@@ -5833,6 +6370,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/fix/([\w-]+)", path)
             if m:
                 return self._json(200, {"ok": True, "message": do_fix(m.group(1), cfg)})
+            if path == "/api/hydra/send":
+                n = len(hydra_send(cfg))
+                return self._json(200, {"ok": True, "message":
+                                        f"Sent to Hydra: {n} game{'s' * (n != 1)}. Open Hydra to see it." if n
+                                        else "Hydra already has Steam's playtime and achievements"})
             if path == "/api/refresh":
                 cache.drop()
                 return self._json(200, {"ok": True})
@@ -6582,6 +7124,7 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status", help="show sync status")
     st.add_argument("app", nargs="?")
     sub.add_parser("doctor", help="check the setup")
+    sub.add_parser("hydra", help="send Steam's playtime and achievements to Hydra Launcher (closed)")
     sv = sub.add_parser("serve", help="run the background service (dashboard + fast sync)")
     sv.add_argument("--port", type=int, help=f"dashboard port (default {DEFAULT_PORT})")
     ui = sub.add_parser("ui", help="open the dashboard in your browser")
@@ -6591,7 +7134,7 @@ def main(argv: list[str] | None = None) -> int:
     DRY_RUN = args.dry_run
     cfg = load_config()
     handler = {"run": cmd_run, "steam": cmd_steam, "push": cmd_push, "pull": cmd_pull,
-               "unlock": cmd_unlock, "resolve": cmd_resolve, "backup": cmd_backup, "status": cmd_status, "doctor": cmd_doctor,
+               "unlock": cmd_unlock, "resolve": cmd_resolve, "backup": cmd_backup, "status": cmd_status, "doctor": cmd_doctor, "hydra": cmd_hydra,
                "serve": cmd_serve, "ui": cmd_ui}[args.cmd]
     try:
         return handler(args, cfg)

@@ -1,9 +1,11 @@
 """Unit tests for gamesync. Run: python3 -m unittest discover -s tests"""
 
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
 import http.client
+import io
 import datetime as _dt
 import json
 import re
@@ -14,6 +16,7 @@ import shlex
 import shutil
 import signal
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -559,6 +562,11 @@ class SafetyHelperTests(unittest.TestCase):
         self.assertFalse(gs.shrinks(meta, 5, 15000))    # files merged: same size
         self.assertFalse(gs.shrinks(meta, 10, 1000))    # one save slot deleted
         self.assertFalse(gs.shrinks({"files": 3, "bytes": 300}, 2, 100))   # only 1 file fewer
+        one = {"files": 2, "bytes": 3317101}            # one real save + a 1-byte playtime.txt
+        self.assertTrue(gs.shrinks(one, 1, 1))          # the real save is gone
+        self.assertFalse(gs.shrinks(one, 1, 3317100))   # the small file is gone
+        self.assertFalse(gs.shrinks(one, 2, 1000))      # same files, smaller: a new game
+        self.assertFalse(gs.shrinks({"files": 1, "bytes": 0}, 1, 0))
         self.assertFalse(gs.shrinks({"rev": 4}, 0, 0))  # uploaded before v0.18: unknown
 
 
@@ -727,6 +735,82 @@ class RunEndToEndTests(unittest.TestCase):
         self.assertFalse((self.cloud / "42/lock.json").exists())
         self.assertNotIn("42", gs.games_running())
 
+    def _outside_session(self, clock):
+        """A game started without gamesync that already saved. Returns (saves, procs, watch)."""
+        saves = self.use_pc("pc-a")
+        write = "import pathlib; pathlib.Path({!r}, 'slot.save').write_text('level 1')"
+        self.assertEqual(self.run_game(write.format(str(saves))), 0)         # rev 1
+        procs = {"42": [["/usr/bin/wine", "Game.exe"]]}
+        watch = gs.OutsideSessions({"remote": str(self.cloud)}, lambda: ["42"], procs=lambda: procs)
+        self.assertEqual(watch.tick(), ["42"])
+        (saves / "slot.save").write_text("level 2")
+        clock[0] += 600
+        self.assertEqual(watch.tick(), [])
+        return saves, procs, watch
+
+    def test_reopened_with_gamesync_the_new_session_uploads(self):
+        clock = [gs.now()]
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            saves, procs, watch = self._outside_session(clock)
+            procs["42"] = [["/usr/bin/python3", "/x/gamesync", "run", "%command%"], ["Game.exe"]]
+            note = gs.STATE_DIR / "running/42"
+            note.write_text("1")                                        # the new launch's own pid
+            clock[0] += 5                                               # sooner than OUTSIDE_GRACE
+            self.assertEqual(watch.tick(), ["42"])
+            self.assertEqual(note.read_text(), "1")
+            self.assertTrue((self.cloud / "42/lock.json").exists())     # the new session's lock stays
+            self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "level 1")
+            sessions = json.loads((self.cloud / "42/playtime.json").read_text())["sessions"]
+            self.assertEqual(sessions[-1]["seconds"], 600)              # the time played still counts
+            note.unlink()
+            self.assertEqual(self.run_game("pass"), 0)
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "level 2")
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["rev"], 2)
+        self.assertFalse((self.cloud / "42/lock.json").exists())
+
+    def test_reopened_while_the_service_is_about_to_upload(self):
+        clock = [gs.now()]
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            saves, procs, watch = self._outside_session(clock)
+            procs.clear()
+            clock[0] += gs.OUTSIDE_GRACE
+            with gs.syncing_here("42") as ours:                         # `gamesync run` is starting
+                self.assertTrue(ours)
+                self.assertEqual(watch.tick(), ["42"])
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["rev"], 1)
+        self.assertTrue((self.cloud / "42/lock.json").exists())
+
+    def test_run_waits_for_the_upload_of_the_last_session(self):
+        clock = [gs.now()]
+        with mock.patch.object(gs, "now", lambda: clock[0]):
+            saves, procs, watch = self._outside_session(clock)
+            procs.clear()
+            clock[0] += gs.OUTSIDE_GRACE
+            started, real = threading.Event(), gs.after_game
+
+            def slow(*a, **kw):
+                started.set()
+                gs.time.sleep(0.5)
+                return real(*a, **kw)
+            with mock.patch.object(gs, "after_game", slow):
+                service = threading.Thread(target=watch.tick)
+                service.start()
+                self.assertTrue(started.wait(10))
+                code = f"import pathlib; pathlib.Path({str(saves)!r}, 'slot.save').write_text('level 3')"
+                self.assertEqual(self.run_game(code), 0)
+                service.join(20)
+        self.assertIn("waiting for the last session's upload", gs.LOG_FILE.read_text())
+        self.assertEqual((self.cloud / "42/saves/slot.save").read_text(), "level 3")
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["rev"], 3)   # 2 = service
+        self.assertFalse((self.cloud / "42/lock.json").exists())
+
+    def test_syncing_here(self):
+        self.use_pc("pc-a")
+        with gs.syncing_here("42") as a, gs.syncing_here("42") as b, gs.syncing_here("43") as other:
+            self.assertEqual((a, b, other), (True, False, True))
+        with gs.syncing_here("42") as again:
+            self.assertTrue(again)
+
     def test_launches_through_gamesync_are_left_alone(self):
         self.use_pc("pc-a")
         procs = {"42": [["/usr/bin/python3", "/home/me/.local/bin/gamesync", "run", "gamemoderun", "x"],
@@ -827,6 +911,16 @@ class RunEndToEndTests(unittest.TestCase):
         self.assertEqual(gs.main(["push", "--force", "42"]), 0)   # "Upload anyway"
         self.assertEqual(len(list((self.cloud / "42/saves").iterdir())), 1)
 
+    def test_upload_held_when_the_only_real_save_vanishes(self):
+        saves_a = self.use_pc("pc-a")
+        make = "import pathlib; d = pathlib.Path({!r}); (d / 'slot.bin').write_text('x' * 5000); (d / 'time.txt').write_text('1')"
+        self.assertEqual(self.run_game(make.format(str(saves_a))), 0)
+        wipe = "import pathlib; pathlib.Path({!r}, 'slot.bin').unlink()"
+        self.assertEqual(self.run_game(wipe.format(str(saves_a))), 0)
+        self.assertTrue(any("upload held" in n for n in self.notes))
+        self.assertEqual((self.cloud / "42/saves/slot.bin").read_text(), "x" * 5000)
+        self.assertEqual(json.loads((self.cloud / "42/meta.json").read_text())["rev"], 1)
+
 
 def make_steam(root: Path, launch="MANGOHUD=1 %command%"):
     """A tiny fake Steam folder: one installed game (42) with saves, art and achievements."""
@@ -901,6 +995,223 @@ class UbisoftEmulatorTests(FakeSteamCase):
         (self.emu / "achievements.json").write_text("{not json")
         self.assertEqual(gs.upc_unlocks(g), {})
         self.assertEqual(gs.local_stats(g), gs.steam_stats(g))
+
+
+class SteamEmulatorTests(FakeSteamCase):
+    """Onimusha: Way of the Sword: the Goldberg Steam emulator keeps the unlocks in its own
+    folder, by Steam's API name, and Steam never hears about them."""
+
+    def setUp(self):
+        super().setUp()
+        steam = self.tmp / "Steam"
+        acf = steam / "steamapps/appmanifest_42.acf"
+        acf.write_text(acf.read_text().replace("}", '\t"installdir"\t\t"TestGame"\n}'))
+        self.appdata = steam / "steamapps/compatdata/42/pfx/drive_c/users/steamuser/AppData/Roaming"
+        self.write("GSE Saves", "42", {"ACH_0": {"earned": False, "earned_time": 0},
+                                       "ACH_1": {"earned": True, "earned_time": T2},
+                                       "NOT_IN_STEAM": {"earned": True, "earned_time": T2}})
+
+    def write(self, folder, app, data):
+        f = self.appdata / folder / app / "achievements.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(data if isinstance(data, str) else json.dumps(data))
+
+    def test_unlocks_reach_steams_file(self):
+        g = gs.Game("42", self.cfg)
+        self.assertEqual(gs.gse_unlocks(g), {"ACH_1": T2, "NOT_IN_STEAM": T2})
+        self.assertEqual(gs.local_stats(g)[1]["times"], {0: T0, 1: T2, 2: T1})
+        self.assertEqual(gs.steam_stats(g)[1]["times"], {0: T0, 2: T1})   # Steam's file untouched
+        gs.restore_stats(g)                                                 # Steam closed: written
+        self.assertEqual(gs.steam_stats(g)[1]["times"], {0: T0, 1: T2, 2: T1})
+
+    def test_game_steam_has_no_unlocks_for(self):
+        g = gs.Game("42", self.cfg)
+        g.stats_bin.unlink()
+        self.assertEqual(gs.local_stats(g)[1]["times"], {1: T2})
+
+    def test_older_folder_and_other_games(self):
+        g = gs.Game("42", self.cfg)
+        self.write("Goldberg SteamEmu Saves", "42", {"ACH_1": {"earned": True, "earned_time": T1}})
+        self.write("GSE Saves", "43", {"ACH_0": {"earned": True, "earned_time": T1}})
+        self.assertEqual(gs.gse_unlocks(g), {"ACH_1": min(T1, T2), "NOT_IN_STEAM": T2})
+
+    def test_broken_file_changes_nothing(self):
+        g = gs.Game("42", self.cfg)
+        for bad in ("{not json", "[]", '{"ACH_1": 1}'):
+            self.write("GSE Saves", "42", bad)
+            self.assertEqual(gs.gse_unlocks(g), {})
+            self.assertEqual(gs.local_stats(g), gs.steam_stats(g))
+
+
+# A small database written by rusty-leveldb 4.0.2 (the library Hydra uses): games 100-130 in a
+# table, then a newer value for 130 in the log.
+HYDRA_DB_TGZ = (
+    "H4sIAAAAAAAAA+2YTUwTQRiGZ7YFBJQC/rRUwXZjolFsdma328INCJAewNhiPG/pQkq2XdIuIsEa72jiRU+YGONJOeDPQU08GONB"
+    "PXjgYmK8ePLqmcS4LRVDnfBNoi2azJtsN9OZfWaSybMzs4riRotY9iyqW8pd6JpWubupvbuVMUSiKlFj0ZiqUqQQohAdhZT6DelX"
+    "FoqOUQiFUMG2nd3aQfX/aRKll2kFYblaxOWrMzxr5MxiuOiYRm6QqErXsuxkHcuUB+W8uWgW5NJeDlnkL6biXzRiZdL17WMX/3Wq"
+    "Rn/zX6HC/4akQwobhhG+jMNb5eUS9qd2+K8oGFfrZDs9Z047iYz7JnD/l/u33wvj7hOhmp+tFvOWsTSVzZmJ/ETWsrJFc9rOZ4ry"
+    "oF6e+5KvNUWwxMQTEE948BR7mHgK4ikPXsVeJl4F8SoPXsNNTLwG4jUefBQ3M/FREB/lweu4hYnXQbzOg4/hfUx8DMTHePBx3MrE"
+    "x0F8nAc/gNuY+AEQPwDiO9pSRMHtLD4BtSWc2u5n4kFtCae2B5h4UFvCqW0HEw9qSzi19THxoLYE1hYFUjs3aCSKO5m9gRYTTou7"
+    "mHjQYsJpcTcTD1pMOC0+yMSDFhNOiw8x8aDFhMtiquDDLD4FLaacFh9h4kGLKafFfiYetJhyWhxg4kGLKafFPUw8aDHlXHyDTDyo"
+    "LeXU9igTD2pLObU9xsSD2lJObXuZeFBbyqltHxMPaku5tFUVfJzFV0FtVVhb5JPKC8CMu2kPVTupHMifuFvFp+6aX9nvrn3YuP51"
+    "6FnwVXfQs54Mn34s3Z27OXwO3zvdJT1Mfs88Ov8u9eLk2/SDjS/xpubKLvCMe7WjmdW+diR7ZrKWYxYilnnJdA+HkeEFt5zND1u2"
+    "nRurVNHPfq38VOVscP/U1TXk82wNa+nnsNBH/3aLzRvrr28HlPeB6rTuloub11ZOLIx/gluK/GFGLiSTo5NTde0D/P5HlZrzv6JT"
+    "cf5vSCaGJhNjo6mps5WJIG17PR6RxqZm/uvSB+Q/UbXa73+aKvxvSG5def5GRhgHtxf6JcdcdHccI3Zu3igYjl2QkEfyopVvq739"
+    "CEveVuRp9oZbpKY7PR07Px36anYlIiIiIiIiIiIiIiIiIv9OfgCjx1JjACgAAA==")
+
+
+class HydraTests(FakeSteamCase):
+    """Steam's playtime and achievements -> Hydra Launcher's library, one way."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = gs.HYDRA_DIR, gs.STATE_DIR
+        gs.HYDRA_DIR, gs.STATE_DIR = self.tmp / "hydra", self.tmp / "state"
+        self.db = gs.HYDRA_DIR / "hydra-db"
+        self.db.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(HYDRA_DB_TGZ))) as tar:
+            tar.extractall(self.db, filter="data")
+        steam = self.tmp / "Steam"
+        acf = steam / "steamapps/appmanifest_42.acf"
+        acf.write_text(acf.read_text().replace("}", '\t"installdir"\t\t"TestGame"\n}'))
+        self.pfx = steam / "steamapps/compatdata/42/pfx"
+        self.home = self.pfx / "drive_c/users/steamuser"
+        self.home.mkdir(parents=True)
+        self.lc = steam / "userdata/1/config/localconfig.vdf"
+        self.steam_time("42", 600)
+
+    def tearDown(self):
+        gs.HYDRA_DIR, gs.STATE_DIR = self.old
+        super().tearDown()
+
+    def steam_time(self, app, minutes, last=1798146316):
+        gs.write_playtime(self.lc, app, minutes, last)
+
+    def put(self, app, **g):
+        gs.ldb_write(self.db, {gs.HYDRA_GAMES + app.encode(): json.dumps({"objectId": app, "title": "Game " + app, **g}).encode()},
+                     gs.HYDRA_GAMES)
+
+    def game(self, app="42"):
+        return gs.hydra_games()[app]
+
+    # ---- the database
+    def test_reads_tables_and_the_log(self):
+        games = gs.hydra_games()
+        self.assertEqual(sorted(games, key=int), [str(n) for n in range(100, 131)])
+        self.assertEqual(games["100"]["playTimeInMilliseconds"], 60000)
+        self.assertEqual(games["130"], {"title": "newer"})              # the log wins over the table
+
+    def test_snappy(self):
+        # literal "abcd", copy 1-byte offset (overlapping), copy 2-byte offset
+        self.assertEqual(gs.snappy_unpack(bytes([16, 3 << 2]) + b"abcd" + bytes([(8 - 4) << 2 | 1, 4]) +
+                                          bytes([3 << 2 | 2, 12, 0])), b"abcd" * 4)
+        for bad in (b"\x04\x01\x09", b"\x08\x0cabcd"):
+            with self.assertRaises(ValueError):
+                gs.snappy_unpack(bad)
+
+    def test_writes_that_cross_log_blocks_read_back(self):
+        for n in (1, 32700, 5, 32768 * 2, 40000, 3):
+            self.put("900", x="y" * n)
+            self.assertEqual(len(self.game("900")["x"]), n)
+        for gap in range(0, 9):   # end a record 0-8 bytes before a block's end
+            log = gs.ldb_read(self.db, gs.HYDRA_GAMES)["log"]
+            left = gs.LDB_BLOCK - log.stat().st_size % gs.LDB_BLOCK
+            key = gs.HYDRA_GAMES + b"901"
+            head = 7 + 12 + 1 + 1 + len(key) + 3
+            value = b"z" * (left - head - gap)
+            gs.ldb_write(self.db, {key: value}, gs.HYDRA_GAMES)
+            self.assertEqual(gs.ldb_read(self.db, gs.HYDRA_GAMES)["values"][key], value)
+
+    def test_damaged_log_is_refused_and_left_alone(self):
+        self.put("42", playTimeInMilliseconds=0)
+        log = gs.ldb_read(self.db, gs.HYDRA_GAMES)["log"]
+        os.truncate(log, log.stat().st_size - 2)
+        before = log.read_bytes()
+        with mock.patch.object(gs.time, "sleep"), self.assertRaises(gs.GameSyncError) as e:
+            gs.hydra_send(self.cfg)
+        self.assertEqual(str(e.exception), gs.HYDRA_BROKEN)
+        self.assertEqual(log.read_bytes(), before)
+
+    def test_failed_write_is_undone(self):
+        log = gs.ldb_read(self.db, gs.HYDRA_GAMES)["log"]
+        before = log.read_bytes()
+        with mock.patch.object(gs, "ldb_frame", return_value=b"garbage"), self.assertRaises(ValueError):
+            self.put("42")
+        self.assertEqual(log.read_bytes(), before)
+
+    # ---- what is sent
+    def test_steams_playtime_wins_both_ways(self):
+        for old in (0, 20 * 3600000):
+            self.put("42", playTimeInMilliseconds=old, lastTimePlayed=None, other="kept")
+            [p] = gs.hydra_send(self.cfg)
+            self.assertEqual(p["hours"], [old // 60000, 600])
+            g = self.game()
+            self.assertEqual((g["playTimeInMilliseconds"], g["other"]), (600 * 60000, "kept"))
+            self.assertEqual(g["lastTimePlayed"], "2026-12-24T21:05:16.000Z")
+        self.assertTrue(list((gs.STATE_DIR / "backups/hydra-db").glob("*/hydra-db/CURRENT")))
+        self.put("42", playTimeInMilliseconds=60 * 60000, steamPlayTimeInMilliseconds=90 * 60000)
+        gs.hydra_send(self.cfg)                                          # Hydra shows the sum
+        self.assertEqual(self.game()["playTimeInMilliseconds"], 510 * 60000)
+
+    def test_games_left_alone(self):
+        self.put("42", hasActiveSteamImport=True)                         # Hydra imports it itself
+        self.steam_time("43", 0)
+        self.put("43", playTimeInMilliseconds=5)                          # only played in Hydra
+        self.steam_time("44", 60)
+        self.put("44", isDeleted=True)
+        before = gs.hydra_games()
+        self.assertEqual(gs.hydra_send(self.cfg), [])
+        self.assertEqual(gs.hydra_games(), before)
+        self.assertFalse((gs.STATE_DIR / "backups/hydra-db").exists())
+
+    def test_older_achievements(self):
+        self.put("42", playTimeInMilliseconds=600 * 60000, unlockedAchievementCount=1)
+        [p] = gs.hydra_send(self.cfg)
+        self.assertEqual(p["achievements"], [1, 2])
+        self.assertEqual(self.game()["winePrefixPath"], str(self.pfx))
+        f = self.home / gs.HYDRA_UNLOCKS / "42/achievements.json"
+        self.assertEqual(json.loads(f.read_text()), {"ACH_0": {"earned": True, "earned_time": T0},
+                                                     "ACH_2": {"earned": True, "earned_time": T1}})
+        self.put("42", playTimeInMilliseconds=600 * 60000, unlockedAchievementCount=2)
+        self.assertEqual(gs.hydra_plan(self.cfg), [])                     # Hydra has them all now
+
+    def test_emulators_own_file_is_enough(self):
+        emu = self.home / "AppData/Roaming/GSE Saves/42/achievements.json"
+        emu.parent.mkdir(parents=True)
+        emu.write_text(json.dumps({f"ACH_{n}": {"earned": True, "earned_time": T1} for n in range(3)}))
+        before = emu.read_bytes()
+        self.put("42", unlockedAchievementCount=0)
+        [p] = gs.hydra_send(self.cfg)
+        self.assertEqual(p["achievements"], [0, 3])
+        self.assertEqual(self.game()["winePrefixPath"], str(self.pfx))
+        self.assertFalse((self.home / gs.HYDRA_UNLOCKS).exists())
+        self.assertEqual(emu.read_bytes(), before)
+
+    def test_hydra_open_or_missing(self):
+        self.put("42", playTimeInMilliseconds=0)
+        with open(self.db / "LOCK", "ab") as fh:
+            gs.fcntl.flock(fh, gs.fcntl.LOCK_EX)
+            view = gs.hydra_view(self.cfg)                                # the preview still works
+            self.assertEqual((view["open"], view["games"][0]["hours"]), (True, [0, 600]))
+            with self.assertRaises(gs.GameSyncError) as e:
+                gs.hydra_send(self.cfg)
+            self.assertEqual(str(e.exception), gs.HYDRA_OPEN)
+        self.assertEqual(self.game()["playTimeInMilliseconds"], 0)
+        shutil.rmtree(self.db)
+        self.assertFalse(gs.hydra_installed())
+        with self.assertRaises(gs.GameSyncError):
+            gs.hydra_send(self.cfg)
+
+    def test_dry_run_changes_nothing(self):
+        self.put("42", playTimeInMilliseconds=0)
+        with mock.patch.object(gs, "DRY_RUN", True):
+            self.assertEqual(len(gs.hydra_send(self.cfg)), 1)
+        self.assertEqual(self.game()["playTimeInMilliseconds"], 0)
+
+    def test_messages_are_translated(self):
+        src = (HERE.parent / "ui/i18n.js").read_text(encoding="utf-8")
+        for text in (gs.HYDRA_OPEN, gs.HYDRA_BROKEN, "Hydra Launcher 5 wasn't found on this PC"):
+            self.assertIn(json.dumps(text) + ":", src)
 
 
 class PlaytimeCase(FakeSteamCase):

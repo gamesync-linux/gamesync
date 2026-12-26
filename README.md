@@ -377,6 +377,7 @@ gamesync resolve APPID cloud|local   Saves changed here and in the cloud: keep o
                            (the other is kept as a cloud backup)
 gamesync unlock APPID      Remove a lock left by a PC that crashed
 gamesync doctor            Check rclone, Steam folder, account, config
+gamesync hydra             Steam's playtime and achievements -> Hydra Launcher 5 (one way, Hydra closed)
 gamesync ui                Open the dashboard  (--no-open: print the link)
 gamesync serve             Run the service (the installer runs it with systemd)
 gamesync -n <command>      Dry run: show what would happen, change nothing
@@ -451,7 +452,8 @@ Environment overrides: `GAMESYNC_STEAM_ROOT`, `GAMESYNC_ACCOUNT_ID`, `GAMESYNC_N
   and the cloud last had in common. If both changed since then, it asks which to keep instead
   of downloading over this PC's saves, and keeps the other side as a backup.
 - **Uploads that would delete most of your cloud saves are held**: if this PC has half the
-  save files (and half the size) or less compared to the cloud, nothing is uploaded and the
+  save files (and half the size) or less compared to the cloud, or a file is missing and almost
+  nothing is left (5% of the size), nothing is uploaded and the
   dashboard offers **Download the cloud saves** or **Upload anyway**.
 - **Backups**: the cloud keeps the last 5 save versions (`backups/`); before changing any
   local file gamesync copies it to `~/.local/state/gamesync/backups/`.
