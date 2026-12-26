@@ -50,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.26.1"
+VERSION = "0.26.2"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -536,6 +536,25 @@ class Remote:
         if self._rc(lambda rc: rc.call("operations/purge", fs=self.base,
                                        remote=self._rel(parts))) is _NO_RC:
             self._run(["purge", self.path(*parts)], write=True)
+
+    def move_dir(self, src: list[str], dst: list[str]) -> None:
+        """Move or rename a folder inside the cloud. `dst` must not exist yet."""
+        src_path, dst_path = self.path(*src), self.path(*dst)
+        if self._dry(f"move {src_path} {dst_path}"):
+            return
+        if self._rc(lambda rc: rc.call("sync/move", srcFs=src_path, dstFs=dst_path,
+                                       deleteEmptySrcDirs=True)) is _NO_RC:
+            self._run(["move", "--delete-empty-src-dirs", src_path, dst_path], write=True)
+
+    def tree_dirs(self, *parts: str) -> list[str]:
+        """Every folder below this one, at any depth, as paths relative to it."""
+        top = self._rel(parts)
+        r = self._rc(lambda rc: rc.call("operations/list", fs=self.base, remote=top,
+                                        opt={"dirsOnly": True, "recurse": True}))
+        if r is not _NO_RC:
+            return sorted(e["Path"][len(top) + 1:] for e in r.get("list") or [])
+        out = self._run(["lsf", "-R", "--dirs-only", self.path(*parts)])
+        return sorted(ln.rstrip("/") for ln in out.decode().splitlines() if ln.strip())
 
 
 # --------------------------------------------------------------------------- Steam paths
@@ -1367,13 +1386,46 @@ def shrinks(meta: dict, files: int, size: int) -> bool:
     return cf - files >= 2 and files * 2 <= cf and size * 2 <= cb
 
 
+DOOMED = "-deleting"   # end of the name of a backup that is being deleted: never shown or restored
+DEEP = 4               # folders this far down are moved up before a refused backup is deleted
+
+
+def purge_backup(game: "Game", name: str) -> None:
+    """Delete one cloud backup.
+
+    Google Drive refuses to delete a folder with more than 5 levels below it when the app only
+    has access to its own files, as gamesync does (403 appNotAuthorizedToChild, seen 2026-12;
+    items in the trash count too, so deleting from the inside out doesn't help). Such a backup is
+    renamed first, so that nobody restores it half taken apart, then its deep folders are moved
+    up and it is deleted in one go."""
+    try:
+        return game.remote.purge(*game.r("backups", name))
+    except GameSyncError as exc:
+        if "appNotAuthorizedToChild" not in str(exc):
+            raise
+    top = game.r("backups", name)
+    if not name.endswith(DOOMED):
+        top = game.r("backups", name[:15] + DOOMED)
+        game.remote.move_dir(game.r("backups", name), top)
+    dirs = game.remote.tree_dirs(*top)
+    moved = sum(d.startswith("~") and "/" not in d for d in dirs)     # from an earlier try
+    for _ in range(20):
+        deep = [d for d in dirs if d.count("/") + 1 == DEEP]
+        if not deep:
+            break
+        for d in deep:
+            moved += 1
+            game.remote.move_dir(top + d.split("/"), top + [f"~{moved}"])
+        dirs = game.remote.tree_dirs(*top)
+    game.remote.purge(*top)
+
+
 def prune_backups(game: "Game", olds: list[str]) -> None:
     """Delete old cloud backups. Never fails: this is only tidying up, the new backup is already
-    there. Google Drive refuses (403) a folder holding a file that another app put there, for
-    example one made with a different rclone setup; that backup is skipped and the rest still go."""
+    there. One that the cloud refuses to delete (403) is skipped and the rest still go."""
     for old in olds:
         try:
-            game.remote.purge(*game.r("backups", old))
+            purge_backup(game, old)
         except GameSyncError as exc:
             log(f"{game.name}: couldn't delete the old backup {old}: {exc}", echo=False)
             if "403" not in str(exc):
@@ -1493,7 +1545,7 @@ def delete_backup(game: "Game", name: str) -> None:
                             "cleaned up by gamesync")
     if name not in game.remote.list_dirs(*game.r("backups")):
         raise GameSyncError("That backup isn't there anymore")
-    game.remote.purge(*game.r("backups", name))
+    purge_backup(game, name)
     labels = named_labels(game)
     label = (labels.pop(name, None) or {}).get("label")
     if b["named"]:
@@ -1684,7 +1736,9 @@ def backup_cloud_saves(game: Game, rev: int, size: int | None = None) -> None:
     keep = backups_to_keep(game.cfg, int(size or 0))
     dirs = sorted(d for d in dirs + [name]                         # kept and named copies stay
                   if "-kept-" not in d and not d.endswith("-named"))
-    prune_backups(game, dirs[:-keep] if keep > 0 else dirs)
+    doomed = [d for d in dirs if d.endswith(DOOMED)]               # not fully deleted last time
+    dirs = [d for d in dirs if d not in doomed]
+    prune_backups(game, doomed + (dirs[:-keep] if keep > 0 else dirs))
 
 
 def cloud_stats(game: Game) -> dict:

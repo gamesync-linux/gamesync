@@ -4,6 +4,13 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.26.2 — 2026-12-26
+
+- **Google Drive no longer refuses to delete some old backups.** The real cause of the 403 error:
+  Drive refuses to delete a folder with many levels of folders inside, as in Football Manager's
+  backups. gamesync now moves the deep folders up first, then deletes the backup.
+- The 0.26.1 notes blamed a file made by another app. That was wrong.
+
 ## 0.26.1 — 2026-12-26
 
 - **Old cloud backups are cleaned up again.** When Google Drive refused to delete one old backup

@@ -426,7 +426,9 @@ class HelperTests(unittest.TestCase):
                 if parts[-1] == olds[0]:
                     raise gs.GameSyncError(error)
                 real(*parts)
-            rem.purge = purge
+            def move_dir(src, dst):
+                raise gs.GameSyncError(error)
+            rem.purge, rem.move_dir = purge, move_dir
             gs.backup_cloud_saves(FakeGame(rem), 5)                 # must not raise
             self.assertEqual(rem.dirs[:-1], left)
             self.assertTrue(rem.dirs[-1].endswith("-rev5"))
@@ -2512,6 +2514,75 @@ class FastEngineTests(unittest.TestCase):
         self.proc.terminate()
         self.proc.wait(5)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def drive_like(self):
+        """A cloud that refuses to delete a folder with more than 5 levels below it, like Google
+        Drive does; and a backup of a game with 7."""
+        r = gs.Remote(str(self.tmp / "cloud"))
+        game = FakeGame(r)
+        real = r.purge
+
+        def purge(*parts):
+            top = Path(r.path(*parts))
+            if max([len(p.relative_to(top).parts) for p in top.rglob("*")], default=0) > 5:
+                raise gs.GameSyncError("googleapi: Error 403: ... appNotAuthorizedToChild")
+            real(*parts)
+        r.purge = purge
+
+        def backup(name):
+            for f in ("extra/winDocuments/SI/FM/games/a/big.fm", "extra/winPublic/Documents/SI/FM/games/c.xml",
+                      "extra/winPublic/Documents/SI/FM/editor data/c.xml", "saves/s.save"):
+                f = Path(r.path("42", "backups", name)) / f
+                f.parent.mkdir(parents=True)
+                f.write_text("x")
+        return r, game, backup
+
+    def test_deep_backup_is_deleted_where_drive_refuses(self):
+        r, game, backup = self.drive_like()
+        old, keep = "20260101-000000-rev1", "20260102-000000-rev2"
+        for client in (gs._RC["client"], None):               # with the rclone server and without
+            gs._RC.update(client=client, checked=True)
+            backup(old)
+            if client:
+                backup(keep)
+            with self.assertRaises(gs.GameSyncError):
+                r.purge("42", "backups", old)
+            gs.purge_backup(game, old)
+            self.assertEqual(r.list_dirs("42", "backups"), [keep])
+            self.assertEqual(len([p for p in Path(r.path("42", "backups", keep)).rglob("*") if p.is_file()]), 4)
+
+    def test_half_deleted_backup_is_hidden_and_finished_later(self):
+        r, game, backup = self.drive_like()
+        backup("20260101-000000-rev1")
+        purge = r.purge
+
+        def refuse(*parts):
+            raise gs.GameSyncError("Error 403: appNotAuthorizedToChild")
+        r.purge = refuse
+        gs.prune_backups(game, ["20260101-000000-rev1"])       # must not raise
+        doomed = "20260101-000000-deleting"
+        self.assertEqual(r.list_dirs("42", "backups"), [doomed])
+        self.assertIsNone(gs.parse_backup(doomed))              # not offered for restoring
+        r.purge = purge
+        backup("20260102-000000-rev2")
+        Path(r.path("42", "saves")).mkdir()
+        (Path(r.path("42", "saves")) / "s.save").write_text("x")
+        gs.backup_cloud_saves(game, 3)                          # keeps 2: rev 2 and the new one
+        left = r.list_dirs("42", "backups")
+        self.assertEqual(len(left), 2)
+        self.assertEqual(left[0], "20260102-000000-rev2")
+        self.assertTrue(left[1].endswith("-rev3"))
+
+    def test_other_errors_leave_the_backup_as_it_is(self):
+        r, game, backup = self.drive_like()
+        backup("20260101-000000-rev1")
+
+        def offline(*parts):
+            raise gs.GameSyncError("no route to host")
+        r.purge = offline
+        with self.assertRaises(gs.GameSyncError):
+            gs.purge_backup(game, "20260101-000000-rev1")
+        self.assertEqual(r.list_dirs("42", "backups"), ["20260101-000000-rev1"])
 
     def test_remote_operations(self):
         r = gs.Remote(str(self.tmp / "cloud"))
