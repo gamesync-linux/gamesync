@@ -432,6 +432,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `watch_saves` | (optional) `false` stops looking at which folders games wrote to while they ran ([other save folders](#other-save-folders)) |
 | `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
+| `hydra_profile` | (optional) `true` keeps the playtime in your Hydra Launcher online profile equal to Steam's (a profile that is more than 30 minutes ahead is left alone). Uses your Hydra sign-in on this PC, sent only to Hydra's own server; Hydra marks the games as updated by hand |
 | `watch_outside` | (optional) `false` stops watching for gamesync games started without `gamesync run` |
 | `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |
 | `setup_done` | `false` shows the welcome page again |

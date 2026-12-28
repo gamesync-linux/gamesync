@@ -446,8 +446,8 @@ class SafetyHelperTests(unittest.TestCase):
         self.assertIn("20260101-000000-rev1-kept-deck", rem.dirs)
 
     def test_backup_names(self):
-        b = gs.parse_backup("20260101-120000-rev7-kept-marcelo-pc")
-        self.assertEqual((b["rev"], b["kept"], b["host"]), (7, True, "marcelo-pc"))
+        b = gs.parse_backup("20260101-120000-rev7-kept-living-room")
+        self.assertEqual((b["rev"], b["kept"], b["host"]), (7, True, "living-room"))
         b = gs.parse_backup("20260101-120000-kept-steamdeck")
         self.assertEqual((b["rev"], b["kept"], b["host"]), (None, True, "steamdeck"))
         b = gs.parse_backup("20260101-120000-rev3")
@@ -1228,9 +1228,163 @@ class HydraTests(FakeSteamCase):
             self.assertEqual(len(gs.hydra_send(self.cfg)), 1)
         self.assertEqual(self.game()["playTimeInMilliseconds"], 0)
 
+    # ---- the online profile
+    def online(self, games, expires=3600, **answers):
+        """A fake Hydra server; returns the requests it got."""
+        calls = []
+
+        class Handler(gs.http.server.BaseHTTPRequestHandler):
+            def reply(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else None
+                calls.append((self.command, self.path, body, self.headers.get("Authorization")))
+                app = self.path.split("/")[4] if self.path.startswith("/profile/") else ""
+                code, out = answers.get(self.command, 200), {}
+                if self.path == "/auth/refresh":
+                    code, out = answers.get("refresh", 200), {"accessToken": "new", "expiresIn": 3600}
+                elif app not in games:
+                    code = 404
+                elif self.command == "PUT" and code == 200:
+                    games[app]["runtimeByPlatform"]["hydra"] = body["playTimeInSeconds"]
+                else:
+                    out = games[app]
+                self.send_response(code)
+                if code == 302:
+                    self.send_header("Location", "/elsewhere")
+                self.end_headers()
+                self.wfile.write(json.dumps(out).encode())
+            do_GET = do_PUT = do_POST = reply
+
+            def log_message(self, *_):
+                pass
+        srv = gs.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        for name, value in (("HYDRA_API", f"http://127.0.0.1:{srv.server_port}"), ("_HYDRA_TOKEN", {})):
+            p = mock.patch.object(gs, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for name in ("games_running", "notify"):
+            p = mock.patch.object(gs, name, return_value=set())
+            setattr(self, name, p.start())
+            self.addCleanup(p.stop)
+        gs.ldb_write(self.db, {b"auth": json.dumps({
+            "accessToken": "old", "refreshToken": "again",
+            "tokenExpirationTimestamp": (gs.time.time() + expires) * 1000}).encode()}, b"auth")
+        self.cfg["hydra_profile"] = True
+        return calls
+
+    @staticmethod
+    def server_game(hydra, steam=0, **more):
+        return {"runtimeByPlatform": {"hydra": hydra, "steam": steam, "epic": 0}, **more}
+
+    def test_profile_gets_steams_playtime(self):
+        games = {"42": self.server_game(8457), "43": self.server_game(5, 1200, hasActiveSteamImport=True),
+                 "44": self.server_game(7)}
+        calls = self.online(games)
+        self.put("42", remoteId="a")
+        self.put("43", remoteId="b", hasActiveSteamImport=True)
+        self.put("44", remoteId="c")                                      # never played in Steam
+        self.put("45", remoteId=None)                                     # not in the account
+        for app in ("43", "45"):
+            self.steam_time(app, 60)
+        seen = {}
+        self.assertEqual(gs.hydra_profile_tick(self.cfg, seen), [])       # waits a minute first
+        self.assertEqual(calls, [])
+        self.games_running.return_value = {"42"}
+        self.assertEqual(gs.hydra_profile_tick(self.cfg, seen), [])       # not during a game
+        self.games_running.return_value = set()
+        self.assertEqual(gs.hydra_profile_tick(self.cfg, seen), ["42"])
+        path = "/profile/games/steam/42"
+        self.assertEqual(calls, [("GET", path, None, "Bearer old"),
+                                 ("PUT", path + "/playtime", {"playTimeInSeconds": 36000}, "Bearer old")])
+        for s in (seen, {}):                                              # also after a restart
+            for _ in range(2):
+                self.assertEqual(gs.hydra_profile_tick(self.cfg, s), [])
+        self.assertEqual(len(calls), 2)
+        self.steam_time("42", 630)                                        # another session
+        gs.hydra_profile_tick(self.cfg, seen)
+        self.assertEqual(gs.hydra_profile_tick(self.cfg, seen), ["42"])
+        self.assertEqual(games["42"]["runtimeByPlatform"]["hydra"], 630 * 60)
+        for f in gs.STATE_DIR.rglob("*"):                                 # the sign-in is never kept
+            if f.is_file():
+                self.assertNotIn(b"Bearer", f.read_bytes())
+                self.assertNotIn(b"accessToken", f.read_bytes())
+
+    def profile_tick(self, seen=None):
+        seen = {} if seen is None else seen
+        gs.hydra_profile_tick(self.cfg, seen)
+        return gs.hydra_profile_tick(self.cfg, seen)
+
+    def test_profile_is_off_by_default(self):
+        calls = self.online({"42": self.server_game(0)})
+        self.put("42", remoteId="a")
+        del self.cfg["hydra_profile"]
+        self.assertEqual(self.profile_tick(), [])
+        self.cfg["hydra_profile"] = True
+        with mock.patch.object(gs, "DRY_RUN", True):
+            self.assertEqual(self.profile_tick(), [])
+        self.assertEqual(calls, [])
+
+    def test_profile_counts_the_other_sources(self):
+        games = {"42": self.server_game(0, 6000)}
+        self.online(games)
+        self.put("42", remoteId="a")
+        self.assertEqual(self.profile_tick(), ["42"])
+        self.assertEqual(games["42"]["runtimeByPlatform"]["hydra"], 30000)
+
+    def test_profile_keeps_many_more_hours(self):
+        self.put("42", remoteId="a")
+        for hydra, after in ((100 * 3600, 100 * 3600), (36000 + 900, 36000)):   # small excess: corrected
+            games = {"42": self.server_game(hydra)}
+            self.online(games)
+            gs.hydra_profile_switch(True, self.cfg)
+            self.profile_tick()
+            self.assertEqual(games["42"]["runtimeByPlatform"]["hydra"], after)
+
+    def test_profile_renews_an_expired_sign_in(self):
+        calls = self.online({"42": self.server_game(0)}, expires=-10)
+        self.put("42", remoteId="a")
+        before = gs.ldb_read(self.db, b"auth")["values"]
+        self.assertEqual(self.profile_tick(), ["42"])
+        self.assertEqual(calls[0], ("POST", "/auth/refresh", {"refreshToken": "again"}, None))
+        self.assertEqual({c[3] for c in calls[1:]}, {"Bearer new"})
+        self.assertEqual(gs.ldb_read(self.db, b"auth")["values"], before)
+
+    def test_profile_errors(self):
+        self.put("42", remoteId="a")
+        for answers, expires, text, n in (
+                ({"refresh": 401}, -10, gs.HYDRA_SIGNED_OUT, 1),
+                ({"PUT": 500}, 60, "Hydra's server refused the playtime (error 500)", 2),
+                ({"GET": 302}, 60, "Hydra's server refused the playtime (error 302)", 1)):   # not followed
+            with self.subTest(text):
+                calls = self.online({"42": self.server_game(0)}, expires, **answers)
+                gs.hydra_profile_switch(True, self.cfg)
+                seen = {}
+                self.assertEqual(self.profile_tick(seen), [])
+                self.assertEqual(gs._read_hydra_profile()["error"], text)
+                self.assertEqual((len(calls), self.notify.call_count), (n, 1))
+                self.assertEqual(self.profile_tick(seen), [])             # waits before it tries again
+                self.assertEqual(len(calls), n)
+                later = gs.now() + 4000
+                with mock.patch.object(gs, "now", return_value=later):
+                    self.profile_tick(seen)
+                self.assertEqual((len(calls), self.notify.call_count), (2 * n, 1))   # told only once
+
+    def test_profile_offline(self):
+        self.online({"42": self.server_game(0)})
+        self.put("42", remoteId="a")
+        with mock.patch.object(gs, "HYDRA_API", "http://127.0.0.1:9"):
+            self.assertEqual(self.profile_tick(), [])
+        st = gs._read_hydra_profile()
+        self.assertEqual((st["error"], st["games"]), ("", {}))
+        self.assertGreater(st["retry"], gs.now())
+        self.notify.assert_not_called()
+
     def test_messages_are_translated(self):
         src = (HERE.parent / "ui/i18n.js").read_text(encoding="utf-8")
-        for text in (gs.HYDRA_OPEN, gs.HYDRA_BROKEN, "Hydra Launcher 5 wasn't found on this PC"):
+        for text in (gs.HYDRA_OPEN, gs.HYDRA_SIGNED_OUT, gs.HYDRA_BROKEN, "Hydra Launcher 5 wasn't found on this PC"):
             self.assertIn(json.dumps(text) + ":", src)
 
 

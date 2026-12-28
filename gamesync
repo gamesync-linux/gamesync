@@ -50,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.26.2"
+VERSION = "0.27.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -1854,7 +1854,7 @@ def restore_stats(game: Game) -> None:
 
 # ---- playtime per PC
 # playtime.json also keeps, per PC, the sessions `gamesync run` measured there:
-#   "pcs": {"<pc id>": {"name": "marcelo-pc", "os": "Omarchy", "device": "Desktop",
+#   "pcs": {"<pc id>": {"name": "living-room", "os": "Omarchy", "device": "Desktop",
 #                       "seconds": 22320, "sessions": 9, "last_played": 1795737625}}
 # The pc id is a hash of /etc/machine-id (the id itself never leaves the PC), so two PCs
 # with the same name stay apart. Time played before this existed, or without
@@ -3394,6 +3394,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
             "hydra": hydra_installed(),
+            "hydra_profile": {"on": bool(cfg.get("hydra_profile")), "error": _read_hydra_profile()["error"]},
             "needs": needs_you(games, checks),
             "update": update_status(cfg), "history": play_history(played),
             "lang": cfg.get("lang") if cfg.get("lang") in ("en", "pt") else "auto",
@@ -3908,24 +3909,28 @@ def _iso_seconds(text) -> int:
         return 0
 
 
+def steam_times(root: Path, cfg: dict) -> dict[str, tuple[int, int]]:
+    """AppID -> (minutes played, last played) of every game Steam knows on this PC."""
+    config = root / "userdata" / find_account_id(root, cfg) / "config/localconfig.vdf"
+    node = vdf_find(vdf_parse(config.read_text(encoding="utf-8")), APPS_PATH) if config.exists() else None
+
+    def num(a, key: str) -> int:
+        c = a.child(key)
+        return int(c.value) if c and c.value and c.value.isdigit() else 0
+    return {a.key: (num(a, "Playtime"), num(a, "LastPlayed")) for a in node.children} if node else {}
+
+
 def hydra_plan(cfg: dict) -> list[dict]:
     """What "Send to Hydra" would change, per game: Steam's playtime and achievements next to
     Hydra's. Only games in both libraries that Hydra doesn't import from Steam by itself."""
     root = find_steam_root()
-    config = root / "userdata" / find_account_id(root, cfg) / "config/localconfig.vdf"
-    node = vdf_find(vdf_parse(config.read_text(encoding="utf-8")), APPS_PATH) if config.exists() else None
-    steam = {a.key: a for a in node.children} if node else {}
-
-    def num(app: str, key: str) -> int:
-        c = steam[app].child(key) if app in steam else None
-        return int(c.value) if c and c.value and c.value.isdigit() else 0
-
+    steam = steam_times(root, cfg)
     plan, known = [], set(steam) | set(installed_games(root))
     for app, g in hydra_games().items():
         if g.get("hasActiveSteamImport") or app not in known:
             continue
         game, new, files = Game(app, cfg), {}, {}
-        minutes, last = num(app, "Playtime"), num(app, "LastPlayed")
+        minutes, last = steam.get(app, (0, 0))
         old_ms = _num(g.get("playTimeInMilliseconds"))
         other = _num(g.get("steamPlayTimeInMilliseconds"))   # Hydra shows the sum of both
         if minutes and abs(old_ms + other - minutes * 60000) >= 60000:
@@ -3988,6 +3993,156 @@ def hydra_send(cfg: dict) -> list[dict]:
         log(f"{p['name']}: sent to Hydra ({', '.join(bits)})")
         record(Game(p["app"], cfg), "playtime", f"Sent to Hydra: {', '.join(bits)}", cloud=False)
     return plan
+
+
+# Hydra's online profile. It has its own playtime, on Hydra's server: only what Hydra counted
+# itself while it was open, never what is written into its library. Opt-in ("hydra_profile" in
+# the config): the service then sets it to Steam's, with the same request as Hydra's own "Update
+# playtime" button. That needs the user's Hydra sign-in, which is read from Hydra's library each
+# time, sent only to HYDRA_API, and never saved or logged by gamesync.
+HYDRA_API = "https://hydra-api-us-east-1.losbroxas.org"
+HYDRA_RECHECK = 24 * 3600                                    # look at the server again this often
+HYDRA_LOWER = 30 * 60                                        # seconds; see hydra_profile_set
+HYDRA_SIGNED_OUT = "Hydra's sign-in expired. Open Hydra and sign in again."
+_HYDRA_TOKEN: dict = {}                                      # a renewed token, in memory only
+
+
+class HydraRefused(GameSyncError):
+    """Hydra's server answered with an error."""
+
+    def __init__(self, code: int):
+        super().__init__(f"Hydra's server refused the playtime (error {code})")
+        self.code = code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):   # never take the sign-in to another address
+        return None
+
+
+def hydra_request(method: str, path: str, body: dict | None = None, token: str = "") -> dict:
+    headers = {"User-Agent": f"gamesync/{VERSION}", "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(HYDRA_API + path, method=method, headers=headers,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=20) as r:
+            d = json.loads(r.read(2_000_000) or b"{}")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise HydraRefused(exc.code) from None
+    return d if isinstance(d, dict) else {}
+
+
+def hydra_token() -> str:
+    """The access token of the user's Hydra session. An expired one is renewed the way Hydra does
+    it, which leaves Hydra's own session as it is."""
+    try:
+        raw = ldb_read(HYDRA_DIR / "hydra-db", b"auth")["values"].get(b"auth")
+        auth = json.loads(raw) if raw else {}
+    except (OSError, ValueError, IndexError, struct.error):
+        raise GameSyncError(HYDRA_BROKEN) from None
+    access, renew = auth.get("accessToken"), auth.get("refreshToken")
+    if not access or not renew:
+        raise GameSyncError(HYDRA_SIGNED_OUT)
+    if _num(auth.get("tokenExpirationTimestamp")) / 1000 > time.time():
+        return access
+    if _HYDRA_TOKEN.get("of") != renew or _HYDRA_TOKEN["until"] <= time.time():
+        try:
+            d = hydra_request("POST", "/auth/refresh", {"refreshToken": renew})
+        except HydraRefused as exc:
+            raise (GameSyncError(HYDRA_SIGNED_OUT) if exc.code in (400, 401, 403) else exc) from None
+        if not d.get("accessToken"):
+            raise GameSyncError(HYDRA_SIGNED_OUT)
+        _HYDRA_TOKEN.update(of=renew, token=d["accessToken"],
+                            until=time.time() + _num(d.get("expiresIn")) - 300)
+    return _HYDRA_TOKEN["token"]
+
+
+def _hydra_profile_file() -> Path:
+    return STATE_DIR / "hydra-profile.json"
+
+
+def _read_hydra_profile() -> dict:
+    try:
+        d = json.loads(_hydra_profile_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = None
+    d = d if isinstance(d, dict) else {}
+    return {"games": d["games"] if isinstance(d.get("games"), dict) else {},
+            "error": str(d.get("error") or ""), "retry": int(_num(d.get("retry")))}
+
+
+def hydra_profile_set(app: str, minutes: int, token: str) -> int | None:
+    """Make one game's playtime in the online profile Steam's. Returns the minutes it had, or None
+    if nothing had to change. A profile that is far ahead is left alone: those are hours played in
+    Hydra itself, or on another PC, and lowering them can't be undone."""
+    path = f"/profile/games/steam/{app}"
+    try:
+        there = hydra_request("GET", path, token=token)
+    except HydraRefused as exc:
+        if exc.code == 404:   # not in the online library
+            return None
+        raise
+    if there.get("hasActiveSteamImport"):
+        return None
+    parts = there.get("runtimeByPlatform")
+    parts = parts if isinstance(parts, dict) else {"hydra": there.get("playTimeInSeconds")}
+    had, other = _num(parts.get("hydra")), _num(parts.get("steam")) + _num(parts.get("epic"))
+    want = max(0, minutes * 60 - int(other))   # the profile shows the sum
+    if abs(had - want) < 60 or had - want > HYDRA_LOWER:
+        return None
+    hydra_request("PUT", path + "/playtime", {"playTimeInSeconds": want}, token)
+    return int(had + other) // 60
+
+
+def hydra_profile_tick(cfg: dict, seen: dict) -> list[str]:
+    """Run by the service every minute. Returns the games whose online playtime it changed."""
+    if not cfg.get("hydra_profile") or DRY_RUN or not hydra_installed():
+        return []
+    times = {a: m for a, (m, _) in steam_times(find_steam_root(), cfg).items() if m}
+    if times != seen.get("times"):   # just changed: Hydra may still be sending its own count
+        seen["times"] = times
+        return []
+    t, st = now(), _read_hydra_profile()
+    if t < st["retry"] or (times == seen.get("done") and t < seen["next"]) or games_running():
+        return []
+    changed, token = [], ""
+    try:
+        for app, g in hydra_games().items():
+            minutes, old = times.get(app), st["games"].get(app)
+            if not minutes or not g.get("remoteId") or g.get("hasActiveSteamImport"):
+                continue
+            if isinstance(old, dict) and old.get("minutes") == minutes and t - _num(old.get("at")) < HYDRA_RECHECK:
+                continue
+            token = token or hydra_token()
+            had = hydra_profile_set(app, minutes, token)
+            st["games"][app] = {"minutes": minutes, "at": t}
+            if had is not None:
+                changed.append(app)
+                game = Game(app, cfg)
+                text = f"playtime {hours_text(had)} -> {hours_text(minutes)}"
+                log(f"{g.get('title') or game.name}: Hydra's online profile updated ({text})")
+                record(game, "playtime", f"Sent to Hydra's online profile: {text}", cloud=False)
+        st.update(error="", retry=0)
+        seen.update(done=times, next=t + 3600)
+    except GameSyncError as exc:
+        if str(exc) != st["error"]:
+            log(f"Hydra's online profile: {exc}", echo=False)
+            notify("Hydra profile not updated", str(exc))
+        st.update(error=str(exc), retry=t + 3600)
+    except (OSError, ValueError) as exc:   # offline, timeout, no JSON
+        log(f"Hydra's online profile: {type(exc).__name__}, trying again later", echo=False)
+        st["retry"] = t + 600
+    write_atomic(_hydra_profile_file(), json.dumps(st).encode())
+    return changed
+
+
+def hydra_profile_switch(on: bool, cfg: dict) -> None:
+    save_config({"hydra_profile": on})
+    cfg["hydra_profile"] = on
+    _hydra_profile_file().unlink(missing_ok=True)   # start fresh, without an old error's wait
 
 
 def cmd_hydra(args, cfg) -> int:
@@ -6490,6 +6645,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 save_config({"lang": lang})
                 cfg["lang"] = lang
                 return self._json(200, {"ok": True, "message": "Language: " + {"en": "English", "pt": "Português"}.get(lang, "auto")})
+            if path == "/api/settings/hydra-profile":   # Steam's playtime -> Hydra's online profile
+                on = bool(body.get("on"))
+                hydra_profile_switch(on, cfg)
+                return self._json(200, {"ok": True, "message":
+                                        "Hydra profile updates turned " + ("on" if on else "off")})
             if path == "/api/settings/save-finder":   # Ludusavi's list of save folders
                 on = bool(body.get("on"))
                 save_config({"save_finder": on})
@@ -7034,6 +7194,20 @@ def cmd_serve(args, cfg) -> int:
                     last_err = str(exc)
             time.sleep(5)
     threading.Thread(target=playtime_follow, daemon=True).start()
+
+    def hydra_profile():   # Steam's playtime -> Hydra's online profile (opt-in)
+        seen: dict = {}
+        last_err = ""
+        while True:
+            try:
+                hydra_profile_tick(cfg, seen)
+                last_err = ""
+            except Exception as exc:   # never let it die
+                if type(exc).__name__ != last_err:
+                    last_err = type(exc).__name__
+                    log(f"Hydra's online profile: {last_err}", echo=False)
+            time.sleep(60)
+    threading.Thread(target=hydra_profile, daemon=True).start()
 
     def outside_watch():   # gamesync games started without `gamesync run`
         watch = OutsideSessions(cfg, lambda: httpd.cache.get("apps", lambda: tracked_apps(cfg))

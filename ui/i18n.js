@@ -14,6 +14,13 @@
     // ---------- Hydra Launcher
     "Give Hydra the playtime and achievements you have in Steam. Nothing comes back from Hydra.": "Passa para o Hydra o tempo de jogo e as conquistas que você tem na Steam. Nada volta do Hydra.",
     "Send to Hydra": "Enviar para o Hydra",
+    "Keep my Hydra profile's playtime equal to Steam's": "Manter o tempo de jogo do meu perfil no Hydra igual ao da Steam",
+    "Hydra's online profile only counts what Hydra saw itself. gamesync uses your Hydra sign-in on this PC to correct it after each game. If the profile has many more hours, they stay. Hydra marks the corrected games as updated by hand.": "O perfil online do Hydra só conta o que o próprio Hydra viu. O gamesync usa o seu login do Hydra neste PC para corrigir isso depois de cada jogo. Se o perfil tiver muito mais horas, elas ficam. O Hydra marca os jogos corrigidos como atualizados manualmente.",
+    "Hydra profile updates turned on": "Atualização do perfil do Hydra ligada",
+    "Hydra profile updates turned off": "Atualização do perfil do Hydra desligada",
+    "Hydra's sign-in expired. Open Hydra and sign in again.": "O login do Hydra venceu. Abra o Hydra e entre de novo.",
+    "Hydra's server refused the playtime (error {n})": "O servidor do Hydra recusou o tempo de jogo (erro {n})",
+    "Sent to Hydra's online profile: playtime {a} -> {b}": "Enviado para o perfil online do Hydra: tempo de jogo {a} -> {b}",
     "Send to Hydra?": "Enviar para o Hydra?",
     "Hydra is up to date": "O Hydra está em dia",
     "Hydra gets Steam's numbers for these games. Its library is backed up first.": "O Hydra recebe os números da Steam nestes jogos. Antes é feito um backup da biblioteca dele.",

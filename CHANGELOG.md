@@ -4,6 +4,15 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.27.0 — 2026-12-28
+
+- **Your Hydra profile can show Steam's playtime too** (off by default, a checkbox under "Hydra
+  Launcher"). "Send to Hydra" only changes Hydra's library on this PC; the online profile has its
+  own count, of what Hydra saw itself. When this is on, the service sets it to Steam's after each
+  game, with Hydra open or closed, using your Hydra sign-in on this PC. Games Hydra imports from
+  Steam by itself are left alone, and so are games with many more hours in the profile than in
+  Steam. Hydra marks the corrected ones as updated by hand.
+
 ## 0.26.2 — 2026-12-26
 
 - **Google Drive no longer refuses to delete some old backups.** The real cause of the 403 error:

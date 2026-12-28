@@ -681,6 +681,22 @@ async function sendToHydra(btn) {
   if (r) toast(r.message);
 }
 
+function renderHydra(o) {
+  $("#hydra-block").hidden = !o.hydra;
+  const p = o.hydra_profile || {};
+  if (!$("#hydra-profile").disabled) $("#hydra-profile").checked = !!p.on;
+  $("#hydra-error").hidden = !(p.on && p.error);
+  $("#hydra-error").textContent = T(p.error || "");
+}
+
+async function setHydraProfile(box) {
+  box.disabled = true;
+  try { toast((await api("/api/settings/hydra-profile", { on: box.checked })).message); }
+  catch (e) { box.checked = !box.checked; toast(e.message, true); }
+  box.disabled = false;
+  refresh();
+}
+
 async function refresh(force = false) {
   try {
     if (force) await api("/api/refresh", {});
@@ -692,7 +708,7 @@ async function refresh(force = false) {
     }
     renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
-    $("#hydra-block").hidden = !overview.hydra;
+    renderHydra(overview);
     tick();
   } catch (e) {
     if (e.message !== "Not signed in") $("#updated").textContent = T("Offline — retrying");
@@ -1510,6 +1526,7 @@ $("#activity").addEventListener("click", (e) => { if (e.target === e.currentTarg
 // ---------- start
 $("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));
 $("#hydra-send").addEventListener("click", (e) => sendToHydra(e.currentTarget));
+$("#hydra-profile").addEventListener("change", (e) => setHydraProfile(e.currentTarget));
 $("#detail").addEventListener("close", () => { openApp = null; });
 $("#detail").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 20000);

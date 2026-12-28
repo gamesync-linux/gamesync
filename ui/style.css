@@ -452,6 +452,10 @@ a.usual:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .confirm .row { display: flex; justify-content: flex-end; gap: 8px; }
 .hydra-list { list-style: none; margin: 0 0 18px; padding: 0; max-height: 46vh; overflow: auto; }
 #hydra-send { justify-self: start; align-self: flex-start; width: max-content; }
+.hydra-profile { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; max-width: 760px; font-size: 13.5px; cursor: pointer; }
+.hydra-profile input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
+.hydra-profile > span { display: grid; gap: 3px; }
+.hydra-error { color: var(--warn); }
 .hydra-list li { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 9px 0; border-top: 1px solid var(--line-soft); font-size: 13.5px; }
 .hydra-list li strong { flex: 1 0 100%; }
 .hydra-list em { font-style: normal; color: var(--muted); }
