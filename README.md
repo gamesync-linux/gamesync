@@ -190,10 +190,11 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   state of your cloud saves, your week, your latest achievement and the easiest one left, recent
   Steam screenshots, and games to go back to.
 - **Keyboard**: arrows move between tiles and games, Enter plays or opens, M shows a game's
-  details, Page Up and Page Down change pages.
+  details, P plays the selected game, Page Up and Page Down change pages.
 - **Games**: cover art, sync status ("In sync", "Newer saves in cloud", "Open on laptop",
-  "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
-  the right button for each case (Sync now, Download, Set up, Remove lock).
+  "Changes not uploaded", ...), achievements (e.g. 9 of 37) and playtime, with a **Play** button
+  (**Playing now** while the game is open) and the right one for each case (Sync now, Download,
+  Set up, Remove lock).
 - **Activity**: everything gamesync did on all your PCs, newest first —
   uploads, downloads, play sessions, new achievements, backups and problems — filtered by game
   or kind.
@@ -438,6 +439,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `watch_saves` | (optional) `false` stops looking at which folders games wrote to while they ran ([other save folders](#other-save-folders)) |
 | `launch_tips` | (optional) `false` stops downloading ProtonDB's reports for [launch option tips](#launch-option-tips) |
 | `update_check` | (optional) `false` stops the daily check for a new gamesync version on GitHub |
+| `play_via_hydra` | (optional) `true` makes the dashboard's Play button start games through Hydra Launcher 5, which hands them to Steam. Only for games whose copy in Hydra is the Steam one |
 | `hydra_profile` | (optional) `true` keeps the playtime in your Hydra Launcher online profile equal to Steam's (a profile that is more than 30 minutes ahead is left alone). Uses your Hydra sign-in on this PC, sent only to Hydra's own server; Hydra marks the games as updated by hand |
 | `watch_outside` | (optional) `false` stops watching for gamesync games started without `gamesync run` |
 | `removed` | games taken out with **Remove from gamesync** on this PC (hidden here even if their cloud copy is kept) |

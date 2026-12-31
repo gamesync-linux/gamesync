@@ -4,6 +4,21 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.28.1 — 2026-12-31
+
+- **New game cards and a new game page.** Every game has its own **Play** button, on its card and when
+  you open it, and the open game comes first, outlined in green. Cards show the game's art with its
+  logo, playtime, last session and achievements. The open game has a wide picture with Play, Upload
+  and Download, and its numbers and scores in one strip. **P** plays the selected game.
+- **The dashboard knows right away that a game is open.** It shows **Playing now** with the time
+  instead of the Play button, "Starting…" after you press Play, and "Syncing…" while the saves go up
+  or down. Before, it took up to 5 minutes to notice, and Play stayed there.
+- **Start games through Hydra** (off by default, a checkbox under "Hydra Launcher" on the System
+  page). Play then asks Hydra Launcher 5, which starts the game in Steam, and opens if it was closed,
+  so it counts the playtime. Only for games whose copy in Hydra is the Steam one, without extra
+  launch arguments in Hydra; the others start in Steam as before.
+- A game that crashed together with gamesync no longer stays as "Playing on this PC".
+
 ## 0.28.0 — 2026-12-31
 
 - **A new dashboard, with a Hub.** It opens on your last game, with its art and a **Play** button

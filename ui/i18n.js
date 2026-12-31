@@ -66,6 +66,19 @@
     "No games here yet": "Nenhum jogo aqui ainda",
     "Pick the games to sync on the Games page": "Escolha os jogos para sincronizar na página Jogos",
     "Starting {g}…": "Abrindo {g}…",
+    "Starting…": "Abrindo…",
+    "Starting {g} through Hydra…": "Abrindo {g} pelo Hydra…",
+    "via Hydra": "via Hydra",
+    "Hydra starts it in Steam": "O Hydra abre o jogo na Steam",
+    "Games start through Hydra": "Os jogos abrem pelo Hydra",
+    "Games start through Steam": "Os jogos abrem pela Steam",
+    "Start games through Hydra": "Abrir os jogos pelo Hydra",
+    "Play asks Hydra, which starts the game in Steam. Hydra opens if it was closed, so it counts the playtime and shows its notices. Works for games whose copy in Hydra is the Steam one, without extra launch arguments there; the others start in Steam. If a game's automatic cloud sync is on in Hydra, Hydra may restore its own cloud saves before the game, or ask which to keep.":
+      "O botão Jogar chama o Hydra, que abre o jogo na Steam. Se o Hydra estiver fechado, ele abre, e assim conta o tempo de jogo e mostra os avisos dele. Vale para jogos que no Hydra apontam para a cópia da Steam, sem argumentos extras lá; os outros abrem direto pela Steam. Se a sincronização automática do jogo estiver ligada no Hydra, ele pode restaurar os saves da nuvem dele antes do jogo ou perguntar quais manter.",
+    "Saves and Launch Options": "Saves e opções de inicialização",
+    "Not played yet": "Ainda não jogado",
+    "{n} of {m} achievements": "{n} de {m} conquistas",
+    "Syncing…": "Sincronizando…",
     "This game isn't installed on this PC": "Este jogo não está instalado neste PC",
 
     // ---------- times and amounts

@@ -97,6 +97,9 @@
         <span><b>Keep my Hydra profile's playtime equal to Steam's</b>
           <span class="muted">Hydra's online profile only counts what Hydra saw itself. gamesync uses your Hydra sign-in on this PC to correct it after each game. If the profile has many more hours, they stay. Hydra marks the corrected games as updated by hand.</span>
           <span class="hydra-error" id="hydra-error" hidden></span></span></label>
+      <label class="hydra-profile"><input type="checkbox" id="hydra-play">
+        <span><b>Start games through Hydra</b>
+          <span class="muted">Play asks Hydra, which starts the game in Steam. Hydra opens if it was closed, so it counts the playtime and shows its notices. Works for games whose copy in Hydra is the Steam one, without extra launch arguments there; the others start in Steam. If a game's automatic cloud sync is on in Hydra, Hydra may restore its own cloud saves before the game, or ask which to keep.</span></span></label>
     </section>
 
     <footer class="foot" id="foot" data-in="system"></footer>

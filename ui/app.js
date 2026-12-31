@@ -51,6 +51,8 @@ const ICONS = {
   restore: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5",
   desktop: "M3 4h18v12H3zM8 20h8m-4-4v4",
   laptop: "M5 5h14v10H5zM2 19h20",
+  play: "M7 4.5v15l12.5-7.5z",
+  trophy: "M7 4h10v6a5 5 0 0 1-10 0zM7 6H3.5a3.5 3.5 0 0 0 3.8 4M17 6h3.5a3.5 3.5 0 0 1-3.8 4M12 15v5m-4 0h8",
   handheld: "M7 7h10a5 5 0 0 1 0 10H7A5 5 0 0 1 7 7zm1 3v4m-2-2h4m6-1h.01M18 13h.01",
 };
 function icon(name) {
@@ -83,7 +85,7 @@ const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
 const TONE = {
-  synced: "ok", playing: "live", elsewhere: "warn", "cloud-newer": "info", changed: "warn",
+  synced: "ok", playing: "live", syncing: "live", elsewhere: "warn", "cloud-newer": "info", changed: "warn",
   "not-uploaded": "warn", "not-setup": "warn", "not-installed": "", error: "err",
   conflict: "err", held: "warn",
 };
@@ -170,7 +172,7 @@ async function act(app, action, body = {}, btn = null) {
 }
 
 // ---------- state
-let overview = null, openApp = null, detailTab = "timeline", lastLoad = 0;
+let overview = null, openApp = null, detailTab = "timeline", detailMore = false, lastLoad = 0;
 
 function art(app, kind, list) {
   return list.includes(kind) ? `/api/games/${app}/art/${kind}` : null;
@@ -341,35 +343,32 @@ function renderAlerts(o) {
   }));
 }
 
+const played = (g) => Math.max(g.playtime.local, g.playtime.cloud);
+const achTotals = (a) => ({ got: Math.max(a.local, a.cloud), all: a.total || Math.max(a.local, a.cloud) });
 function statTiles(g) {
   const a = g.achievements, s = g.saves, p = g.playtime;
-  const achTotal = a.total || Math.max(a.local, a.cloud);
+  const { got, all } = achTotals(a);
   const achSub = a.cloud === a.local ? (a.total ? `of ${a.total}` : "unlocked") :
     `${a.cloud} in cloud`;
   const ptSub = p.cloud === p.local ? (p.last_played ? when(p.last_played) : "") :
     `cloud ${hours(p.cloud)}`;
-  return h("div.stats",
+  return [
+    h("div.stat", h("div.label", "Playtime"),
+      h("div.value", hours(played(g))),
+      h("div.sub" + (p.cloud !== p.local ? ".warn" : ""), ptSub)),
+    h("div.stat", h("div.label", "Achievements"),
+      h("div.value", `${got}`),
+      h("div.sub" + (a.cloud !== a.local ? ".warn" : ""), achSub),
+      all ? h("div.bar", h("i", { style: `width:${Math.round(100 * got / all)}%` })) : null),
     h("div.stat", h("div.label", "Saves"),
       h("div.value", s.cloud_rev ? `rev ${s.cloud_rev}` : "—"),
-      h("div.sub" + (s.files ? "" : ".warn"), s.files ? `${plural(s.files, "file")} · ${bytes(s.bytes)}` : "no local saves")),
-    h("div.stat", h("div.label", "Achievements"),
-      h("div.value", `${Math.max(a.local, a.cloud)}`),
-      h("div.sub" + (a.cloud !== a.local ? ".warn" : ""), achSub),
-      achTotal ? h("div.bar", h("i", { style: `width:${Math.round(100 * Math.max(a.local, a.cloud) / achTotal)}%` })) : null),
-    h("div.stat", h("div.label", "Playtime"),
-      h("div.value", hours(Math.max(p.local, p.cloud))),
-      h("div.sub" + (p.cloud !== p.local ? ".warn" : ""), ptSub)));
+      h("div.sub" + (s.files ? "" : ".warn"), s.files ? `${plural(s.files, "file")} · ${bytes(s.bytes)}` : "no local saves"))];
 }
 
 function stateBadge(g) {
   return h("span.state", { dataset: { tone: TONE[g.state] || "" } }, h("span.dot"), g.state_text);
 }
 
-function artBox(g, kind = "header") {
-  const src = art(g.app, kind, g.art) || art(g.app, "header", g.art) || art(g.app, "hero", g.art);
-  return h("div.art",
-    src ? h("img", { src, alt: "", loading: "lazy" }) : h("div.placeholder", initials(g.name)));
-}
 // ---------- game info: scores and ratings (Steam, Metacritic, ProtonDB)
 const TIER_NAME = { native: "Native", platinum: "Platinum", gold: "Gold", silver: "Silver",
   bronze: "Bronze", borked: "Borked", pending: "Pending" };
@@ -394,14 +393,9 @@ async function setGameInfo(on, app) {
   refresh();
 }
 
-function ratings(g) {
-  if (!g.info_enabled) {
-    const on = h("button.linkish", { type: "button" }, "Show scores from Steam, ProtonDB and SteamSpy");
-    on.addEventListener("click", () => setGameInfo(true, g.app));
-    return h("div.rates-foot", on);
-  }
-  const i = g.info || {};
-  const tile = (href, label, value, sub, title) => h(href ? "a.rate" : "div.rate",
+function scoreTiles(g) {
+  const i = (g.info_enabled && g.info) || {};
+  const tile = (href, label, value, sub, title) => h(href ? "a.stat.rate" : "div.stat.rate",
     href ? { href, target: "_blank", rel: "noopener noreferrer", title } : { title },
     h("div.label", label), h("div.value", ...value), h("div.sub", sub));
   const tiles = [];
@@ -424,12 +418,20 @@ function ratings(g) {
       `${plural(p.reports, "report")}${trend}`,
       `How well it runs on Linux, from ${p.reports.toLocaleString()} player reports. Open on ProtonDB`));
   }
+  return tiles;
+}
+
+function scoresFoot(g) {
+  if (!g.info_enabled) {
+    const on = h("button.linkish", { type: "button" }, "Show scores from Steam, ProtonDB and SteamSpy");
+    on.addEventListener("click", () => setGameInfo(true, g.app));
+    return h("div.rates-foot", on);
+  }
   const off = h("button.linkish", { type: "button" }, "Turn off");
   off.addEventListener("click", () => setGameInfo(false, g.app));
-  const usual = usualPlay(g);
+  const usual = usualPlay(g), i = g.info || {};
   return h("div.rates-block",
-    tiles.length || usual ? null : h("div.rates-foot", "No scores found for this game."),
-    tiles.length ? h("div.rates", ...tiles) : null,
+    usual || i.metacritic || i.reviews || i.protondb ? null : h("div.rates-foot", "No scores found for this game."),
     usual,
     h("div.rates-foot", "From Steam, Metacritic, ProtonDB and SteamSpy · ", off));
 }
@@ -622,31 +624,50 @@ function renderGames(o) {
       h("code", "gamesync push <APPID>")));
     return;
   }
-  keepFocus(grid, () => grid.replaceChildren(...byRecent(o.games).map((g) => {
-    const s = g.saves;
-    const meta = g.state === "elsewhere" ? `Since ${when(g.lock?.time)}` :
-      s.cloud_time ? `Synced ${when(s.cloud_time)} · ${s.cloud_host}` : "Not synced yet";
-    const card = h("article.card.sel", { tabindex: "0", dataset: { key: `game-${g.app}`, app: g.app }, "aria-label": `${g.name}, ${g.state_text}` },
-      h("div", { style: "position:relative" }, artBox(g), stateBadge(g), artRatings(g)),
-      h("div.card-body",
-        h("h3.card-title", { title: g.name }, g.name),
-        statTiles(g),
-        h("div.card-foot", h("span.meta", { title: meta }, meta), primaryAction(g, o.steam_running))));
-    card.addEventListener("click", () => openDetail(g.app));
-    card.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === card) openDetail(g.app); });
-    return card;
-  })));
+  // the open game first, then the last played
+  const busy = (g) => (isPlaying(g) || waitText(g) ? 0 : 1);
+  keepFocus(grid, () => grid.replaceChildren(...byRecent(o.games).sort((a, b) => busy(a) - busy(b)).map((g) => gameCard(g, o))));
+}
+
+function gameCard(g, o) {
+  const s = g.saves, last = g.playtime.last_played, { got, all } = achTotals(g.achievements);
+  const src = art(g.app, "hero", g.art) || art(g.app, "header", g.art), logo = art(g.app, "logo", g.art);
+  const sync = g.state === "elsewhere" ? `Since ${when(g.lock?.time)}` :
+    s.cloud_time ? `Synced ${when(s.cloud_time)} · ${s.cloud_host}` : "Not synced yet";
+  // the picture: the game's name comes from its logo, or from the header picture, which has it drawn in
+  const plain = !logo && art(g.app, "header", g.art);
+  const pic = h("div.art",
+    src ? h("img", { src: plain || src, alt: "", loading: "lazy" }) : h("div.placeholder", document.createTextNode(initials(g.name))),
+    logo && src ? h("img.card-logo", { src: logo, alt: "", loading: "lazy" }) : null, isPlaying(g) ? null : stateBadge(g), artRatings(g));
+  // what the saves need comes with its name; "Sync now" when all is fine is only an icon
+  const act1 = isPlaying(g) || waitText(g) ? null : primaryAction(g, o.steam_running);
+  if (act1 && g.state === "synced") {
+    act1.replaceChildren(icon("sync"));
+    act1.className = "btn icon-only";
+    act1.title = T("Sync now"); act1.setAttribute("aria-label", T("Sync now"));
+  }
+  const card = h("article.card.sel" + (isPlaying(g) ? ".live" : "") + (g.installed ? "" : ".away"),
+    { tabindex: "0", dataset: { key: `game-${g.app}`, app: g.app }, "aria-label": `${g.name}, ${g.state_text}` }, pic,
+    h("div.card-body",
+      h("div.card-head", h("h3.card-title", { title: g.name }, document.createTextNode(g.name)), h("b.card-time", hours(played(g)))),
+      h("div.card-lines", h("div", last ? `Last played ${when(last)}` : "Not played yet"), h("div", { title: sync }, sync)),
+      all ? h("div.card-ach", { title: `${got} of ${all} achievements` }, icon("trophy"),
+        h("div.bar", h("i", { style: `width:${Math.round(100 * got / all)}%` })), h("span", `${got}/${all}`)) : null,
+      h("div.card-foot", playControl(g), h("span.grow"), act1)));
+  card.addEventListener("click", () => openDetail(g.app));
+  card.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === card) openDetail(g.app); });
+  return card;
 }
 
 function renderOthers(o) {
   $("#others-block").hidden = !o.others.length;
   $("#others").replaceChildren(...o.others.map((g) => {
-    const src = art(g.app, "header", g.art);
+    const src = art(g.app, "header", g.art) || art(g.app, "hero", g.art);
     const b = h("button.btn.small", { type: "button" }, icon("wrench"), "Set up");
     if (o.steam_running) { b.disabled = true; b.title = T("Close Steam first: Steam rewrites Launch Options when it exits"); }
     b.addEventListener("click", () => act(g.app, "setup", {}, b));
     return h("div.other",
-      h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : null),
+      h("div.thumb", src ? h("img", { src, alt: "", loading: "lazy" }) : h("span", document.createTextNode(initials(g.name)))),
       h("div.name", { title: g.name }, g.name), b);
   }));
 }
@@ -697,11 +718,12 @@ function renderHydra(o) {
   if (!$("#hydra-profile").disabled) $("#hydra-profile").checked = !!p.on;
   $("#hydra-error").hidden = !(p.on && p.error);
   $("#hydra-error").textContent = T(p.error || "");
+  if (!$("#hydra-play").disabled) $("#hydra-play").checked = !!o.hydra_play?.on;
 }
 
-async function setHydraProfile(box) {
+async function setHydra(box, setting) {
   box.disabled = true;
-  try { toast((await api("/api/settings/hydra-profile", { on: box.checked })).message); }
+  try { toast((await api(`/api/settings/${setting}`, { on: box.checked })).message); }
   catch (e) { box.checked = !box.checked; toast(e.message, true); }
   box.disabled = false;
   refresh();
@@ -923,7 +945,7 @@ function doneCard() {
 async function openDetail(app, keepTab = false) {
   const dlg = $("#detail");
   openApp = app;
-  if (!keepTab) detailTab = "timeline";
+  if (!keepTab) { detailTab = "timeline"; dlg.scrollTop = 0; }
   if (!dlg.open) {
     dlg.replaceChildren(h("div.hero"), h("div.detail-body", h("div.muted", "Loading…")));
     dlg.showModal();
@@ -935,9 +957,6 @@ async function openDetail(app, keepTab = false) {
   const logoSrc = art(app, "logo", g.art);
   const close = h("button.btn.small.close", { type: "button", "aria-label": "Close" }, icon("x"));
   close.addEventListener("click", () => dlg.close());
-  const hero = h("div.hero", heroSrc ? h("img.bg", { src: heroSrc, alt: "" }) : null,
-    logoSrc ? h("img.logo", { src: logoSrc, alt: g.name }) : h("div.title-fallback", g.name), close);
-
   const steamOpen = overview?.steam_running;
   const btn = (label, ic, action, opts = {}) => {
     const b = h("button.btn" + (opts.cls || ""), { type: "button" }, icon(ic), label);
@@ -948,15 +967,23 @@ async function openDetail(app, keepTab = false) {
     });
     return b;
   };
-  const busyHere = g.state === "playing" ? "The game is running on this PC" : null;
+  const busyHere = g.state === "playing" ? "The game is running on this PC" : g.state === "syncing" ? "Syncing…" : null;
+  const up = ["changed", "not-uploaded"].includes(g.state), down = g.state === "cloud-newer";
+  const last = g.playtime.last_played;
+  // Play stands out; Upload or Download only does when the saves need it
+  const hero = h("div.hero", heroSrc ? h("img.bg", { src: heroSrc, alt: "" }) : null,
+    h("div.hero-text",
+      logoSrc ? h("img.logo", { src: logoSrc, alt: g.name }) : h("div.title-fallback", document.createTextNode(g.name)),
+      h("div.hero-line", isPlaying(g) ? null : stateBadge(g), h("span", `${dur(played(g))} played`), last ? h("span", `Last played ${when(last)}`) : null),
+      h("div.hero-actions", playControl(g),
+        btn("Upload", "up", "push", { cls: up ? ".primary" : ".glass", disabled: busyHere }),
+        btn("Download", "down", "pull", {
+          cls: down ? ".primary" : ".glass", disabled: busyHere,
+          confirm: g.state === "changed" || g.state === "conflict" ? ["Download from the cloud?",
+            "This PC has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.", "Download"] : null,
+          body: { force: true },
+        }))));
   const actions = h("div.actions",
-    btn("Upload", "up", "push", { cls: ".primary", disabled: busyHere }),
-    btn("Download", "down", "pull", {
-      disabled: busyHere,
-      confirm: g.state === "changed" || g.state === "conflict" ? ["Download from the cloud?",
-        "This PC has save changes that are not in the cloud. They are backed up on this PC first, then replaced by the cloud saves.", "Download"] : null,
-      body: { force: true },
-    }),
     g.configured ? null : btn("Set up Launch Options", "wrench", "setup", {
       cls: ".wide", disabled: steamOpen ? "Close Steam first: Steam rewrites Launch Options when it exits" : null,
     }),
@@ -970,8 +997,7 @@ async function openDetail(app, keepTab = false) {
   actions.append(remove);
 
   const s = g.saves;
-  const info = h("div.kv",
-    h("div", "Status: ", h("b", g.state_text)),
+  const info = h("details.kv", { open: detailMore || !g.configured ? "" : null }, h("summary", "Saves and Launch Options"),
     h("div", "Cloud: ", h("b", s.cloud_rev ? `rev ${s.cloud_rev}` : "nothing yet"),
       s.cloud_time ? ` · ${when(s.cloud_time)} from ${s.cloud_host}` : ""),
     h("div", "This PC last saw: ", h("b", s.seen_rev != null ? `rev ${s.seen_rev}` : "—")),
@@ -979,7 +1005,8 @@ async function openDetail(app, keepTab = false) {
     g.configured ? null : h("div.hint", "Needs: ", h("code", g.suggested_launch_options)),
     h("div", "Save folder: ", h("code", s.folder)));
 
-  const side = h("div.side", h("div", stateBadge(g)), statTiles(g), steamBehind(g), pcPlaytime(g), ratings(g), actions, info);
+  info.addEventListener("toggle", () => { detailMore = info.open; });
+  const side = h("div.side", steamBehind(g), pcPlaytime(g), scoresFoot(g), info, actions);
 
   const tabs = h("div.tabs", { role: "tablist" });
   const panel = h("div.panel");
@@ -994,7 +1021,8 @@ async function openDetail(app, keepTab = false) {
   if (choice) panel.append(choice);
   panel.append(...(detailTab === "timeline" ? timeline(g) : detailTab === "play" ? [playView(g.history, true)]
     : detailTab === "launch" ? launchTips(g) : achievements(g)).filter((x) => x != null));
-  dlg.replaceChildren(hero, h("div.detail-body", side, h("div", tabs, panel)));
+  dlg.replaceChildren(h("div.close-row", close), hero, h("div.facts", ...statTiles(g), ...scoreTiles(g)),
+    h("div.detail-body", h("div", tabs, panel), side));
 }
 
 // "both changed" and "upload held": the player decides, nothing is overwritten before that
@@ -1271,7 +1299,7 @@ function timeline(g) {
         h("div.when", `${s.cloud_time ? fmtFull.format(new Date(s.cloud_time * 1000)) : ""} · from ${s.cloud_host || "?"}`)),
       h("div")));
   }
-  const busy = g.state === "playing" || g.lock;
+  const busy = ["playing", "syncing"].includes(g.state) || g.lock;
   for (const b of g.backup_list) {
     const restore = h("button.btn.small.go", { type: "button" }, icon("restore"), "Restore");
     restore.addEventListener("click", async () => {
@@ -1531,7 +1559,8 @@ async function showActivity() {
 // ---------- start
 $("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));
 $("#hydra-send").addEventListener("click", (e) => sendToHydra(e.currentTarget));
-$("#hydra-profile").addEventListener("change", (e) => setHydraProfile(e.currentTarget));
+$("#hydra-profile").addEventListener("change", (e) => setHydra(e.currentTarget, "hydra-profile"));
+$("#hydra-play").addEventListener("change", (e) => setHydra(e.currentTarget, "play-via-hydra"));
 $("#detail").addEventListener("close", () => { openApp = null; });
 $("#detail").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 20000);

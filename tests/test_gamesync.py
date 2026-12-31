@@ -27,6 +27,10 @@ loader = importlib.machinery.SourceFileLoader("gamesync", str(HERE.parent / "gam
 spec = importlib.util.spec_from_loader("gamesync", loader)
 gs = importlib.util.module_from_spec(spec)
 loader.exec_module(gs)
+# the tests never touch this PC's own settings
+_CONFIG = tempfile.TemporaryDirectory(prefix="gamesync-tests-")
+gs.CONFIG_DIR = Path(_CONFIG.name)
+gs.CONFIG_FILE = gs.CONFIG_DIR / "config.json"
 
 # never touch the real log/state while testing
 _TEST_STATE = Path(tempfile.mkdtemp(prefix="gamesync-test-"))
@@ -1113,6 +1117,41 @@ class HydraTests(FakeSteamCase):
 
     def game(self, app="42"):
         return gs.hydra_games()[app]
+
+    # ---- the Hub's Play button through Hydra
+    def test_play_through_hydra_only_for_the_steam_copy(self):
+        root = gs.find_steam_root()
+        steam = self.tmp / "Steam/steamapps/common/TestGame"
+        other = self.tmp / "Games/TestGame"
+        for folder in (steam, other, steam.parent / "TestGame 2"):
+            folder.mkdir(parents=True)
+            (folder / "game.exe").write_text("x")
+        on = {"play_via_hydra": True}
+        for exe, works in ((steam / "game.exe", True), (other / "game.exe", False), (steam / "gone.exe", False),
+                           (steam.parent / "TestGame 2/game.exe", False), (None, False)):
+            self.put("42", executablePath=str(exe) if exe else None)
+            self.assertEqual(gs.hydra_playable(root, on), {"42"} if works else set(), exe)
+        self.put("42", executablePath=str(steam / "game.exe"))
+        self.assertEqual(gs.hydra_playable(root, {}), set())   # off by default
+        for options, works in (("MANGOHUD=1 %command%", True), ("", True), ("%command% --steamless", False), ("-windowed", False)):
+            self.put("42", executablePath=str(steam / "game.exe"), launchOptions=options)
+            self.assertEqual(gs.hydra_playable(root, on), {"42"} if works else set(), options)
+        self.put("42", executablePath=str(steam / "game.exe"), launchOptions=None)
+
+        spawned = []
+        with mock.patch.object(gs, "_spawn_desktop", lambda argv, what, stays=False: spawned.append((argv, stays))), \
+                mock.patch.object(gs, "link_command", lambda link, *a: ["hydra", link]), \
+                mock.patch.object(gs, "open_steam_link") as steam_link:
+            self.assertEqual(gs.play_game("42", on), "Starting Test Game through Hydra…")
+            self.assertEqual(spawned, [(["hydra", "hydralauncher://run?shop=steam&objectId=42"], True)])
+            steam_link.assert_not_called()
+            gs.play_game("42", {})
+            steam_link.assert_called_once_with("steam://rungameid/42")
+            with mock.patch.object(gs, "link_command", lambda *a: None):   # no program for the link
+                gs.play_game("42", on)
+            with mock.patch.object(gs, "hydra_games", side_effect=gs.GameSyncError("busy")):
+                gs.play_game("42", on)
+            self.assertEqual((len(spawned), steam_link.call_count), (1, 3))
 
     # ---- the database
     def test_reads_tables_and_the_log(self):
@@ -3198,16 +3237,16 @@ class SteamLinkCommandTests(unittest.TestCase):
     def test_quoted_exec_is_used(self):
         self.entry(self.user, f'Exec="{self.launcher}" %U')
         self.entry(self.system, "Exec=/bin/sh %U")
-        self.assertEqual(gs.steam_link_command("steam://open/games"),
+        self.assertEqual(gs.link_command("steam://open/games"),
                          [str(self.launcher), "steam://open/games"])
 
     def test_missing_program_falls_back_to_next_folder(self):
         self.entry(self.user, 'Exec="/nowhere/steam" %U')
         self.entry(self.system, f'Exec="{self.launcher}" -silent %F %i')
-        self.assertEqual(gs.steam_link_command("steam://exit"), [str(self.launcher), "-silent", "steam://exit"])
+        self.assertEqual(gs.link_command("steam://exit"), [str(self.launcher), "-silent", "steam://exit"])
 
     def test_nothing_found_uses_xdg_open(self):
-        self.assertIsNone(gs.steam_link_command("steam://exit"))
+        self.assertIsNone(gs.link_command("steam://exit"))
         seen = []
         with mock.patch.object(gs, "_spawn_desktop", lambda argv, what: seen.append(argv)), \
                 mock.patch.object(gs.shutil, "which", lambda name: "/usr/bin/" + name):
@@ -3249,6 +3288,56 @@ class HubTests(DashboardServerTests):
         self.assertEqual(gs.player_info(root, "1"), {"name": "Robin", "avatar": True})
         self.assertEqual(self.req("GET", "/api/avatar")[0], 200)
         self.assertEqual(self.req("GET", "/api/avatar", token="wrong")[0], 401)
+
+    def report(self, cache=None):
+        installed = gs.installed_games(gs.find_steam_root())
+        return gs.game_report("42", self.cfg, cache or gs.CloudCache(), installed, {"42": "gamesync run %command%"})
+
+    def test_open_game_shows_at_once(self):
+        old, gs.STATE_DIR = gs.STATE_DIR, self.tmp / "state"
+        self.addCleanup(setattr, gs, "STATE_DIR", old)
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)
+        gs.set_launch_options(game, "gamesync run %command%")
+        cache = self.httpd.cache
+
+        def state():
+            return next(g for g in self.req("GET", "/api/overview")[1]["games"] if g["app"] == "42")
+        self.assertEqual((state()["state"], state()["playing_since"]), ("synced", None))
+        cache.PLAYING_TTL = cache.ttl = 9999   # whatever was read from the cloud stays "fresh"
+        gs.mark_running("42", True, gs._launches_dir())
+        self.assertEqual(state()["state"], "syncing")   # downloading before the game
+        gs.mark_running("42", True)
+        g = state()
+        self.assertEqual(g["state"], "playing")
+        self.assertAlmostEqual(g["playing_since"], time.time(), delta=5)
+        self.assertEqual(self.req("GET", "/api/live")[1]["live"]["42"]["state"], "playing")
+        self.assertEqual(self.req("GET", "/api/live", token="wrong")[0], 401)
+        gs.mark_running("42", False)
+        self.assertEqual(state()["state"], "syncing")   # uploading after it
+        (game.saves / "slot.save").write_text("level 9")
+        gs.push_saves(game)
+        gs.mark_running("42", False, gs._launches_dir())
+        self.assertEqual(state()["state"], "synced")     # the new upload is read, not the old copy
+        self.assertEqual(self.req("GET", "/api/live")[1], {"live": {}})
+
+    def test_lock_left_by_a_crash_is_not_playing(self):
+        game = gs.Game("42", self.cfg)
+        gs.push_saves(game)
+        gs.write_lock(game)
+        self.assertEqual(self.report()["state"], "playing")
+        with mock.patch.object(gs.os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.report()["state"], "synced")
+
+    def test_run_leaves_a_note_from_start_to_end(self):
+        seen = []
+
+        def run_game(app, argv, cfg):
+            seen.append(gs.games_running(gs._launches_dir()))
+            raise RuntimeError("boom")
+        with mock.patch.object(gs, "run_game", run_game), self.assertRaises(RuntimeError):
+            gs.cmd_run(mock.Mock(command=["true"], app="42"), self.cfg)
+        self.assertEqual((seen, gs.games_running(gs._launches_dir())), ([["42"]], []))
 
     def test_several_steam_accounts(self):
         root = self.tmp / "Steam"

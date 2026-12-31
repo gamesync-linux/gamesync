@@ -117,7 +117,7 @@
   }
 
   var STATE_LEVEL = {
-    "synced": "ok", "playing": "info", "elsewhere": "warn", "cloud-newer": "info",
+    "synced": "ok", "playing": "info", "syncing": "info", "elsewhere": "warn", "cloud-newer": "info",
     "changed": "warn", "not-uploaded": "warn", "not-setup": "warn", "not-installed": "muted",
     "error": "err", "conflict": "err", "held": "warn"
   };
@@ -783,7 +783,7 @@
 
     var actions = h("div", "gs-actions");
     var running = busy[g.app];
-    var playing = g.state === "playing";
+    var playing = g.state === "playing" || g.state === "syncing";
     function button(label, action, primary, body) {
       var b = h("button", "gs-btn" + (primary ? " primary" : ""),
         running === action ? (action === "pull" ? "Downloading…" : action === "push" ? "Uploading…" : "Working…") : label);

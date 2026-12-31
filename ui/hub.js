@@ -50,19 +50,61 @@ function renderAmbient(g) {
 }
 
 // ---------- the Hub
-const QUIET = ["synced", "playing", "not-installed"];   // states that need nothing from the player
+const QUIET = ["synced", "playing", "syncing", "not-installed"];   // states that need nothing from the player
 const ago = (ts) => (Date.now() / 1000 - ts) / 86400;   // days
 
+let starting = null;   // {app, until}: Play was pressed and the game isn't open yet
 async function playGame(g, btn) {
-  if (g.state === "playing" || btn?.disabled) return;
+  if (btn.disabled) return;
   const r = await run(btn, () => api(`/api/games/${g.app}/play`, {}));
-  if (r) toast(r.message);
+  if (!r) return;
+  toast(r.message);
+  starting = { app: g.app, until: Date.now() + 120000 };
+  redrawPlay();
 }
+function redrawPlay() {
+  renderHub(overview); renderGames(overview);
+  if (openApp && $("#detail").open) openDetail(openApp, true);
+}
+const isPlaying = (g) => g.state === "playing";
+const waitText = (g) => (g.state === "syncing" ? "Syncing…" : starting?.app === g.app && !isPlaying(g) ? "Starting…" : null);
+
+// The Play button of an installed game. While the game is open there is nothing to press: it
+// gives way to a status. kbd: the key that presses it, shown on the button.
+function playControl(g, kbd = null) {
+  if (!g.installed) return null;
+  const wait = waitText(g);
+  if (isPlaying(g) || wait) {
+    const min = isPlaying(g) && g.playing_since ? Math.floor((Date.now() / 1000 - g.playing_since) / 60) : 0;
+    return h("div.now-playing" + (wait ? ".wait" : ""), { role: "status" }, h("span.dot"), h("b", wait || "Playing now"),
+      min >= 1 ? h("span", dur(min)) : null);
+  }
+  const via = overview?.hydra_play?.apps.includes(g.app);
+  const go = h("button.go-play", { type: "button", tabindex: kbd ? "-1" : "0", title: via ? "Hydra starts it in Steam" : null },
+    kbd ? h("kbd", kbd) : icon("play"), "Play", via ? h("small", "via Hydra") : null);
+  go.addEventListener("click", (e) => { e.stopPropagation(); playGame(g, go); });
+  return go;
+}
+
+// asked often, and cheap (no cloud read): a game that opens or closes shows within seconds
+let liveSig = "{}";
+async function pollLive() {
+  if (document.hidden || !overview) return;
+  let live;
+  try { live = (await api("/api/live")).live; } catch (e) { return; }   // refresh() says "Offline"
+  if (starting && (live[starting.app]?.state === "playing" || Date.now() > starting.until)) { starting = null; redrawPlay(); }
+  const sig = JSON.stringify(live);
+  if (sig === liveSig) return;
+  liveSig = sig;
+  await refresh();
+  if (openApp && $("#detail").open) openDetail(openApp, true);
+}
+setInterval(pollLive, 3000);
 
 // One tile. `open` runs on a click, `enter` on the Enter key (the same unless given).
 function tile(key, cls, label, open, kids, opts = {}) {
   const el = h("article.tile.sel" + cls, { tabindex: "0", role: "group", dataset: { key, app: opts.app || "" },
-    "aria-label": opts.aria || label }, ...(opts.back || []), h("div.tile-label", label), ...kids);
+    "aria-label": opts.aria || label, "data-play": opts.play }, ...(opts.back || []), h("div.tile-label", label), ...kids);
   el.addEventListener("click", (e) => { if (!e.target.closest("button")) open(); });
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === el) { e.preventDefault(); (opts.enter || open)(el); } });
   return el;
@@ -78,16 +120,14 @@ const playedLine = (g) => {
 };
 
 function continueTile(g, o) {
-  const logo = art(g.app, "logo", g.art), playing = g.state === "playing";
-  const go = h("button.go-play", { type: "button", tabindex: "-1" }, playing ? null : h("kbd", "Enter"), playing ? "Playing now" : "Play");
-  go.disabled = playing;
-  go.addEventListener("click", () => playGame(g, go));
-  const fix = QUIET.includes(g.state) ? null : primaryAction(g, o.steam_running);
+  const logo = art(g.app, "logo", g.art), playing = isPlaying(g), wait = waitText(g);
+  const go = playControl(g, "Enter");
+  const fix = wait || QUIET.includes(g.state) ? null : primaryAction(g, o.steam_running);
   return tile("continue", ".wide.arted", playing ? "Playing now" : "Continue playing", () => openDetail(g.app), [
     logo ? h("img.tile-logo", { src: logo, alt: g.name }) : h("div.tile-name", document.createTextNode(g.name)),
     playedLine(g),
-    h("div.tile-actions", go, fix, stateBadge(g))],
-  { app: g.app, back: backdrop(g), aria: g.name, enter: () => playGame(g, go) });
+    h("div.tile-actions", go, fix, playing || wait ? null : stateBadge(g))],
+  { app: g.app, back: backdrop(g), aria: g.name, enter: playing || wait ? null : () => playGame(g, go), play: !playing && !wait });
 }
 
 function savesTile(o) {
@@ -167,10 +207,10 @@ let hubSig = "";
 function renderHub(o) {
   renderTop(o);
   const here = byRecent(o.games.filter((g) => g.installed));
-  const now = here.find((g) => g.state === "playing") || here[0];
+  const now = here.find((g) => g.state === "playing") || here.find((g) => g.state === "syncing" || g.app === starting?.app) || here[0];
   renderAmbient(now);
   // draw again only when something changed (or a minute passed, for "5 min ago")
-  const sig = JSON.stringify([o.games, o.history, o.steam_running, Math.floor(Date.now() / 60000)]);
+  const sig = JSON.stringify([o.games, o.history, o.steam_running, o.hydra_play, starting, Math.floor(Date.now() / 60000)]);
   if (sig === hubSig) return;
   hubSig = sig;
   const box = $("#tiles"), rest = here.filter((g) => g !== now && g.playtime.last_played);
@@ -257,6 +297,8 @@ document.addEventListener("keydown", (e) => {
     if (!moveSel(e.key)) return;   // nothing that way: the page scrolls as usual
   } else if (e.key.toLowerCase() === "m" && focused?.matches(".sel") && focused.dataset.app) {
     openDetail(focused.dataset.app);
+  } else if (e.key.toLowerCase() === "p" && focused?.matches(".sel") && focused.querySelector(".go-play")) {
+    focused.querySelector(".go-play").click();
   } else return;
   e.preventDefault();
 });
@@ -264,8 +306,9 @@ document.addEventListener("keydown", (e) => {
 function drawKeys() {
   const el = document.activeElement, on = el?.matches?.("main .sel") ? el : null;
   const keys = [["↑↓←→", "Move"]];
-  if (on) keys.push(["Enter", on.dataset.key === "continue" && on.dataset.app ? "Play" : "Open"]);
-  if (on?.dataset.key === "continue" && on.dataset.app) keys.push(["M", "Details"]);
+  if (on) keys.push(["Enter", "play" in on.dataset ? "Play" : "Open"]);
+  if (on && "play" in on.dataset) keys.push(["M", "Details"]);
+  else if (on?.querySelector(".go-play")) keys.push(["P", "Play"]);
   $("#keys").replaceChildren(...(["hub", "games"].includes(currentPage()) ? keys : [])
     .map(([k, label]) => h("span", h("kbd", document.createTextNode(k)), label)));
 }

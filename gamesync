@@ -50,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.28.0"
+VERSION = "0.28.1"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -116,9 +116,14 @@ def _running_dir() -> Path:
     return STATE_DIR / "running"
 
 
-def mark_running(app: str, on: bool) -> None:
-    """`gamesync run` leaves <state>/running/<app> (its pid) while the game is open."""
-    path = _running_dir() / app
+def _launches_dir() -> Path:
+    return STATE_DIR / "launches"
+
+
+def mark_running(app: str, on: bool, folder: Path | None = None) -> None:
+    """`gamesync run` leaves <state>/running/<app> (its pid) while the game is open, and
+    <state>/launches/<app> all the time it works: also the syncs before and after the game."""
+    path = (folder or _running_dir()) / app
     try:
         if on:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,11 +167,11 @@ def syncing_here(app: str, wait: float = 0):
         yield got   # closing the file frees it
 
 
-def games_running() -> list[str]:
+def games_running(folder: Path | None = None) -> list[str]:
     """AppIDs of games started through gamesync that are open on this PC right now."""
     apps = []
     try:
-        entries = list(_running_dir().iterdir())
+        entries = list((folder or _running_dir()).iterdir())
     except OSError:
         return apps
     for f in entries:
@@ -178,6 +183,30 @@ def games_running() -> list[str]:
         except (OSError, ValueError):
             pass
     return apps
+
+
+def games_live() -> dict[str, dict]:
+    """What `gamesync run` is doing on this PC now, from its notes (no cloud read, so it is
+    right the moment a game opens or closes): {app: {"state": "playing"|"syncing", "since"}}."""
+    live = {app: {"state": "syncing", "since": None} for app in games_running(_launches_dir())}
+    for app in games_running():
+        try:
+            since = int((_running_dir() / app).stat().st_mtime)
+        except OSError:
+            continue   # closed just now
+        live[app] = {"state": "playing", "since": since}
+    return live
+
+
+def process_alive(pid) -> bool:
+    """False only if it is sure that the process is gone."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    return True
 
 
 def notify(title: str, body: str, urgent: bool = False) -> None:
@@ -2232,7 +2261,7 @@ def hours_text(minutes: int) -> str:
 
 def steam_playtime_behind(app: str, local: int, cloud: int, state: str, installed: bool) -> bool:
     """Steam's playtime on this PC is lower than the cloud's, and it isn't about to catch up."""
-    if not installed or state in ("playing", "elsewhere", "error", "not-installed"):
+    if not installed or state in ("playing", "syncing", "elsewhere", "error", "not-installed"):
         return False
     if (_follow_dir() / app).exists():
         return False   # the game just closed: Steam adds the session in a moment
@@ -2279,7 +2308,15 @@ def cmd_run(args, cfg) -> int:
     if not app:
         log("could not detect the game's AppID; running without sync")
         return subprocess.call(argv)
+    mark_running(app, True, _launches_dir())   # the dashboard shows "Syncing…" around the game
+    try:
+        return run_game(app, argv, cfg)
+    finally:
+        mark_running(app, False, _launches_dir())
 
+
+def run_game(app: str, argv: list[str], cfg: dict) -> int:
+    """Sync, play, sync: the work of `gamesync run`."""
     game = Game(app, cfg)
     set_removed(app, False, cfg)   # started through gamesync again: it's wanted back
     synced = False
@@ -2968,6 +3005,7 @@ class CloudCache:
     def __init__(self, ttl: float = 20):
         self.ttl, self.data, self.lock = ttl, {}, threading.Lock()
         self.pending: dict = {}   # key -> [Event, result, error] of a read in progress
+        self.live: dict = {}      # app -> state, see live_now
 
     def _fresh(self, hit) -> bool:
         if not hit:
@@ -3013,6 +3051,19 @@ class CloudCache:
                 self.data.pop(key, None)
 
 
+def live_now(cache: CloudCache) -> dict[str, dict]:
+    """games_live(), and forget what was read from the cloud for games that just opened or
+    closed: their lock and saves are different now."""
+    live = games_live()
+    states = {app: v["state"] for app, v in live.items()}
+    with cache.lock:
+        before, cache.live = cache.live, states
+        for app in set(before) | set(states):
+            if before.get(app) != states.get(app):
+                cache.data.pop(app, None)
+    return live
+
+
 def cloud_snapshot(game: "Game") -> dict:
     meta, lock, stats, playtime, backups, extra = parallel(
         lambda: cloud_meta(game), lambda: read_lock(game), lambda: cloud_stats(game),
@@ -3023,7 +3074,7 @@ def cloud_snapshot(game: "Game") -> dict:
 
 
 STATE_TEXT = {
-    "synced": "In sync", "playing": "Playing on this PC", "elsewhere": "Open on another PC",
+    "synced": "In sync", "playing": "Playing on this PC", "syncing": "Syncing…", "elsewhere": "Open on another PC",
     "cloud-newer": "Newer saves in cloud", "changed": "Changes not uploaded",
     "conflict": "Changed here and in the cloud", "held": "Upload held: files missing here",
     "not-uploaded": "Not in cloud yet", "not-setup": "Launch Options not set",
@@ -3049,6 +3100,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
     rev, seen = int(meta.get("rev", 0)), game.state().get("rev")
     in_sync = bool(files) and digest == meta.get("digest")
     waiting = launch_waiting(app)
+    live = games_live().get(app)
     conflict = bool(waiting) or (bool(files) and both_changed(game, meta, extra))
     lpt = read_playtime(game.localconfig, app)
     loc_stats = local_stats(game)
@@ -3060,9 +3112,11 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         state = "error"
     elif waiting:
         state = "conflict"
+    elif live:
+        state = live["state"]
     elif lock and lock.get("host") != me:
         state = "elsewhere"
-    elif lock:
+    elif lock and process_alive(lock.get("pid")):   # else: left behind by a crash on this PC
         state = "playing"
     elif app not in installed:
         state = "not-installed"
@@ -3086,7 +3140,7 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
         "app": app, "name": name, "installed": app in installed, "configured": configured,
         "state": state, "state_text": STATE_TEXT[state] if state != "elsewhere"
         else f"Open on {lock.get('host', 'another PC')}", "error": error,
-        "lock": lock,
+        "lock": lock, "playing_since": live["since"] if live else None,
         "saves": {"files": len(files), "bytes": size, "cloud_files": meta.get("files"),
                   "waiting": bool(waiting), "cloud_rev": rev, "seen_rev": seen, "in_sync": in_sync,
                   "cloud_host": meta.get("host"), "cloud_time": meta.get("time"),
@@ -3405,16 +3459,26 @@ def player_info(root: Path, acct: str) -> dict:
     return {"name": name, "avatar": avatar_file(root, acct) is not None}
 
 
-def play_game(app: str) -> str:
-    """Start a game through Steam, so its Launch Options (and so gamesync) are used."""
-    name = installed_games(find_steam_root()).get(app)
+def play_game(app: str, cfg: dict | None = None) -> str:
+    """Start a game through Steam, so its Launch Options (and so gamesync) are used. With
+    "play_via_hydra" on, Hydra Launcher is asked to do that, if it has this same copy."""
+    root = find_steam_root()
+    name = installed_games(root).get(app)
     if not name:
         raise GameSyncError("This game isn't installed on this PC")
+    if app in hydra_playable(root, cfg or {}):
+        link = f"hydralauncher://run?shop=steam&objectId={app}"
+        argv = link_command(link, "hydralauncher", "hydralauncher.desktop")
+        if argv:
+            # Hydra may start here and stay open: no pipe that closes under it later
+            _spawn_desktop(argv, link, stays=True)
+            return f"Starting {name} through Hydra…"
     open_steam_link(f"steam://rungameid/{app}")
     return f"Starting {name}…"
 
 
 def build_overview(cfg: dict, cache: CloudCache) -> dict:
+    live_now(cache)
     root = find_steam_root()
     acct = find_account_id(root, cfg)
     installed = installed_games(root)
@@ -3441,6 +3505,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
             "checks": checks, "games": games, "others": others, "time": now(),
             "player": player_info(root, acct),
             "hydra": hydra_installed(),
+            "hydra_play": {"on": bool(cfg.get("play_via_hydra")), "apps": sorted(hydra_playable(root, cfg))},
             "hydra_profile": {"on": bool(cfg.get("hydra_profile")), "error": _read_hydra_profile()["error"]},
             "needs": needs_you(games, checks),
             "update": update_status(cfg), "history": play_history(played),
@@ -3906,6 +3971,39 @@ def hydra_locked():
         except OSError:
             raise GameSyncError(HYDRA_OPEN) from None
         yield
+
+
+def hydra_playable(root: Path, cfg: dict) -> set[str]:
+    """Games the Hub starts through Hydra: "play_via_hydra" is on, and the program Hydra would
+    start is inside Steam's folder of that game. Hydra hands those to Steam (steam://rungameid);
+    any other copy it would start itself, without gamesync. Not either when the game has launch
+    options in Hydra with something after %command% (or without it): Hydra hands that to Steam as
+    extra arguments, on top of Steam's own Launch Options."""
+    if not cfg.get("play_via_hydra") or not hydra_installed():
+        return set()
+    try:
+        games = hydra_games()
+    except GameSyncError:
+        return set()   # start through Steam, as always
+    out = set()
+    libs = steam_libraries(root)
+    for app, g in games.items():
+        exe = g.get("executablePath")
+        if not isinstance(exe, str) or not exe.startswith("/"):
+            continue
+        if str(g.get("launchOptions") or "").rpartition("%command%")[2].strip():
+            continue
+        for lib in libs:
+            try:
+                acf = (lib / "steamapps" / f"appmanifest_{app}.acf").read_text(errors="replace")
+                m = re.search(r'"installdir"\s+"([^"]+)"', acf)
+                common = (lib / "steamapps/common").resolve()
+                path = Path(exe).resolve()
+                if m and path.is_file() and path.is_relative_to(common / m.group(1)):
+                    out.add(app)
+            except (OSError, ValueError):
+                continue
+    return out
 
 
 def hydra_open() -> bool:
@@ -4407,12 +4505,12 @@ def own_scope(argv: list[str]) -> list[str]:
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
 
 
-def _spawn_desktop(argv: list[str], what: str) -> None:
+def _spawn_desktop(argv: list[str], what: str, stays: bool = False) -> None:
     """Start a desktop program in its own scope, with the desktop's display settings.
-    Failures are logged, not hidden."""
+    Failures are logged, not hidden. stays: it may be the app itself, which keeps running."""
     proc = subprocess.Popen(own_scope(argv), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=desktop_env(),
-                            start_new_session=True)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if stays else subprocess.PIPE,
+                            env=desktop_env(), start_new_session=True)
 
     def watch():
         try:
@@ -4449,7 +4547,7 @@ def _desktop_exec(path: Path) -> list[str] | None:
     return None
 
 
-def steam_link_command(link: str) -> list[str] | None:
+def link_command(link: str, scheme: str = "steam", default: str = "steam.desktop") -> list[str] | None:
     """The command the desktop's steam:// handler runs for `link`, read from its .desktop file.
 
     xdg-open can't be trusted with this: xdg-utils 1.2.1 checks the Exec program WITH its
@@ -4458,13 +4556,13 @@ def steam_link_command(link: str) -> list[str] | None:
     SLSsteam/CloudRedirect). Here quotes are handled like a desktop launcher does."""
     name = ""
     try:
-        name = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/steam"],
+        name = subprocess.run(["xdg-mime", "query", "default", f"x-scheme-handler/{scheme}"],
                               capture_output=True, text=True, timeout=5,
                               env=desktop_env()).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
     if not name.endswith(".desktop") or "/" in name:
-        name = "steam.desktop"
+        name = default
     home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
     dirs = [home] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
     for d in dirs:
@@ -4489,7 +4587,7 @@ def steam_link_command(link: str) -> list[str] | None:
 
 
 def open_steam_link(link: str) -> None:
-    argv = steam_link_command(link)
+    argv = link_command(link)
     if argv:
         _spawn_desktop(argv, link)
         return
@@ -6591,6 +6689,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if method == "GET":
             if path == "/api/overview":
                 return self._json(200, build_overview(cfg, cache))
+            if path == "/api/live":   # asked every few seconds: only local files
+                return self._json(200, {"live": live_now(cache)})
             if path == "/api/activity":
                 before = str(body.get("before", ""))
                 return self._json(200, activity_feed(cfg, cache, app=str(body.get("app", "")),
@@ -6640,7 +6740,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "message": msg})
             m = re.fullmatch(r"/api/games/(\d+)/play", path)
             if m:
-                return self._json(200, {"ok": True, "message": play_game(m.group(1))})
+                return self._json(200, {"ok": True, "message": play_game(m.group(1), cfg)})
             m = re.fullmatch(r"/api/fix/([\w-]+)", path)
             if m:
                 return self._json(200, {"ok": True, "message": do_fix(m.group(1), cfg)})
@@ -6704,6 +6804,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 hydra_profile_switch(on, cfg)
                 return self._json(200, {"ok": True, "message":
                                         "Hydra profile updates turned " + ("on" if on else "off")})
+            if path == "/api/settings/play-via-hydra":   # the Hub's Play button asks Hydra
+                on = bool(body.get("on"))
+                save_config({"play_via_hydra": on})
+                cfg["play_via_hydra"] = on
+                return self._json(200, {"ok": True, "message": "Games start through " + ("Hydra" if on else "Steam")})
             if path == "/api/settings/save-finder":   # Ludusavi's list of save folders
                 on = bool(body.get("on"))
                 save_config({"save_finder": on})
