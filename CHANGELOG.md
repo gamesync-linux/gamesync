@@ -4,6 +4,21 @@ What changed in each version of gamesync. Each version is also a
 [release on GitHub](https://github.com/gamesync-linux/gamesync/releases), and the
 dashboard's update notice shows the first lines of its section.
 
+## 0.28.0 — 2026-12-31
+
+- **A new dashboard, with a Hub.** It opens on your last game, with its art and a **Play** button
+  (starts it through Steam), next to the state of your cloud saves, your week, your latest
+  achievement and the easiest one left, recent Steam screenshots, and games to go back to. The game's
+  art, blurred, is the background (the OLED theme stays pure black).
+- **Pages instead of one long page:** Hub, Games, Your play, Activity and System. Language, theme and
+  updates are at the bottom of System.
+- **Keyboard:** arrows move between tiles and games, Enter plays or opens, M shows the details,
+  Page Up and Page Down change pages.
+- Your Steam name and avatar are shown at the top. They are read from Steam's files on this PC and
+  not sent anywhere.
+- **Several Steam accounts on one PC:** gamesync now uses the one that signed in last. Before, it
+  stopped and asked for `account_id` in the settings, which still wins if you set it.
+
 ## 0.27.0 — 2026-12-28
 
 - **Your Hydra profile can show Steam's playtime too** (off by default, a checkbox under "Hydra

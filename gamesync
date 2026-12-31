@@ -50,7 +50,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.27.0"
+VERSION = "0.28.0"
 STEAMID64_BASE = 76561197960265728
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "gamesync"
@@ -577,23 +577,23 @@ def find_account_id(root: Path, cfg: dict) -> str:
     forced = os.environ.get("GAMESYNC_ACCOUNT_ID") or cfg.get("account_id")
     if forced:
         return str(forced)
-    users: list[tuple[str, bool]] = []
+    users: list[tuple[bool, int, str]] = []   # (last used, last sign-in, account)
     loginusers = root / "config/loginusers.vdf"
     if loginusers.exists():
         try:
             tree = vdf_to_dict(loginusers.read_text(encoding="utf-8", errors="replace"))
-            for sid, info in (tree.get("users") or {}).items():
+            for sid, info in tree.items():   # vdf_to_dict starts inside "users"
                 if sid.isdigit() and isinstance(info, dict):
                     acct = str(int(sid) - STEAMID64_BASE) if int(sid) > STEAMID64_BASE else sid
-                    users.append((acct, str(info.get("MostRecent", "0")) == "1"))
+                    f = {str(k).lower(): str(v) for k, v in info.items()}
+                    ts = f.get("timestamp", "")
+                    # newer Steam versions don't write MostRecent: the newest sign-in decides
+                    users.append((f.get("mostrecent") == "1", int(ts) if ts.isdigit() else 0, acct))
         except (ValueError, GameSyncError):
             pass
-    existing = [u for u in users if (root / "userdata" / u[0]).is_dir()]
-    for acct, recent in existing:
-        if recent:
-            return acct
-    if len(existing) == 1:
-        return existing[0][0]
+    existing = [u for u in users if (root / "userdata" / u[2]).is_dir()]
+    if len(existing) == 1 or any(recent or ts for recent, ts, _ in existing):
+        return max(existing)[2]
     dirs = [d.name for d in (root / "userdata").iterdir() if d.is_dir() and d.name.isdigit() and d.name != "0"]
     if len(dirs) == 1:
         return dirs[0]
@@ -2906,6 +2906,19 @@ def schema_at(root: Path, app: str) -> list[dict]:
     return out
 
 
+def achievement_highlights(schema: list[dict], stats: dict, rarity: dict | None = None) -> dict:
+    """For the Hub: the newest unlock, and the locked one most players have (hidden ones are
+    left out: no spoilers). Either can be None."""
+    view = achievements_view(schema, stats, rarity)
+
+    def small(a):
+        return {k: a[k] for k in ("name", "desc", "icon", "icon_gray", "time", "percent")}
+    last = next((a for a in view if a["unlocked"] and a["time"]), None)
+    left = [a for a in view if not a["unlocked"] and not a["hidden"] and a["percent"] is not None]
+    easiest = max(left, key=lambda a: a["percent"], default=None)
+    return {"last": small(last) if last else None, "next": small(easiest) if easiest else None}
+
+
 def achievements_view(schema: list[dict], stats: dict, rarity: dict | None = None) -> list[dict]:
     """rarity: {api name: % of players who have it}, from Steam (see game_info)."""
     out = []
@@ -3096,8 +3109,12 @@ def game_report(app: str, cfg: dict, cache: CloudCache, installed: dict, lopts: 
     # cards: only what is already saved on disk; details: fetch what's missing or old
     info = game_info(app, cfg, fetch=detail)
     report["info"] = {k: v for k, v in info.items() if k != "rarity"}
+    shots = screenshots(game)
+    if not detail:   # the Hub's tiles
+        report["highlights"] = achievement_highlights(schema, merge_stats(loc_stats, c["stats"]),
+                                                      info.get("rarity"))
+        report["shots"] = shots[:6]
     if detail:
-        shots = screenshots(game)
 
         def shot_before(ts):
             return next((s["name"] for s in shots if ts and s["time"] <= ts), None)
@@ -3368,6 +3385,35 @@ def needs_you(games: list[dict], checks: list[dict]) -> list[dict]:
     return items
 
 
+def avatar_file(root: Path, acct: str) -> Path | None:
+    """The player's Steam avatar, from Steam's own cache on this PC."""
+    if not str(acct).isdigit():
+        return None
+    f = root / "config/avatarcache" / f"{int(acct) + STEAMID64_BASE}.png"
+    return f if f.is_file() else None
+
+
+def player_info(root: Path, acct: str) -> dict:
+    """Steam display name and avatar for the Hub's greeting. Read from Steam's local files."""
+    name = ""
+    try:
+        tree = vdf_to_dict((root / "config/loginusers.vdf").read_text(encoding="utf-8", errors="replace"))
+        user = tree.get(str(int(acct) + STEAMID64_BASE))   # vdf_to_dict starts inside "users"
+        name = str(user.get("PersonaName") or "") if isinstance(user, dict) else ""
+    except (OSError, ValueError, GameSyncError):
+        pass
+    return {"name": name, "avatar": avatar_file(root, acct) is not None}
+
+
+def play_game(app: str) -> str:
+    """Start a game through Steam, so its Launch Options (and so gamesync) are used."""
+    name = installed_games(find_steam_root()).get(app)
+    if not name:
+        raise GameSyncError("This game isn't installed on this PC")
+    open_steam_link(f"steam://rungameid/{app}")
+    return f"Starting {name}…"
+
+
 def build_overview(cfg: dict, cache: CloudCache) -> dict:
     root = find_steam_root()
     acct = find_account_id(root, cfg)
@@ -3393,6 +3439,7 @@ def build_overview(cfg: dict, cache: CloudCache) -> dict:
     return {"version": VERSION, "host": socket.gethostname(), "remote": cfg["remote"],
             "steam_running": steam_running(), "fast": rc_client() is not None,
             "checks": checks, "games": games, "others": others, "time": now(),
+            "player": player_info(root, acct),
             "hydra": hydra_installed(),
             "hydra_profile": {"on": bool(cfg.get("hydra_profile")), "error": _read_hydra_profile()["error"]},
             "needs": needs_you(games, checks),
@@ -6407,6 +6454,7 @@ def take_handover_token() -> str | None:
 
 UI_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            "/hub.js": ("hub.js", "text/javascript; charset=utf-8"),
             "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
             "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -6564,6 +6612,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     launch_options(root / "userdata" / acct / "config/localconfig.vdf"), detail=True))
             if path == "/api/hydra":
                 return self._json(200, hydra_view(cfg))
+            if path == "/api/avatar":
+                root = find_steam_root()
+                return self._file(avatar_file(root, find_account_id(root, cfg)))
             m = re.fullmatch(r"/api/games/(\d+)/art/(portrait|header|hero|logo)", path)
             if m:
                 return self._file(find_art(find_steam_root(), m.group(1)).get(m.group(2)))
@@ -6587,6 +6638,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     cache.drop(m.group(1))
                     cache.drop("apps")
                 return self._json(200, {"ok": True, "message": msg})
+            m = re.fullmatch(r"/api/games/(\d+)/play", path)
+            if m:
+                return self._json(200, {"ok": True, "message": play_game(m.group(1))})
             m = re.fullmatch(r"/api/fix/([\w-]+)", path)
             if m:
                 return self._json(200, {"ok": True, "message": do_fix(m.group(1), cfg)})

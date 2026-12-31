@@ -596,12 +596,22 @@ function playView(hist, perGame) {
 
 function renderPlay(o) {
   const hist = o.history;
-  $("#play-block").hidden = !o.games.length;
   $("#play-sub").textContent = hist && hist.since ? T(`Counted since ${fmtDate.format(new Date(hist.since * 1000))}, for games started through gamesync`) : "";
   $("#play").replaceChildren(playView(hist, false));
 }
 
 const initials = (name) => name.split(/\s+/).filter((w) => /\w/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+
+// last played first; games never played go last, by name
+const byRecent = (games) => [...games].sort((a, b) =>
+  (b.playtime.last_played || 0) - (a.playtime.last_played || 0) || a.name.localeCompare(b.name));
+
+// redraw a list without losing the keyboard's place in it (items carry data-key)
+function keepFocus(box, draw) {
+  const key = box.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  draw();
+  if (key) [...box.querySelectorAll("[data-key]")].find((x) => x.dataset.key === key)?.focus({ preventScroll: true });
+}
 
 function renderGames(o) {
   const grid = $("#grid");
@@ -612,11 +622,11 @@ function renderGames(o) {
       h("code", "gamesync push <APPID>")));
     return;
   }
-  grid.replaceChildren(...o.games.map((g) => {
+  keepFocus(grid, () => grid.replaceChildren(...byRecent(o.games).map((g) => {
     const s = g.saves;
     const meta = g.state === "elsewhere" ? `Since ${when(g.lock?.time)}` :
       s.cloud_time ? `Synced ${when(s.cloud_time)} · ${s.cloud_host}` : "Not synced yet";
-    const card = h("article.card", { tabindex: "0", "aria-label": `${g.name}, ${g.state_text}` },
+    const card = h("article.card.sel", { tabindex: "0", dataset: { key: `game-${g.app}`, app: g.app }, "aria-label": `${g.name}, ${g.state_text}` },
       h("div", { style: "position:relative" }, artBox(g), stateBadge(g), artRatings(g)),
       h("div.card-body",
         h("h3.card-title", { title: g.name }, g.name),
@@ -625,7 +635,7 @@ function renderGames(o) {
     card.addEventListener("click", () => openDetail(g.app));
     card.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === card) openDetail(g.app); });
     return card;
-  }));
+  })));
 }
 
 function renderOthers(o) {
@@ -706,7 +716,7 @@ async function refresh(force = false) {
       try { localStorage.setItem(LANG_KEY, overview.lang); } catch (e) { /* private window */ }
       if (gsI18n.pick(overview.lang) !== LANG) { location.reload(); return; }
     }
-    renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
+    renderHub(overview); renderChips(overview); renderBell(overview); renderAlerts(overview); renderGames(overview); renderPlay(overview); renderOthers(overview); renderChecks(overview);
     renderWelcome(overview);
     renderHydra(overview);
     tick();
@@ -717,6 +727,7 @@ async function refresh(force = false) {
 function tick() {
   if (!lastLoad) return;
   const s = Math.round((Date.now() - lastLoad) / 1000);
+  renderClock();
   $("#updated").textContent = T(s < 5 ? "Updated just now" : `Updated ${s < 60 ? s + " s" : Math.floor(s / 60) + " min"} ago`);
 }
 
@@ -1423,7 +1434,7 @@ function fillBell(o) {
       h("div.text", h("strong", x.title), h("span", x.text)), h("div.need-buttons", ...btns));
   });
   const all = h("button.linkish", { type: "button" }, "See all activity");
-  all.addEventListener("click", () => { close(); openActivity(); });
+  all.addEventListener("click", () => { close(); act_.app = act_.kind = ""; showPage("activity"); });
   $("#bell-pop").replaceChildren(h("div.pop-head", "Needs you"),
     ...(rows.length ? rows : [h("div.empty", "Nothing needs you. All good.")]), h("div.pop-foot", all));
 }
@@ -1443,7 +1454,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---------- activity: everything gamesync did, all games, all PCs
-const ACT_KINDS = [["", "Everything"], ["sync", "Syncs"], ["play", "Play"], ["backup", "Backups"], ["problem", "Problems"]];
+const ACT_KINDS = [["", "Everything"], ["sync", "Syncs"], ["play", "Sessions"], ["backup", "Backups"], ["problem", "Problems"]];
 const act_ = { app: "", kind: "", events: [], more: false, games: [] };
 const fmtWeekday = new Intl.DateTimeFormat(LOCALE, { weekday: "long", day: "numeric", month: "long" });
 
@@ -1469,23 +1480,20 @@ function activityRow(e) {
   const text = e.kind === "session" ? T(`Played ${dur(Math.max(1, e.seconds / 60))}`) : T(e.text || e.kind);
   const pc = e.mine ? h("span.pc.mine", "this PC") : e.pc_name ? h("span.pc", e.pc_name) : null;
   const name = h("button.linkish.game", { type: "button" }, document.createTextNode(e.name));
-  name.addEventListener("click", () => { $("#activity").close(); openDetail(e.app); });
+  name.addEventListener("click", () => openDetail(e.app));
   return h("div.ev-row." + (e.level || "ok") + ".k-" + e.kind,
     h("time", fmtTime.format(new Date(e.t * 1000))), h("span.dot"),
     h("div.what", name, h("span", text)), pc);
 }
 
 function renderActivity() {
-  const dlg = $("#activity");
-  const close = h("button.btn.small", { type: "button", "aria-label": "Close" }, icon("x"));
-  close.addEventListener("click", () => dlg.close());
   const pick = h("select", { "aria-label": "Game" }, h("option", { value: "" }, "All games"),
     ...act_.games.map((g) => h("option", { value: g.app }, document.createTextNode(g.name))));
   pick.value = act_.app;
-  pick.addEventListener("change", async () => { act_.app = pick.value; await loadActivity(); renderActivity(); });
+  pick.addEventListener("change", () => { act_.app = pick.value; showActivity(); });
   const kinds = h("div.seg", { role: "group", "aria-label": "Show" }, ...ACT_KINDS.map(([id, label]) => {
     const b = h("button", { type: "button", "aria-pressed": String(act_.kind === id) }, label);
-    b.addEventListener("click", async () => { act_.kind = id; await loadActivity(); renderActivity(); });
+    b.addEventListener("click", () => { act_.kind = id; showActivity(); });
     return b;
   }));
   const list = h("div.ev-list");
@@ -1500,28 +1508,25 @@ function renderActivity() {
   if (act_.more) {
     const more = h("button.btn.small", { type: "button" }, "Show more");
     more.addEventListener("click", async () => {
-      const keep = list.scrollTop;
-      if (await run(more, () => loadActivity(true))) { renderActivity(); $("#activity .ev-list").scrollTop = keep; }
+      const y = window.scrollY;
+      await run(more, () => loadActivity(true));
+      renderActivity();
+      window.scrollTo(0, y);
     });
     list.append(h("div.ev-more", more));
   }
-  dlg.replaceChildren(h("div.act-head", h("h2", "Activity"),
-    h("span.muted", "On all your PCs: syncs, play sessions, backups and problems"), close),
+  $("#activity").replaceChildren(h("div.block-head", h("h2", "Activity"),
+    h("span.muted", "On all your PCs: syncs, play sessions, backups and problems")),
     h("div.act-filters", pick, kinds), list);
 }
 
-async function openActivity(app = "") {
-  const dlg = $("#activity");
-  act_.app = app; act_.kind = "";
-  if (!dlg.open) {
-    dlg.replaceChildren(h("div.act-head", h("h2", "Activity")), h("div.ev-list", h("div.muted", "Loading…")));
-    dlg.showModal();
+async function showActivity() {
+  if (!act_.events.length) {
+    $("#activity").replaceChildren(h("div.block-head", h("h2", "Activity")), h("div.muted", "Loading…"));
   }
-  try { await loadActivity(); } catch (e) { toast(e.message, true); dlg.close(); return; }
+  try { await loadActivity(); } catch (e) { toast(e.message, true); }
   renderActivity();
 }
-$("#activity-btn").addEventListener("click", () => openActivity());
-$("#activity").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 
 // ---------- start
 $("#refresh").addEventListener("click", (e) => run(e.currentTarget, () => refresh(true)));
@@ -1532,4 +1537,3 @@ $("#detail").addEventListener("click", (e) => { if (e.target === e.currentTarget
 setInterval(() => { if (!document.hidden) refresh(); }, 20000);
 setInterval(tick, 5000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - lastLoad > 10000) refresh(); });
-refresh();

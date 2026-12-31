@@ -258,7 +258,11 @@ def build():
     (user / "config").mkdir(parents=True)
     (steam / "steamapps").mkdir(parents=True)
     (steam / "config").mkdir(parents=True)
-    (steam / "config/loginusers.vdf").write_text("\"users\"\n{\n}\n")
+    (steam / "config/loginusers.vdf").write_text(
+        f'"users"\n{{\n\t"{int(ACCT) + gs.STEAMID64_BASE}"\n\t{{\n\t\t"PersonaName"\t\t"Robin"\n\t\t"MostRecent"\t\t"1"\n\t}}\n}}\n')
+    (steam / "config/avatarcache").mkdir()
+    scene(184, 184, GAMES[0], "avatar", title=False).save(
+        steam / "config/avatarcache" / f"{int(ACCT) + gs.STEAMID64_BASE}.png")
     # "gdrive:" is an rclone alias for a local folder, so the dashboard shows a normal cloud name
     (DEMO / "drive").mkdir()
     (DEMO / "rclone.conf").write_text(f"[gdrive]\ntype = alias\nremote = {DEMO / 'drive'}\n")

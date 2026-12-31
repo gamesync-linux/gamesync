@@ -10,6 +10,7 @@ that **you** own (Google Drive, OneDrive, Dropbox or a folder you choose).
   for the `drive.file` permission: it can see and change only the files and folders it
   made itself (a folder called `GameSync`). It can't see the rest of your Drive.
 - **Files on your computer:** your Steam game saves, Steam's achievement and playtime files,
+  your Steam display name and avatar (only shown in the dashboard, never sent), your Steam screenshots (same),
   and its own settings and logs (in `~/.config/gamesync` and `~/.local/state/gamesync`).
 
 ## What gamesync sends, and to whom

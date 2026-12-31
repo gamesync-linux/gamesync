@@ -3215,5 +3215,92 @@ class SteamLinkCommandTests(unittest.TestCase):
         self.assertEqual(seen, [["xdg-open", "steam://exit"]])
 
 
+
+class HubTests(DashboardServerTests):
+    """What the Hub page needs: the player, highlights, captures, and starting a game."""
+
+    # only this class's own tests, not DashboardServerTests' again
+    for _name in [n for n in dir(DashboardServerTests) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def test_play_starts_the_game_through_steam(self):
+        with mock.patch.object(gs, "open_steam_link") as link:
+            status, body, _ = self.req("POST", "/api/games/42/play", {})
+            self.assertEqual(status, 200)
+            link.assert_called_once_with("steam://rungameid/42")
+            link.reset_mock()
+            self.assertEqual(self.req("POST", "/api/games/999/play", {})[0], 409)   # not installed
+            self.assertEqual(self.req("POST", "/api/games/42/play", {}, token="wrong")[0], 401)
+            self.assertNotEqual(self.req("GET", "/api/games/42/play")[0], 200)
+            link.assert_not_called()
+
+    def test_player_name_and_avatar(self):
+        config = self.tmp / "Steam/config"
+        config.mkdir(exist_ok=True)
+        (config / "loginusers.vdf").unlink(missing_ok=True)
+        root = gs.find_steam_root()
+        self.assertEqual(gs.player_info(root, "1"), {"name": "", "avatar": False})
+        self.assertEqual(self.req("GET", "/api/avatar")[0], 404)
+        sid = 1 + gs.STEAMID64_BASE
+        (config / "loginusers.vdf").write_text(f'"users"\n{{\n\t"{sid}"\n\t{{\n\t\t"PersonaName"\t\t"Robin"\n\t}}\n}}\n')
+        (config / "avatarcache").mkdir()
+        (config / f"avatarcache/{sid}.png").write_bytes(b"\x89PNG")
+        self.assertEqual(gs.player_info(root, "1"), {"name": "Robin", "avatar": True})
+        self.assertEqual(self.req("GET", "/api/avatar")[0], 200)
+        self.assertEqual(self.req("GET", "/api/avatar", token="wrong")[0], 401)
+
+    def test_several_steam_accounts(self):
+        root = self.tmp / "Steam"
+        (root / "config").mkdir(exist_ok=True)
+        for acct in ("2", "3"):
+            (root / "userdata" / acct).mkdir()
+
+        def write(**users):   # u1="..." -> account 1 with these lines
+            text = "".join(f'\t"{int(u[1:]) + gs.STEAMID64_BASE}"\n\t{{\n{lines}\n\t}}\n' for u, lines in users.items())
+            (root / "config/loginusers.vdf").write_text(f'"users"\n{{\n{text}}}\n')
+        with mock.patch.dict(os.environ):
+            del os.environ["GAMESYNC_ACCOUNT_ID"]
+            write(u1='"MostRecent" "0"\n"timestamp" "900"', u2='"MostRecent" "1"\n"timestamp" "100"')
+            self.assertEqual(gs.find_account_id(root, {}), "2")
+            write(u1='"timestamp" "100"', u3='"timestamp" "300"', u2='"timestamp" "200"')   # no MostRecent
+            self.assertEqual(gs.find_account_id(root, {}), "3")
+            write(u9='"MostRecent" "1"', u1='"timestamp" "100"')   # 9 has no folder here
+            self.assertEqual(gs.find_account_id(root, {}), "1")
+            self.assertEqual(gs.find_account_id(root, {"account_id": "2"}), "2")   # the setting wins
+            write(u1='"PersonaName" "a"', u2='"PersonaName" "b"')   # nothing to go by: ask
+            self.assertRaises(gs.GameSyncError, gs.find_account_id, root, {})
+
+    def test_highlights_leave_out_hidden_and_unrated(self):
+        def a(bit, hidden=False):
+            return {"stat": 1, "bit": bit, "api": f"A{bit}", "name": f"N{bit}", "desc": "", "hidden": hidden,
+                    "icon": "", "icon_gray": ""}
+        schema = [a(0), a(1), a(2, hidden=True), a(3), a(4), a(5)]
+        stats = {1: {"type": gs.KV_INT, "data": 0b11, "times": {0: T1, 1: T0}}}
+        rarity = {"A0": 90, "A1": 80, "A2": 70, "A3": 20, "A4": 30}   # A5: no number known
+        h = gs.achievement_highlights(schema, stats, rarity)
+        self.assertEqual((h["last"]["name"], h["next"]["name"]), ("N0", "N4"))
+        self.assertEqual(gs.achievement_highlights([], {}), {"last": None, "next": None})
+
+    def test_overview_has_what_the_hub_shows(self):
+        shots = self.tmp / "Steam/userdata/1/760/remote/42/screenshots"
+        shots.mkdir(parents=True)
+        for i in range(8):
+            (shots / f"{i}.jpg").write_bytes(b"x")
+            os.utime(shots / f"{i}.jpg", (T0 + i, T0 + i))
+        report = gs.game_report("42", self.cfg, gs.CloudCache(), gs.installed_games(gs.find_steam_root()), {})
+        self.assertEqual([x["name"] for x in report["shots"]], [f"{i}.jpg" for i in range(7, 1, -1)])
+        self.assertEqual(set(report["highlights"]), {"last", "next"})
+        self.assertIn("player", gs.build_overview(self.cfg, gs.CloudCache()))
+
+    def test_page_files_and_translations(self):
+        status, page, _ = self.req("GET", "/")
+        for path in re.findall(r'(?:src|href)="(/[\w.-]+)"', (HERE.parent / "ui/index.html").read_text()):
+            self.assertEqual(self.req("GET", path)[0], 200, path)
+        pt = (HERE.parent / "ui/i18n.js").read_text(encoding="utf-8")
+        for text in ("Starting {g}…", "This game isn't installed on this PC"):
+            self.assertIn(json.dumps(text, ensure_ascii=False) + ":", pt)
+
+
 if __name__ == "__main__":
     unittest.main()

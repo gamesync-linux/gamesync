@@ -5,19 +5,27 @@ TALLEST_BAR = """(() => { const cols = [...document.querySelectorAll('#play .pco
 
 
 def run(b, click, hover, scroll, mark, sleep):
+    def key(name):
+        b.js(f"document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{key: '{name}', bubbles: true}}))")
+        sleep(0.7)
+
     sleep(2.5)
-    mark("dashboard")                      # cards with scores and the state of each game
+    mark("hub")                            # the last game, cloud saves, week, achievements, captures
+    key("ArrowRight")
+    key("ArrowDown")
+    mark("hub-keys")
+    click(".nav-tab[data-page=games]", None, pause=1.6)
+    mark("games")                          # cards with scores and the state of each game
     # another PC played Lantern Keep: get its newer saves
     click("button.btn.small", "Download", pause=3)
     mark("downloaded")
     # your play: this week, streak, the last 30 days (hover a day)
-    b.js("window.scrollTo({top: document.querySelector('#play-block').offsetTop - 70, behavior: 'smooth'})")
-    sleep(1.4)
+    click(".nav-tab[data-page=play]", None, pause=1.4)
     b.js(f"__demo.point({TALLEST_BAR})")
     sleep(2.4)
     mark("play")
     b.js(f"__demo.leave({TALLEST_BAR})")
-    scroll(0, pause=1.4)
+    click(".nav-tab[data-page=games]", None, pause=1.2)
     # a game's page: playtime by PC, scores, how long players usually play
     click("article.card", "Starfall Outpost", pause=2.5)
     mark("detail")
@@ -45,12 +53,13 @@ def run(b, click, hover, scroll, mark, sleep):
     b.js("document.querySelector('#detail').close()")
     sleep(1)
     # the whole page in Portuguese too
-    scroll(100000, pause=1.6)
+    click(".nav-tab[data-page=system]", None, pause=1.6)
+    mark("system")
     hover(".lang button", "Português", pause=0.6)
     b.pause()                              # the page reloads in Portuguese: don't film the reload
     click(".lang button", "Português", pause=4)
-    b.js("window.scrollTo({top: 0})")
-    sleep(0.8)
+    b.js("location.hash = '/hub'")
+    sleep(1)
     b.resume()
     sleep(3)
     mark("portuguese")

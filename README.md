@@ -12,7 +12,7 @@ brings them back on your other PC.
 - ⭐ **Game info** — Metacritic and Steam review scores, how well each game runs on Linux
   (ProtonDB), how rare each of your achievements is, and how long players usually play it.
 
-![gamesync dashboard: download newer saves from another PC, your play this month, playtime by PC and scores, sync a save folder found inside Proton, restore a backup, the easiest achievements left, play history, and the page in Portuguese](docs/demo.gif)
+![gamesync dashboard: the Hub with the last game played, cloud saves and achievements, download newer saves from another PC, your play this month, playtime by PC and scores, sync a save folder found inside Proton, restore a backup, the easiest achievements left, play history, and the page in Portuguese](docs/demo.gif)
 
 <sub>Demo with made-up games. Rebuild it with the scripts in [`demo/`](demo/).</sub>
 
@@ -59,8 +59,9 @@ press **Play**.
 
 You don't have to do anything: it works by itself when you play. To see what's going on:
 
-- **The dashboard:** open **gamesync** from your app menu. It shows every game, your
-  achievements, and your save backups, with a **Restore** button for each one.
+- **The dashboard:** open **gamesync** from your app menu. It shows your last game with a
+  **Play** button, every game, your achievements, and your save backups, with a **Restore**
+  button for each one.
 - **In Steam** ([details](#inside-steam)): a small ☁ button in the menu bar (green
   dot = everything is in sync), a **GAMESYNC** line on each synced game's page, and a short
   message after a game closes.
@@ -185,13 +186,18 @@ release; `GAMESYNC_REF=main` installs unreleased work, unchecked), `GAMESYNC_NO_
 
 Open **gamesync** from your app launcher, or run `gamesync ui`.
 
-- **Your games**: cover art, sync status ("In sync", "Newer saves in cloud", "Open on laptop",
+- **Hub**: the first page. Your last game with a **Play** button (starts it through Steam), the
+  state of your cloud saves, your week, your latest achievement and the easiest one left, recent
+  Steam screenshots, and games to go back to.
+- **Keyboard**: arrows move between tiles and games, Enter plays or opens, M shows a game's
+  details, Page Up and Page Down change pages.
+- **Games**: cover art, sync status ("In sync", "Newer saves in cloud", "Open on laptop",
   "Changes not uploaded", ...), save revision, achievements (e.g. 9 of 37) and playtime, with
   the right button for each case (Sync now, Download, Set up, Remove lock).
-- **Activity** (top of the page): everything gamesync did on all your PCs, newest first —
+- **Activity**: everything gamesync did on all your PCs, newest first —
   uploads, downloads, play sessions, new achievements, backups and problems — filtered by game
   or kind.
-- **The bell** next to it counts what needs you (a "which saves?" choice, a held upload, a game
+- **The bell** at the top counts what needs you (a "which saves?" choice, a held upload, a game
   started without gamesync, a failed sync, a lock left behind) with a button to deal with each.
   The same list is at the top of the panel inside Steam.
 - **Game details**: every cloud backup with a **Restore** button (your current saves are backed
@@ -201,9 +207,9 @@ Open **gamesync** from your app launcher, or run `gamesync ui`.
   rarest, and see the **easiest achievements left** (the locked ones most players have).
   Locked hidden achievements stay hidden.
 - **Theme**: Auto (follows your system's dark or light mode), Dark, Light, Steam (Steam's own
-  blue-grey), Catppuccin Mocha, Catppuccin Latte or OLED (pure black). Pick it at the bottom of the page; each browser remembers it.
+  blue-grey), Catppuccin Mocha, Catppuccin Latte or OLED (pure black). Pick it at the bottom of the System page; each browser remembers it.
 - **Language**: English or Brazilian Portuguese. It follows your browser's language; switch
-  with **English · Português** at the bottom of the page (the panel inside Steam follows too).
+  with **English · Português** at the bottom of the System page (the panel inside Steam follows too).
 - **Your play**: how much you played this week (and compared with last week), your streak of
   days in a row, a bar chart of the last 30 days (hover a day to see which games), and your
   recent sessions with the PC they were on. Each game has the same in its **Play history**
@@ -422,7 +428,7 @@ Games run without a terminal, so problems are shown as **desktop notifications**
 | `keep_backups` | cloud backups kept per game |
 | `keep_backups_big` | (optional) cloud backups kept for games with over 200 MB of saves, default `2` |
 | `cloudredirect` | `"auto"`, `"off"`, or an rclone path — see below |
-| `account_id` | (optional) Steam account number, if you have several accounts on one PC |
+| `account_id` | (optional) Steam account number, if you have several accounts on one PC (default: the one that signed in last) |
 | `ui_port` | (optional) dashboard port, default `47816` |
 | `steam_button` | (optional) `false` hides the gamesync button inside Steam |
 | `steam_cdp_port` | (optional) Steam's DevTools port, default `8080` |
